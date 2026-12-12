@@ -1,0 +1,40 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# 1Password vaults & decrypted exports (NEVER commit vault data or secrets)
+*.opvault/
+*.opvault
+*.1pux
+*.1pif
+*.agilekeychain/
+*.agilekeychain
+*.csv
+*.txt
+!README.md
+
+# Local settings, configs, and secrets (NEVER commit)
+settings.json
+*.settings.json
+config.json
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.secret
+secrets.*
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+
+# IDE & OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

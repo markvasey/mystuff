@@ -1,0 +1,39 @@
+[package]
+name = "onepassword-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight local desktop viewer for 1Password .opvault vaults"
+
+[[bin]]
+name = "1password-viewer"
+path = "src/main.rs"
+
+[lib]
+name = "onepassword_viewer"
+path = "src/lib.rs"
+
+[dependencies]
+# GUI (pure Rust OpenGL/X11/Wayland, no persistence of sensitive state)
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+# Pure-Rust Cryptography (OpVault: PBKDF2-HMAC-SHA512, AES-256-CBC, HMAC-SHA256, SHA-512)
+aes = "0.8"
+cbc = "0.1"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+base64 = "0.22"
+subtle = "2"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Serialization & Formatting
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Clipboard (text-only, pure Rust x11rb on Linux)
+arboard = { version = "3", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+hex = "0.4"
