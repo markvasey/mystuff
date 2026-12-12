@@ -36,7 +36,7 @@ pub fn render_sidebar(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (idx, cat) in categories.iter().enumerate() {
-                        if idx == 1 {
+                        if idx == 2 {
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);

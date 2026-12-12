@@ -51,6 +51,7 @@ pub fn category_name(code: &str) -> &str {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CategoryFilter {
+    Favourites,
     All,
     Code(String),
     Archive,
@@ -59,6 +60,7 @@ pub enum CategoryFilter {
 impl CategoryFilter {
     pub fn display_label(&self) -> String {
         match self {
+            CategoryFilter::Favourites => "Favourites".to_string(),
             CategoryFilter::All => "All Items".to_string(),
             CategoryFilter::Archive => "Archive (Trash)".to_string(),
             CategoryFilter::Code(code) => {
@@ -80,13 +82,17 @@ pub struct SidebarCategory {
     pub count: usize,
 }
 
-/// Computes sidebar categories: `All Items`, standard categories (plus any extra codes found in the vault),
-/// and `Archive` at the end.
+/// Computes sidebar categories: `Favourites`, `All Items`, standard categories
+/// (plus any extra codes found in the vault), and `Archive` at the end.
 pub fn build_sidebar_categories(
     items: &[DecryptedItem],
     include_trash: bool,
     show_empty: bool,
 ) -> (Vec<SidebarCategory>, SidebarCategory) {
+    let fav_count = items
+        .iter()
+        .filter(|i| (include_trash || !i.trashed) && i.is_favorite)
+        .count();
     let all_count = items
         .iter()
         .filter(|i| include_trash || !i.trashed)
@@ -94,6 +100,11 @@ pub fn build_sidebar_categories(
     let archive_count = items.iter().filter(|i| i.trashed).count();
 
     let mut entries = Vec::new();
+    entries.push(SidebarCategory {
+        filter: CategoryFilter::Favourites,
+        label: "★ Favourites".to_string(),
+        count: fav_count,
+    });
     entries.push(SidebarCategory {
         filter: CategoryFilter::All,
         label: "All Items".to_string(),

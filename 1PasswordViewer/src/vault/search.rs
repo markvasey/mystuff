@@ -165,6 +165,14 @@ pub fn item_matches(
                 return false;
             }
         }
+        CategoryFilter::Favourites => {
+            if !include_trash && item.trashed {
+                return false;
+            }
+            if !item.is_favorite {
+                return false;
+            }
+        }
         CategoryFilter::All => {
             if !include_trash && item.trashed {
                 return false;

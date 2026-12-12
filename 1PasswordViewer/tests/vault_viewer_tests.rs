@@ -358,10 +358,12 @@ fn test_categories_sidebar_counts_and_archive() {
     let fixture = create_synthetic_vault();
     let vault = open_and_decrypt_vault(&fixture.vault_path, &fixture.password).unwrap();
 
-    // Default: hide trash from All/Categories, hide empty categories
+    // Default: Favourites above All Items, hide trash from All/Categories, hide empty categories
     let (cats, archive) = build_sidebar_categories(&vault.items, false, false);
-    assert_eq!(cats[0].filter, CategoryFilter::All);
-    assert_eq!(cats[0].count, 4); // 2 active logins + 1 note + 1 card
+    assert_eq!(cats[0].filter, CategoryFilter::Favourites);
+    assert_eq!(cats[0].count, 1); // UUID_GITHUB has fave=1
+    assert_eq!(cats[1].filter, CategoryFilter::All);
+    assert_eq!(cats[1].count, 4); // 2 active logins + 1 note + 1 card
     assert_eq!(archive.filter, CategoryFilter::Archive);
     assert_eq!(archive.count, 1); // 1 trashed login
 
@@ -373,16 +375,44 @@ fn test_categories_sidebar_counts_and_archive() {
 
     // Show trash included in All & Logins
     let (cats_with_trash, _) = build_sidebar_categories(&vault.items, true, false);
-    assert_eq!(cats_with_trash[0].count, 5);
+    assert_eq!(cats_with_trash[0].filter, CategoryFilter::Favourites);
+    assert_eq!(cats_with_trash[0].count, 1);
+    assert_eq!(cats_with_trash[1].filter, CategoryFilter::All);
+    assert_eq!(cats_with_trash[1].count, 5);
     let login_with_trash = cats_with_trash
         .iter()
         .find(|c| c.filter == CategoryFilter::Code("001".into()))
         .unwrap();
     assert_eq!(login_with_trash.count, 3);
 
-    // Show empty categories includes all 18 standard categories + All
+    // Show empty categories includes Favourites + All + all 18 standard categories
     let (cats_all, _) = build_sidebar_categories(&vault.items, false, true);
-    assert!(cats_all.len() >= 19);
+    assert!(cats_all.len() >= 20);
+}
+
+#[test]
+fn test_favourites_category_filtering_and_search() {
+    let fixture = create_synthetic_vault();
+    let vault = open_and_decrypt_vault(&fixture.vault_path, &fixture.password).unwrap();
+
+    // Blank search in Favourites returns only favourite non-trashed items (UUID_GITHUB)
+    let idxs = filter_item_indices(&vault.items, &CategoryFilter::Favourites, "", false);
+    assert_eq!(idxs.len(), 1);
+    assert_eq!(vault.items[idxs[0]].uuid, "UUID_GITHUB");
+
+    // Search within Favourites finds matching favourite
+    let idxs = filter_item_indices(
+        &vault.items,
+        &CategoryFilter::Favourites,
+        "horsebattery",
+        false,
+    );
+    assert_eq!(idxs.len(), 1);
+    assert_eq!(vault.items[idxs[0]].uuid, "UUID_GITHUB");
+
+    // Search within Favourites excludes non-favourite items even if they match the query
+    let idxs = filter_item_indices(&vault.items, &CategoryFilter::Favourites, "bank", false);
+    assert!(idxs.is_empty());
 }
 
 #[test]

@@ -177,7 +177,7 @@ pub fn render_item_list(
             } else {
                 let show_category_badge = matches!(
                     selected_category,
-                    CategoryFilter::All | CategoryFilter::Archive
+                    CategoryFilter::Favourites | CategoryFilter::All | CategoryFilter::Archive
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("items_scroll")
