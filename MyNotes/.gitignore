@@ -1,0 +1,41 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Notes databases, Evernote backups, attachments & HTML exports (NEVER commit personal data)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.enex
+enex/
+blobs/
+Notes/
+Backup/
+
+# Local settings, configs, and secrets (NEVER commit)
+settings.json
+*.settings.json
+config.json
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.secret
+secrets.*
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+
+# IDE & OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

@@ -1,0 +1,40 @@
+[package]
+name = "mynotes"
+version = "0.1.0"
+edition = "2021"
+description = "Secure local desktop notes manager and Evernote backup editor with Dropbox HTML sync"
+
+[[bin]]
+name = "mynotes"
+path = "src/main.rs"
+
+[lib]
+name = "mynotes"
+path = "src/lib.rs"
+
+[dependencies]
+# Native GUI (pure Rust OpenGL/X11/Wayland, matching 1PasswordViewer)
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+# Embedded SQLite + FTS5 full-text search
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Streaming ENEX XML parsing & Markdown/HTML processing
+quick-xml = "0.37"
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html", "simd"] }
+ammonia = "4"
+
+# Image decoding & downscaling for in-app preview and Dropbox mobile HTML mirror
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico"] }
+
+# Hashing, encoding, IDs, serialization, timestamps
+sha2 = "0.10"
+md-5 = "0.10"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+tempfile = "3"
