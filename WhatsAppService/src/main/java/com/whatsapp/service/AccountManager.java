@@ -19,10 +19,17 @@ public class AccountManager {
         }
         ObjectMapper mapper = new ObjectMapper();
         JsonNode root = mapper.readTree(inputStream);
-        JsonNode accountsNode = root.get("accounts");
-        if (accountsNode != null && accountsNode.isArray()) {
+        if (root == null) {
+            return;
+        }
+        JsonNode accountsNode = root.path("accounts");
+        if (accountsNode.isArray()) {
             for (JsonNode node : accountsNode) {
-                accounts.add(new Account(node.get("name").asText(), node.get("phone").asText()));
+                String name = node.path("name").asText("").trim();
+                String phone = node.path("phone").asText("").trim();
+                if (!name.isBlank() && !phone.isBlank()) {
+                    accounts.add(new Account(name, phone));
+                }
             }
         }
     }

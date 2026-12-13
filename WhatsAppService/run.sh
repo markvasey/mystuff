@@ -1,12 +1,15 @@
 #!/bin/bash
-# Get the absolute path to the directory where this script is located
+set -euo pipefail
+
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 
 export JAVA_HOME=/home/markvasey/.sdkman/candidates/java/26.0.1-tem
 export PATH=$JAVA_HOME/bin:$PATH
 
-# Run using the absolute path to the jar
-java --add-opens java.base/java.lang=ALL-UNNAMED \
-     --add-opens java.base/java.lang.reflect=ALL-UNNAMED \
-     -Dorg.slf4j.simpleLogger.defaultLogLevel=debug \
-     -jar "$SCRIPT_DIR/target/whatsapp-service-1.0-SNAPSHOT.jar"
+JAR_PATH="$SCRIPT_DIR/target/whatsapp-service-1.0-SNAPSHOT.jar"
+if [ ! -f "$JAR_PATH" ]; then
+    echo "JAR not found at $JAR_PATH. Build first with: ./mvnw package" >&2
+    exit 1
+fi
+
+exec java -jar "$JAR_PATH" "$@"
