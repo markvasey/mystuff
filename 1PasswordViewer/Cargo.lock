@@ -1848,6 +1848,7 @@ dependencies = [
  "cbc",
  "chrono",
  "eframe",
+ "getrandom",
  "hex",
  "hmac",
  "pbkdf2",

@@ -22,20 +22,32 @@ use tempfile::TempDir;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type HmacSha256 = Hmac<Sha256>;
 
-fn encrypt_opdata(plaintext: &[u8], key: &[u8; 64], iv: &[u8; 16]) -> Vec<u8> {
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf).expect("OS CSPRNG should succeed");
+    buf
+}
+
+fn random_password() -> String {
+    hex::encode(random_bytes::<16>())
+}
+
+fn encrypt_opdata(plaintext: &[u8], key: &[u8; 64]) -> Vec<u8> {
     let enc_key = &key[0..32];
     let mac_key = &key[32..64];
+    let iv = random_bytes::<16>();
     let rem = plaintext.len() % 16;
     let pad_len = if plaintext.is_empty() || rem == 0 {
         16
     } else {
         16 - rem
     };
-    let mut padded = vec![0x5Au8; pad_len];
+    let mut padded = vec![0u8; pad_len];
+    getrandom::fill(&mut padded).expect("OS CSPRNG should succeed");
     padded.extend_from_slice(plaintext);
 
     let padded_len = padded.len();
-    let encryptor = Aes256CbcEnc::new_from_slices(enc_key, iv).unwrap();
+    let encryptor = Aes256CbcEnc::new_from_slices(enc_key, &iv).unwrap();
     let ct = encryptor
         .encrypt_padded_mut::<NoPadding>(&mut padded, padded_len)
         .unwrap()
@@ -44,7 +56,7 @@ fn encrypt_opdata(plaintext: &[u8], key: &[u8; 64], iv: &[u8; 16]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(OP_DATA_MAGIC);
     out.extend_from_slice(&(plaintext.len() as u64).to_le_bytes());
-    out.extend_from_slice(iv);
+    out.extend_from_slice(&iv);
     out.extend_from_slice(&ct);
 
     let mut mac = HmacSha256::new_from_slice(mac_key).unwrap();
@@ -53,19 +65,20 @@ fn encrypt_opdata(plaintext: &[u8], key: &[u8; 64], iv: &[u8; 16]) -> Vec<u8> {
     out
 }
 
-fn encrypt_item_key(item_key: &[u8; 64], vault_master_key: &[u8; 64], iv: &[u8; 16]) -> Vec<u8> {
+fn encrypt_item_key(item_key: &[u8; 64], vault_master_key: &[u8; 64]) -> Vec<u8> {
     let enc_key = &vault_master_key[0..32];
     let mac_key = &vault_master_key[32..64];
+    let iv = random_bytes::<16>();
     let mut buf = item_key.to_vec();
     let buf_len = buf.len();
-    let encryptor = Aes256CbcEnc::new_from_slices(enc_key, iv).unwrap();
+    let encryptor = Aes256CbcEnc::new_from_slices(enc_key, &iv).unwrap();
     let ct = encryptor
         .encrypt_padded_mut::<NoPadding>(&mut buf, buf_len)
         .unwrap()
         .to_vec();
 
     let mut out = Vec::new();
-    out.extend_from_slice(iv);
+    out.extend_from_slice(&iv);
     out.extend_from_slice(&ct);
 
     let mut mac = HmacSha256::new_from_slice(mac_key).unwrap();
@@ -86,17 +99,16 @@ fn create_synthetic_vault() -> SyntheticVault {
     let default_dir = vault_path.join("default");
     fs::create_dir_all(&default_dir).unwrap();
 
-    let password = "correct-master-password".to_string();
-    let salt_b64 = BASE64.encode(b"0123456789abcdef");
+    let password = random_password();
+    let salt_b64 = BASE64.encode(random_bytes::<16>());
     let iterations = 1000u32;
 
     let master_unlock_key = derive_keys(&password, &salt_b64, iterations).unwrap();
-    let raw_master = [0x11u8; 64];
-    let raw_overview = [0x22u8; 64];
+    let raw_master = random_bytes::<64>();
+    let raw_overview = random_bytes::<64>();
 
-    let enc_master_b64 = BASE64.encode(encrypt_opdata(&raw_master, &master_unlock_key, &[1u8; 16]));
-    let enc_overview_b64 =
-        BASE64.encode(encrypt_opdata(&raw_overview, &master_unlock_key, &[2u8; 16]));
+    let enc_master_b64 = BASE64.encode(encrypt_opdata(&raw_master, &master_unlock_key));
+    let enc_overview_b64 = BASE64.encode(encrypt_opdata(&raw_overview, &master_unlock_key));
 
     let vault_master_key: [u8; 64] = Sha512::digest(raw_master).into();
     let vault_overview_key: [u8; 64] = Sha512::digest(raw_overview).into();
@@ -117,16 +129,8 @@ fn create_synthetic_vault() -> SyntheticVault {
     fs::write(default_dir.join("profile.js"), profile_js).unwrap();
 
     // 2. folders.js (Work -> Dev hierarchy)
-    let work_ov = BASE64.encode(encrypt_opdata(
-        br#"{"title":"Work"}"#,
-        &vault_overview_key,
-        &[3u8; 16],
-    ));
-    let dev_ov = BASE64.encode(encrypt_opdata(
-        br#"{"title":"Dev"}"#,
-        &vault_overview_key,
-        &[4u8; 16],
-    ));
+    let work_ov = BASE64.encode(encrypt_opdata(br#"{"title":"Work"}"#, &vault_overview_key));
+    let dev_ov = BASE64.encode(encrypt_opdata(br#"{"title":"Dev"}"#, &vault_overview_key));
     let folders_js = format!(
         "loadFolders({});",
         json!({
@@ -144,19 +148,13 @@ fn create_synthetic_vault() -> SyntheticVault {
                      trashed: bool,
                      fave: i64,
                      folder: Option<&str>| {
-        let mut item_key = [0u8; 64];
-        item_key.fill(0x33);
+        let item_key = random_bytes::<64>();
         let o_b64 = BASE64.encode(encrypt_opdata(
             ov_json.to_string().as_bytes(),
             &vault_overview_key,
-            &[5u8; 16],
         ));
-        let k_b64 = BASE64.encode(encrypt_item_key(&item_key, &vault_master_key, &[6u8; 16]));
-        let d_b64 = BASE64.encode(encrypt_opdata(
-            det_json.to_string().as_bytes(),
-            &item_key,
-            &[7u8; 16],
-        ));
+        let k_b64 = BASE64.encode(encrypt_item_key(&item_key, &vault_master_key));
+        let d_b64 = BASE64.encode(encrypt_opdata(det_json.to_string().as_bytes(), &item_key));
         json!({
             "uuid": uuid,
             "category": cat,
@@ -328,7 +326,8 @@ fn test_end_to_end_open_decrypt_merge_and_folders() {
     assert_eq!(profile.iterations, 1000);
 
     // Wrong password rejected
-    let err = open_and_decrypt_vault(&fixture.vault_path, "wrong-password");
+    let wrong_password = random_password();
+    let err = open_and_decrypt_vault(&fixture.vault_path, &wrong_password);
     assert!(matches!(err, Err(VaultError::Crypto(_))));
 
     // Correct password unlocks and decrypts all items

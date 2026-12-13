@@ -25,6 +25,7 @@ sha2 = "0.10"
 base64 = "0.22"
 subtle = "2"
 zeroize = { version = "1.8", features = ["derive"] }
+getrandom = "0.4"
 
 # Serialization & Formatting
 serde = { version = "1", features = ["derive"] }
