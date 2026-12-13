@@ -1,5 +1,6 @@
 package com.tapoviewer.model;
 
+import com.tapoviewer.cli.DatasetExtractor;
 import com.tapoviewer.math.SeizureDetector;
 import com.tapoviewer.math.TrackingPipeline;
 import com.tapoviewer.math.YoloPoseDetector;
@@ -58,7 +59,7 @@ public class SeizureVideoCalibrationTest {
             return;
         }
 
-        File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".mp4"));
+        File[] files = dir.listFiles((d, name) -> DatasetExtractor.isVideoFile(name));
         if (files == null || files.length == 0) {
             System.out.println("No MP4 videos found in " + datasetDir + ". Skipping dataset test.");
             return;
@@ -127,48 +128,58 @@ public class SeizureVideoCalibrationTest {
 
         try (FFmpegFrameGrabber grabber = new FFmpegFrameGrabber(videoFile)) {
             grabber.start();
+            double displayRot = grabber.getDisplayRotation();
             double srcFps = grabber.getFrameRate();
-            long frameStepNs = (srcFps > 1.0 && srcFps < 120.0)
-                    ? Math.round((2.0 / srcFps) * 1_000_000_000.0)
-                    : 100_000_000L; // 10 fps default
+            if (!Double.isFinite(srcFps) || srcFps < 1.0 || srcFps > 240.0) {
+                srcFps = 20.0;
+            }
+            int frameStride = Math.max(1, (int) Math.round(srcFps / 10.0));
+            long frameStepNs = Math.round(((double) frameStride / srcFps) * 1_000_000_000.0);
 
             OpenCVFrameConverter.ToMat toMatConverter = new OpenCVFrameConverter.ToMat();
             TrackingPipeline pipeline = new TrackingPipeline(true);
+            Mat rotatedMat = new Mat();
             long simTsNs = frameStepNs;
 
-            while (true) {
-                Frame frame = grabber.grabImage();
-                if (frame == null) break;
-                frameIdx++;
+            try {
+                while (true) {
+                    Frame frame = grabber.grabImage();
+                    if (frame == null) break;
+                    frameIdx++;
 
-                if (frameIdx > 1 && frameIdx % 2 == 0) {
-                    continue;
-                }
-
-                Mat mat = toMatConverter.convert(frame);
-                if (mat == null || mat.empty()) continue;
-
-                List<PoseDetection> detections = detector.detect(mat, 0.45f, 0.45f);
-                if (!detections.isEmpty()) {
-                    personDetectedCount++;
-                }
-
-                List<TrackedPerson> people = pipeline.processFrame(mat, detections, txDetector, simTsNs);
-                simTsNs += frameStepNs;
-
-                for (TrackedPerson p : people) {
-                    if (p.isFftConfirmed()) {
-                        fftSeizureCount++;
-                        frequenciesDetected.add(p.getPeakFrequencyHz());
+                    if ((frameIdx - 1) % frameStride != 0) {
+                        continue;
                     }
-                    if (p.isTransformerSeizureDetected()) {
-                        txSeizureCount++;
+
+                    Mat rawMat = toMatConverter.convert(frame);
+                    if (rawMat == null || rawMat.empty()) continue;
+
+                    Mat mat = DatasetExtractor.applyDisplayRotation(rawMat, displayRot, rotatedMat);
+
+                    List<PoseDetection> detections = detector.detect(mat, 0.45f, 0.45f);
+                    if (!detections.isEmpty()) {
+                        personDetectedCount++;
                     }
-                    maxAmplitudeSeen = Math.max(maxAmplitudeSeen, p.getPeakAmplitude());
-                    maxPowerSeen = Math.max(maxPowerSeen, p.getTotalPower());
-                    maxPaprSeen = Math.max(maxPaprSeen, p.getPapr());
-                    maxTxProbSeen = Math.max(maxTxProbSeen, p.getTransformerSeizureProb());
+
+                    List<TrackedPerson> people = pipeline.processFrame(mat, detections, txDetector, simTsNs);
+                    simTsNs += frameStepNs;
+
+                    for (TrackedPerson p : people) {
+                        if (p.isFftConfirmed()) {
+                            fftSeizureCount++;
+                            frequenciesDetected.add(p.getPeakFrequencyHz());
+                        }
+                        if (p.isTransformerSeizureDetected()) {
+                            txSeizureCount++;
+                        }
+                        maxAmplitudeSeen = Math.max(maxAmplitudeSeen, p.getPeakAmplitude());
+                        maxPowerSeen = Math.max(maxPowerSeen, p.getTotalPower());
+                        maxPaprSeen = Math.max(maxPaprSeen, p.getPapr());
+                        maxTxProbSeen = Math.max(maxTxProbSeen, p.getTransformerSeizureProb());
+                    }
                 }
+            } finally {
+                rotatedMat.release();
             }
 
             grabber.stop();

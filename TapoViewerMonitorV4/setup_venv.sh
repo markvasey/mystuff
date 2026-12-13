@@ -10,6 +10,6 @@ venv/bin/pip install --upgrade pip
 
 echo "=== Installing PyTorch, Transformers, NumPy, and ONNX ==="
 # Standard install will auto-fetch CUDA-enabled PyTorch on Linux
-venv/bin/pip install torch transformers numpy onnx onnxscript
+venv/bin/pip install torch transformers accelerate numpy onnx onnxscript
 
 echo "=== Setup Complete! ==="

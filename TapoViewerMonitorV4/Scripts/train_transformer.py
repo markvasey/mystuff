@@ -120,6 +120,8 @@ def discover_video_jsons(root_dir: str):
                 continue
             fpath = os.path.join(root, fname)
             rel = os.path.relpath(fpath, root_dir).lower()
+            if "duplicate" in rel:
+                continue
             if "evaluation" in rel or "eval" in rel or "test" in rel:
                 eval_files.append(fpath)
             elif "training" in rel or "train" in rel or "calibration" in rel:
@@ -177,7 +179,7 @@ class SkeletalDataset(Dataset):
                     data = json.load(f)
 
                 label = int(data["label"])
-                fps = float(data.get("fps", 20.0)) / 2.0  # Frame-skipped effective rate
+                fps = float(data.get("effectiveFps", float(data.get("fps", 20.0)) / 2.0))
                 raw_features = [frame["features"] for frame in data["sequence"]]
                 if len(raw_features) < seq_len:
                     continue
@@ -199,7 +201,7 @@ class SkeletalDataset(Dataset):
                 ictal_intervals = data.get("ictal_intervals")
                 frame_indices = [frame.get("frameIdx", i * 2 + 1) for i, frame in enumerate(data["sequence"])]
 
-                step = stride if augment else seq_len
+                step = (1 if (augment and label == 0) else stride) if augment else seq_len
                 for start_idx in range(0, len(feat_arr) - seq_len + 1, step):
                     end_idx = start_idx + seq_len
                     win_label = label
@@ -340,7 +342,9 @@ class SeizureTransformer(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer, num_layers=num_layers, enable_nested_tensor=False
+        )
 
         self.classifier = nn.Sequential(
             nn.Linear(d_model, d_model),
@@ -475,8 +479,8 @@ def main():
         learning_rate=args.lr,
         weight_decay=0.01,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.1,
-        logging_steps=10,
+        warmup_steps=50,
+        logging_steps=20,
         eval_strategy="epoch",
         save_strategy="epoch",
         save_total_limit=2,
@@ -537,26 +541,74 @@ def main():
     else:
         best_model = model._orig_mod if hasattr(model, "_orig_mod") else model
 
-    best_model = best_model.cpu()
-    onnx_model = ONNXWrapper(best_model)
-    onnx_model.eval()
+    # Video-level blind evaluation summary (checks sensitivity on held-out seizure videos & specificity on non-seizures)
+    print("\n--- BLIND VIDEO-LEVEL EVALUATION (Held-out Evaluation_* videos) ---")
+    best_model = best_model.cpu().eval()
+    onnx_model = ONNXWrapper(best_model).eval()
+    per_video = {}
+    with torch.no_grad():
+        for (win, lbl), vid in zip(val_dataset.samples, val_dataset.video_ids):
+            prob = float(onnx_model(torch.tensor(win, dtype=torch.float32).unsqueeze(0))[0, 1].item())
+            rec = per_video.setdefault(vid, {"label": lbl, "probs": []})
+            rec["probs"].append(prob)
+    tp_v = tn_v = fp_v = fn_v = 0
+    for vid in sorted(per_video):
+        rec = per_video[vid]
+        probs = rec["probs"]
+        max_p = max(probs)
+        mean_p = sum(probs) / len(probs)
+        n_high = sum(1 for p in probs if p >= 0.72)
+        pred_sz = n_high >= 2
+        lbl = rec["label"]
+        if lbl == 1 and pred_sz: tp_v += 1
+        elif lbl == 1 and not pred_sz: fn_v += 1
+        elif lbl == 0 and not pred_sz: tn_v += 1
+        else: fp_v += 1
+        print(f"  {vid:<42} | label={lbl} | win={len(probs):3d} | >=0.72:{n_high:3d} | maxP={max_p:.3f} | meanP={mean_p:.3f} | {'SEIZURE' if pred_sz else 'NORMAL'}")
+    print(f"Video-level Sensitivity: {tp_v}/{tp_v + fn_v} | Video-level Specificity: {tn_v}/{tn_v + fp_v}\n")
 
     dummy_input = torch.ones((1, args.seq_len, feature_dim), dtype=torch.float32)
     print(f"Exporting final optimized model (feature_dim={feature_dim}) to {args.export_onnx}...")
 
-    torch.onnx.export(
-        onnx_model,
-        dummy_input,
-        args.export_onnx,
-        input_names=["input_features"],
-        output_names=["probabilities"],
-        dynamic_axes={
-            "input_features": {0: "batch_size", 1: "sequence_length"},
-            "probabilities": {0: "batch_size"},
-        },
-        opset_version=17,
-    )
-    print("ONNX model successfully exported!")
+    # Export single self-contained ONNX compatible with ONNX Runtime 1.22.0 (IR <= 10, no external .data)
+    try:
+        torch.onnx.export(
+            onnx_model,
+            dummy_input,
+            args.export_onnx,
+            input_names=["input_features"],
+            output_names=["probabilities"],
+            dynamic_axes={
+                "input_features": {0: "batch_size", 1: "sequence_length"},
+                "probabilities": {0: "batch_size"},
+            },
+            opset_version=17,
+            dynamo=False,
+        )
+    except TypeError:
+        torch.onnx.export(
+            onnx_model,
+            dummy_input,
+            args.export_onnx,
+            input_names=["input_features"],
+            output_names=["probabilities"],
+            dynamic_axes={
+                "input_features": {0: "batch_size", 1: "sequence_length"},
+                "probabilities": {0: "batch_size"},
+            },
+            opset_version=17,
+        )
+
+    # Ensure single self-contained file and IR version <= 10 for ONNX Runtime 1.22.0
+    import onnx
+    exported = onnx.load(args.export_onnx, load_external_data=True)
+    if exported.ir_version > 10:
+        exported.ir_version = 10
+    onnx.save_model(exported, args.export_onnx, save_as_external_data=False)
+    data_sidecar = args.export_onnx + ".data"
+    if os.path.exists(data_sidecar):
+        os.remove(data_sidecar)
+    print(f"ONNX model successfully exported! (IR v{exported.ir_version}, opset {exported.opset_import[0].version}, {os.path.getsize(args.export_onnx):,} bytes)")
 
 
 if __name__ == "__main__":

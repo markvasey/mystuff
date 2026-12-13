@@ -1,5 +1,6 @@
 package com.tapoviewer.math;
 
+import com.tapoviewer.cli.DatasetExtractor;
 import com.tapoviewer.model.TrackedPerson;
 import com.tapoviewer.model.ZoneStore;
 import com.tapoviewer.ui.AlarmManager;
@@ -222,6 +223,31 @@ public class TrackingPipelineTest {
         assertTrue(badge.contains("CPU 24%"), badge);
         assertTrue(badge.contains("GPU 48%"), badge);
         assertTrue(badge.contains("56°C"), badge);
+    }
+
+    @Test
+    public void testDatasetExtractorRotationAndVideoExtensions() {
+        assertTrue(DatasetExtractor.isVideoFile("clip.mp4"));
+        assertTrue(DatasetExtractor.isVideoFile("CLIP.MP4"));
+        assertTrue(DatasetExtractor.isVideoFile("phone.mov"));
+        assertFalse(DatasetExtractor.isVideoFile("data.json"));
+
+        Mat landscape = Mat.zeros(720, 1280, CV_8UC3).asMat();
+        Mat dst = new Mat();
+        try {
+            // -90 deg displayRotation -> rotated 90 CW to 720x1280 portrait
+            Mat portrait = DatasetExtractor.applyDisplayRotation(landscape, -90.0, dst);
+            assertEquals(720, portrait.cols());
+            assertEquals(1280, portrait.rows());
+
+            // 0 deg -> unchanged
+            Mat same = DatasetExtractor.applyDisplayRotation(landscape, 0.0, dst);
+            assertEquals(1280, same.cols());
+            assertEquals(720, same.rows());
+        } finally {
+            landscape.release();
+            dst.release();
+        }
     }
 
     private static float[][] buildSeatedKeypoints(float cx, float shY, float wristOffset) {

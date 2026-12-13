@@ -164,7 +164,7 @@ public class SeizureDetectorTest {
     @Test
     public void testInferenceProbabilityInRange() {
         try (SeizureDetector detector = new SeizureDetector()) {
-            float[][] window = buildZeroWindow();
+            float[][] window = buildZeroWindow(detector.getExpectedFeatureDim());
             float prob = detector.predictProbability(window);
             // Probability must be a valid softmax output in [0, 1] or -1 on error
             assertTrue(prob >= 0.0f && prob <= 1.0f,
@@ -178,10 +178,30 @@ public class SeizureDetectorTest {
             // An all-zero window (all joints occluded) is an unusual input;
             // the model may classify it either way depending on training data.
             // The meaningful contract is that the output is a valid probability.
-            float[][] window = buildZeroWindow();
+            float[][] window = buildZeroWindow(detector.getExpectedFeatureDim());
             float prob = detector.predictProbability(window);
             assertTrue(prob >= 0.0f && prob <= 1.0f,
                     "P(seizure) for all-zero window must be a valid probability in [0,1], got: " + prob);
+        }
+    }
+
+    @Test
+    public void testV2BodyVelocityModelDimensionAndInference() {
+        try (SeizureDetector detector = new SeizureDetector()) {
+            assertEquals(SeizureDetector.BODY_VELOCITY_FEATURE_DIM, detector.getExpectedFeatureDim(),
+                    "Bundled v2 ONNX model should expect 85-D body-centric + velocity features.");
+            // Legacy 51-D window should be safely rejected with -1.0f
+            assertEquals(-1.0f, detector.predictProbability(buildZeroWindow(SeizureDetector.FEATURE_DIM)), 0.001f,
+                    "Wrong feature dimension (51-D into 85-D model) should return -1.");
+
+            TrackedPerson person = new TrackedPerson(new Rectangle(100, 100, 200, 100));
+            float[][] keypoints = buildDummyKeypoints(0.9f);
+            for (int i = 0; i < SeizureDetector.SEQ_LEN; i++) {
+                person.addSkeletalFrame(keypoints, 1280, 720);
+            }
+            float prob = detector.predictProbability(person.getBodyVelocityWindow());
+            assertTrue(prob >= 0.0f && prob <= 1.0f,
+                    "P(seizure) on TrackedPerson 85-D body-velocity window must be in [0, 1], got: " + prob);
         }
     }
 
@@ -228,7 +248,7 @@ public class SeizureDetectorTest {
                 final int idx = t;
                 threads[t] = new Thread(() -> {
                     try {
-                        float[][] window = buildZeroWindow();
+                        float[][] window = buildZeroWindow(detector.getExpectedFeatureDim());
                         results[idx] = detector.predictProbability(window);
                     } catch (Throwable e) {
                         errors[idx] = e;
@@ -364,9 +384,9 @@ public class SeizureDetectorTest {
         return kpts;
     }
 
-    /** Returns an all-zero {@code [SEQ_LEN][FEATURE_DIM]} window. */
-    private static float[][] buildZeroWindow() {
-        return new float[SeizureDetector.SEQ_LEN][SeizureDetector.FEATURE_DIM];
+    /** Returns an all-zero {@code [SEQ_LEN][featureDim]} window. */
+    private static float[][] buildZeroWindow(int featureDim) {
+        return new float[SeizureDetector.SEQ_LEN][featureDim];
     }
 }
 
