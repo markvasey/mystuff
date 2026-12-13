@@ -1,0 +1,238 @@
+package com.tapoviewer.math;
+
+import com.tapoviewer.model.TrackedPerson;
+import com.tapoviewer.model.ZoneStore;
+import com.tapoviewer.ui.AlarmManager;
+import com.tapoviewer.ui.SystemTelemetryMonitor;
+import com.tapoviewer.ui.VideoGridPanel;
+import org.bytedeco.opencv.opencv_core.Mat;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.awt.Rectangle;
+import java.awt.geom.Rectangle2D;
+import java.io.File;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.bytedeco.opencv.global.opencv_core.CV_8UC3;
+import static org.junit.jupiter.api.Assertions.*;
+
+public class TrackingPipelineTest {
+
+    @Test
+    public void testCalculateIoUExactAndPartialOverlap() {
+        Rectangle a = new Rectangle(0, 0, 100, 100);
+        Rectangle b = new Rectangle(0, 0, 100, 100);
+        Rectangle c = new Rectangle(50, 0, 100, 100);
+        Rectangle d = new Rectangle(200, 200, 50, 50);
+
+        assertEquals(1.0, TrackingPipeline.calculateIoU(a, b), 0.0001);
+        assertEquals(5000.0 / 15000.0, TrackingPipeline.calculateIoU(a, c), 0.0001);
+        assertEquals(0.0, TrackingPipeline.calculateIoU(a, d), 0.0001);
+    }
+
+    @Test
+    public void testRoiAndExclusionZoneManagement() {
+        TrackingPipeline pipeline = new TrackingPipeline(true);
+        assertNull(pipeline.getMonitoringRoi());
+        assertTrue(pipeline.getExclusionZones().isEmpty());
+
+        Rectangle2D.Double bedRoi = new Rectangle2D.Double(0.1, 0.2, 0.8, 0.7);
+        Rectangle2D.Double fanZone = new Rectangle2D.Double(0.0, 0.0, 0.2, 0.2);
+        pipeline.setMonitoringRoi(bedRoi);
+        pipeline.addExclusionZone(fanZone);
+
+        assertEquals(bedRoi, pipeline.getMonitoringRoi());
+        assertEquals(1, pipeline.getExclusionZones().size());
+
+        pipeline.clearExclusionZones();
+        assertTrue(pipeline.getExclusionZones().isEmpty());
+    }
+
+    @Test
+    public void testAlarmManagerMuteAndSnoozeLifecycle() {
+        AlarmManager am = new AlarmManager();
+        try {
+            assertFalse(am.isMuted());
+            assertFalse(am.isSnoozed());
+            assertFalse(am.isDesktopPopupEnabled(), "Desktop seizure alert popups must be off by default.");
+
+            am.setDesktopPopupEnabled(true);
+            assertTrue(am.isDesktopPopupEnabled());
+            am.setDesktopPopupEnabled(false);
+            assertFalse(am.isDesktopPopupEnabled());
+
+            am.setMuted(true);
+            assertTrue(am.isMuted());
+
+            am.snoozeMinutes(2);
+            assertTrue(am.isSnoozed());
+            assertTrue(am.getSnoozeRemainingSeconds() > 100);
+
+            am.clearSnooze();
+            assertFalse(am.isSnoozed());
+            assertEquals(0L, am.getSnoozeRemainingSeconds());
+        } finally {
+            am.shutdown();
+        }
+    }
+
+    @Test
+    public void testYoloPoseDetectorInitializesAndRunsWithCpuFallback() {
+        try (YoloPoseDetector detector = new YoloPoseDetector()) {
+            Mat blankFrame = Mat.zeros(360, 640, CV_8UC3).asMat();
+            try {
+                List<YoloPoseDetector.PoseDetection> detections = detector.detect(blankFrame, 0.5f, 0.45f);
+                assertNotNull(detections, "YOLO detect() must succeed cleanly on CUDA or CPU fallback.");
+            } finally {
+                blankFrame.release();
+            }
+        }
+    }
+
+    @Test
+    public void testGridModePaginationAndDimensions() {
+        assertEquals(1, VideoGridPanel.computePageCount(8, VideoGridPanel.GridMode.AUTO_FIT));
+        assertEquals(8, VideoGridPanel.computePageCount(8, VideoGridPanel.GridMode.SINGLE_1X1));
+        assertEquals(2, VideoGridPanel.computePageCount(8, VideoGridPanel.GridMode.GRID_2X2));
+        assertEquals(2, VideoGridPanel.computePageCount(5, VideoGridPanel.GridMode.GRID_2X2));
+        assertEquals(1, VideoGridPanel.computePageCount(8, VideoGridPanel.GridMode.GRID_3X3));
+        assertEquals(2, VideoGridPanel.computePageCount(10, VideoGridPanel.GridMode.GRID_3X3));
+
+        assertArrayEquals(new int[]{2, 2}, VideoGridPanel.computeGridDimensions(4, VideoGridPanel.GridMode.AUTO_FIT));
+        assertArrayEquals(new int[]{2, 3}, VideoGridPanel.computeGridDimensions(6, VideoGridPanel.GridMode.AUTO_FIT));
+        assertArrayEquals(new int[]{3, 3}, VideoGridPanel.computeGridDimensions(8, VideoGridPanel.GridMode.AUTO_FIT));
+        assertArrayEquals(new int[]{2, 2}, VideoGridPanel.computeGridDimensions(2, VideoGridPanel.GridMode.GRID_2X2));
+    }
+
+    @Test
+    public void testWallStarSmallJitterSuppressedAndFilteredAsStatic() {
+        // Reproduces the 20-inch wall LED star false detection: small 80x80 bbox with ~1.5px jitter
+        TrackingPipeline pipeline = new TrackingPipeline(true);
+        pipeline.setUseCudaMotion(false);
+        Mat blank = Mat.zeros(720, 1280, CV_8UC3).asMat();
+        try {
+            long ts = 100_000_000L;
+            List<TrackedPerson> visible = List.of();
+            for (int f = 0; f < 45; f++) {
+                float jitter = (f % 2 == 0) ? 0.0f : 1.5f;
+                float[][] kpts = new float[17][3];
+                // 5 star vertices mis-assigned to joints
+                kpts[0]  = new float[]{240 + jitter, 110 + jitter, 0.7f};
+                kpts[5]  = new float[]{220 + jitter, 130, 0.7f};
+                kpts[6]  = new float[]{260, 130 + jitter, 0.7f};
+                kpts[9]  = new float[]{205 + jitter, 145, 0.6f};
+                kpts[10] = new float[]{275, 145 + jitter, 0.6f};
+                var det = new YoloPoseDetector.PoseDetection(new Rectangle(200, 100, 80, 80), 0.62f, kpts);
+                visible = pipeline.processFrame(blank, List.of(det), null, ts);
+                ts += 100_000_000L;
+            }
+            assertTrue(visible.isEmpty(),
+                    "Stationary wall LED star with 1.5px jitter must be zeroed and hidden as a static object.");
+        } finally {
+            pipeline.reset();
+            blank.release();
+        }
+    }
+
+    @Test
+    public void testSeatedDeskTypingAndDiningTableSuppressed() {
+        // Upright person seated at desk/table: nose above level shoulders, steady torso, rhythmic wrist typing
+        float[][] prev = buildSeatedKeypoints(500, 300, 0.0f);
+        float[][] curr = buildSeatedKeypoints(500, 300, 8.0f); // hands moving while shoulders steady
+        assertTrue(TrackingPipeline.isUprightSeatedCalm(curr, prev),
+                "Upright head+shoulders with steady torso must be recognized as calm seated posture.");
+
+        // Verify mild typing/writing 3 Hz motion + high Transformer false positive does NOT alarm
+        TrackedPerson seated = new TrackedPerson(new Rectangle(380, 200, 240, 260), true);
+        seated.setUprightSeatedCalm(true);
+        for (int t = 0; t < 60; t++) {
+            double typing = 8.0 * Math.sin(2.0 * Math.PI * 3.0 * (t / 10.0));
+            seated.addSignedMotion(typing, 0.0, Math.abs(typing), 2);
+            seated.updateTransformerProbability(0.95f);
+        }
+        assertFalse(seated.isSeizureConfirmed(),
+                "Calm upright seated typing/writing must NOT trigger a seizure alarm.");
+    }
+
+    @Test
+    public void testSideProfileDeskTypingRecognizedAsSeated() {
+        // Side-view camera at a desk: only one shoulder visible, ear/eye above shoulder even while looking down
+        float[][] sideKpts = new float[17][3];
+        sideKpts[3] = new float[]{400, 245, 0.85f}; // Left ear
+        sideKpts[5] = new float[]{405, 295, 0.90f}; // Left shoulder only (right shoulder occluded)
+        sideKpts[7] = new float[]{425, 365, 0.85f}; // Left elbow
+        sideKpts[9] = new float[]{465, 385, 0.90f}; // Left wrist typing
+        sideKpts[11] = new float[]{410, 415, 0.75f}; // Left hip below shoulder
+        Rectangle sideBox = new Rectangle(360, 210, 140, 240);
+
+        assertTrue(TrackingPipeline.isUprightSeatedCalm(sideKpts, sideKpts, sideBox),
+                "Side-profile desk posture with single visible shoulder must be recognized as calm seated.");
+    }
+
+    @Test
+    public void testSeatedViolentUpperBodyThrashingNotSuppressed() {
+        // If head/shoulders themselves thrash >= 7px/frame, seated guard must stand down!
+        float[][] prev = buildSeatedKeypoints(500, 300, 0.0f);
+        float[][] curr = buildSeatedKeypoints(512, 305, 15.0f); // 13px torso/head displacement
+        assertFalse(TrackingPipeline.isUprightSeatedCalm(curr, prev),
+                "Violent upper-body thrashing while seated must NOT be suppressed.");
+    }
+
+    @Test
+    public void testMotionlessTransformerFalsePositiveBlocked() {
+        TrackedPerson person = new TrackedPerson(new Rectangle(100, 100, 200, 100), true);
+        for (int t = 0; t < 50; t++) {
+            person.addMotion(0.0);
+            person.updateTransformerProbability(0.98f);
+        }
+        assertFalse(person.isSeizureConfirmed(),
+                "Transformer must not trigger a convulsive seizure alarm on a motionless person.");
+    }
+
+    @Test
+    public void testZoneStorePersistsRoiAndDeadZones(@TempDir Path tempDir) {
+        File file = tempDir.resolve("test_zones.json").toFile();
+        ZoneStore writer = new ZoneStore(file);
+        writer.setMonitoringRoi("Ollie's Room", new Rectangle2D.Double(0.2, 0.3, 0.6, 0.5));
+        writer.addExclusionZone("Cinema Room", new Rectangle2D.Double(0.7, 0.1, 0.15, 0.15));
+
+        ZoneStore reader = new ZoneStore(file);
+        ZoneStore.CameraZones ollie = reader.getZones("Ollie's Room");
+        ZoneStore.CameraZones cinema = reader.getZones("Cinema Room");
+        assertNotNull(ollie);
+        assertNotNull(ollie.monitoringRoi);
+        assertEquals(0.2, ollie.monitoringRoi.x, 0.001);
+        assertNotNull(cinema);
+        assertEquals(1, cinema.exclusionZones.size());
+        assertEquals(0.7, cinema.exclusionZones.get(0).x, 0.001);
+    }
+
+    @Test
+    public void testSystemTelemetryParsersAndCompactBadge() {
+        long[] cpu = SystemTelemetryMonitor.parseProcStatLine("cpu  1000 50 300 4000 100 0 50 0 0 0");
+        assertNotNull(cpu);
+        assertEquals(5500L, cpu[0]);
+        assertEquals(4100L, cpu[1]);
+
+        var snap = new SystemTelemetryMonitor.Snapshot(
+                24.0, 512, 4096, true, "NVIDIA GeForce RTX 5060 Ti", 48.0, 2048.0, 16384.0, 56.0, 82.0);
+        String badge = snap.toCompactBadge();
+        assertTrue(badge.contains("CPU 24%"), badge);
+        assertTrue(badge.contains("GPU 48%"), badge);
+        assertTrue(badge.contains("56°C"), badge);
+    }
+
+    private static float[][] buildSeatedKeypoints(float cx, float shY, float wristOffset) {
+        float[][] k = new float[17][3];
+        k[0]  = new float[]{cx, shY - 55, 0.9f};              // Nose clearly above shoulders
+        k[5]  = new float[]{cx - 60, shY, 0.95f};             // Left shoulder
+        k[6]  = new float[]{cx + 60, shY + 2, 0.95f};         // Right shoulder (level)
+        k[7]  = new float[]{cx - 70, shY + 75, 0.85f};        // Left elbow
+        k[8]  = new float[]{cx + 70, shY + 75, 0.85f};        // Right elbow
+        k[9]  = new float[]{cx - 35 + wristOffset, shY + 95, 0.9f}; // Left wrist
+        k[10] = new float[]{cx + 35 - wristOffset, shY + 95, 0.9f}; // Right wrist
+        return k;
+    }
+}

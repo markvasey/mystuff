@@ -1,0 +1,393 @@
+package com.tapoviewer.ui;
+
+import com.tapoviewer.model.TrackedPerson;
+import io.github.hyeonmo.models.ptz.PtzType;
+
+import javax.swing.*;
+import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.awt.image.BufferedImage;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+/**
+ * Main application window with dark monitoring toolbar, grid layout &amp; pagination controls,
+ * offline camera status/retry/LAN-scan bar, active seizure alarm banner (with automatic
+ * jump-to-camera), and collapsible right sidebar.
+ */
+public class MainFrame extends JFrame {
+    private final VideoGridPanel videoGridPanel;
+    private final ControlPanel controlPanel;
+    private final AlarmManager alarmManager = new AlarmManager();
+    private final SystemTelemetryMonitor telemetryMonitor = new SystemTelemetryMonitor();
+    private final JSplitPane splitPane;
+
+    // Top alert & AI status toolbar
+    private final JLabel aiStatusLabel = new JLabel("Loading AI Models...");
+    private final JLabel sysTelemetryBadge = new JLabel("CPU --% | GPU --%");
+    private final JLabel alarmBannerLabel = new JLabel("  MONITORING — NORMAL  ");
+    private final JButton ackBtn = new JButton("Acknowledge");
+    private final JToggleButton muteBtn = new JToggleButton("Mute");
+    private final JCheckBox popupAlertsCheck = new JCheckBox("Popup Alerts", false);
+    private final JButton snoozeBtn = new JButton("Snooze 2m");
+    private final JButton testAlarmBtn = new JButton("Test Alarm");
+    private final JToggleButton sidebarToggleBtn = new JToggleButton("Sidebar", true);
+
+    // Grid layout & pagination strip
+    private final JComboBox<VideoGridPanel.GridMode> gridModeCombo =
+            new JComboBox<>(VideoGridPanel.GridMode.values());
+    private final JComboBox<TrackedPerson.TransformerMode> aiModeCombo =
+            new JComboBox<>(TrackedPerson.TransformerMode.values());
+    private final JButton prevPageBtn = new JButton("◀ Prev");
+    private final JLabel pageInfoLabel = new JLabel("Page 1 / 1");
+    private final JButton nextPageBtn = new JButton("Next ▶");
+    private final JCheckBox showOfflineCheck = new JCheckBox("Show Offline Tiles", false);
+
+    // Bottom offline-cameras notification strip
+    private final JPanel offlineBar = new JPanel(new BorderLayout(8, 0));
+    private final JLabel offlineLabel = new JLabel("");
+    private final JButton retryOfflineBtn = new JButton("Retry Offline");
+    private final JButton scanLanBtn = new JButton("Scan LAN");
+
+    private int lastDividerLocation = 1040;
+    private final javax.swing.Timer snoozeDisplayTimer;
+
+    public MainFrame() {
+        setTitle("TapoViewerMonitor V4 — eGPU Seizure Monitor");
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setSize(1380, 860);
+        setMinimumSize(new Dimension(980, 640));
+        setLayout(new BorderLayout());
+        setIconImage(createWindowIcon());
+
+        videoGridPanel = new VideoGridPanel();
+        videoGridPanel.setAlarmManager(alarmManager);
+        videoGridPanel.setTelemetryMonitor(telemetryMonitor);
+        controlPanel = new ControlPanel(videoGridPanel);
+
+        telemetryMonitor.addListener(snap -> SwingUtilities.invokeLater(() -> {
+            sysTelemetryBadge.setText(snap.toCompactBadge());
+            double peak = Math.max(snap.cpuPercent(), snap.gpuUtilPercent());
+            sysTelemetryBadge.setForeground(peak >= 88.0 ? DarkTheme.STATUS_ALARM
+                    : (peak >= 70.0 ? DarkTheme.STATUS_WARN : DarkTheme.TEXT_MUTED));
+        }));
+        telemetryMonitor.start();
+
+        // Left pane: Grid/Pagination bar + VideoGridPanel + Offline camera bar
+        JPanel leftWorkspace = new JPanel(new BorderLayout());
+        leftWorkspace.setBackground(DarkTheme.BG_DARKEST);
+        leftWorkspace.add(buildGridControlBar(), BorderLayout.NORTH);
+        leftWorkspace.add(videoGridPanel, BorderLayout.CENTER);
+        leftWorkspace.add(buildOfflineBar(), BorderLayout.SOUTH);
+
+        add(buildTopToolbar(), BorderLayout.NORTH);
+
+        splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftWorkspace, controlPanel);
+        splitPane.setResizeWeight(1.0);
+        splitPane.setDividerSize(6);
+        splitPane.setBorder(null);
+        add(splitPane, BorderLayout.CENTER);
+
+        // Wire AI model readiness
+        videoGridPanel.setOnModelsReadyListener(statusText -> {
+            aiStatusLabel.setText(statusText);
+            aiStatusLabel.setForeground(statusText.contains("Error") ? DarkTheme.STATUS_ALARM : DarkTheme.STATUS_OK);
+            if (!statusText.contains("Error")) {
+                controlPanel.onModelsReady();
+            }
+        });
+
+        // Wire pagination state updates
+        videoGridPanel.setPageStateListener(state -> SwingUtilities.invokeLater(() -> {
+            if (state.focusedCamera() != null) {
+                pageInfoLabel.setText("Focus: " + state.focusedCamera() + " (double-click to exit)");
+                prevPageBtn.setEnabled(false);
+                nextPageBtn.setEnabled(false);
+            } else {
+                pageInfoLabel.setText(String.format("Page %d / %d (%d cams)",
+                        state.currentPage(), state.totalPages(), state.totalCameras()));
+                boolean multiPage = state.totalPages() > 1;
+                prevPageBtn.setEnabled(multiPage);
+                nextPageBtn.setEnabled(multiPage);
+            }
+        }));
+
+        // Wire offline camera status strip
+        controlPanel.setCameraStatusListener((onlineCount, offlineMap) -> SwingUtilities.invokeLater(() -> {
+            if (offlineMap.isEmpty()) {
+                offlineBar.setVisible(false);
+            } else {
+                String summary = offlineMap.entrySet().stream()
+                        .map(e -> e.getKey() + " (" + shortIp(e.getValue()) + ")")
+                        .collect(Collectors.joining(", "));
+                offlineLabel.setText("  Offline (" + offlineMap.size() + "): " + summary);
+                offlineBar.setVisible(true);
+            }
+        }));
+
+        // Wire live alarm banner + auto-jump to off-page alarm camera
+        alarmManager.setUiAlertListener((cam, reason) -> SwingUtilities.invokeLater(() -> {
+            alarmBannerLabel.setText("  SEIZURE ALERT: " + cam + " (" + reason + ")  ");
+            alarmBannerLabel.setBackground(DarkTheme.STATUS_ALARM);
+            alarmBannerLabel.setForeground(Color.WHITE);
+            ackBtn.setVisible(true);
+            videoGridPanel.jumpToCamera(cam);
+        }));
+
+        snoozeDisplayTimer = new javax.swing.Timer(1000, e -> updateSnoozeButtonText());
+        snoozeDisplayTimer.start();
+
+        installKeyboardShortcuts();
+
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                snoozeDisplayTimer.stop();
+                telemetryMonitor.shutdown();
+                videoGridPanel.stop();
+                videoGridPanel.release();
+                controlPanel.release();
+                alarmManager.shutdown();
+            }
+        });
+    }
+
+    private JPanel buildTopToolbar() {
+        JPanel bar = new JPanel(new BorderLayout(8, 0));
+        bar.setBackground(DarkTheme.BG_DARKEST);
+        bar.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, DarkTheme.BORDER_SUBTLE),
+                BorderFactory.createEmptyBorder(5, 10, 5, 10)));
+
+        JPanel leftStatus = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        leftStatus.setOpaque(false);
+        aiStatusLabel.setFont(new Font("Monospaced", Font.BOLD, 12));
+        aiStatusLabel.setForeground(DarkTheme.ACCENT_SKY);
+        sysTelemetryBadge.setFont(new Font("Monospaced", Font.PLAIN, 11));
+        sysTelemetryBadge.setForeground(DarkTheme.TEXT_MUTED);
+        leftStatus.add(aiStatusLabel);
+        leftStatus.add(sysTelemetryBadge);
+        bar.add(leftStatus, BorderLayout.WEST);
+
+        JPanel centerPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 6, 0));
+        centerPanel.setOpaque(false);
+        alarmBannerLabel.setOpaque(true);
+        alarmBannerLabel.setBackground(DarkTheme.BG_ELEVATED);
+        alarmBannerLabel.setForeground(DarkTheme.STATUS_OK);
+        alarmBannerLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+        alarmBannerLabel.setBorder(BorderFactory.createEmptyBorder(4, 10, 4, 10));
+
+        ackBtn.setVisible(false);
+        ackBtn.addActionListener(e -> resetAlarmBanner());
+        centerPanel.add(alarmBannerLabel);
+        centerPanel.add(ackBtn);
+        bar.add(centerPanel, BorderLayout.CENTER);
+
+        JPanel rightPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
+        rightPanel.setOpaque(false);
+
+        muteBtn.setToolTipText("Mute or unmute audible seizure alarms");
+        muteBtn.addActionListener(e -> {
+            alarmManager.setMuted(muteBtn.isSelected());
+            muteBtn.setText(muteBtn.isSelected() ? "Muted" : "Mute");
+        });
+
+        popupAlertsCheck.setOpaque(false);
+        popupAlertsCheck.setToolTipText("Show desktop popup notifications on confirmed seizure alerts (off by default)");
+        popupAlertsCheck.addActionListener(e -> alarmManager.setDesktopPopupEnabled(popupAlertsCheck.isSelected()));
+
+        snoozeBtn.setToolTipText("Temporarily silence audible alarms for 2 minutes");
+        snoozeBtn.addActionListener(e -> {
+            if (alarmManager.isSnoozed()) {
+                alarmManager.clearSnooze();
+            } else {
+                alarmManager.snoozeMinutes(2);
+            }
+            updateSnoozeButtonText();
+        });
+
+        testAlarmBtn.setToolTipText("Play a test alarm chime to verify speaker volume");
+        testAlarmBtn.addActionListener(e -> alarmManager.playTestAlarm());
+
+        sidebarToggleBtn.setToolTipText("Show or hide the control sidebar");
+        sidebarToggleBtn.addActionListener(e -> toggleSidebar(sidebarToggleBtn.isSelected()));
+
+        rightPanel.add(popupAlertsCheck);
+        rightPanel.add(muteBtn);
+        rightPanel.add(snoozeBtn);
+        rightPanel.add(testAlarmBtn);
+        rightPanel.add(sidebarToggleBtn);
+        bar.add(rightPanel, BorderLayout.EAST);
+
+        return bar;
+    }
+
+    private JPanel buildGridControlBar() {
+        JPanel strip = new JPanel(new BorderLayout(8, 0));
+        strip.setBackground(DarkTheme.BG_SURFACE);
+        strip.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, DarkTheme.BORDER_SUBTLE),
+                BorderFactory.createEmptyBorder(4, 8, 4, 8)));
+
+        JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        left.setOpaque(false);
+        JLabel layoutLbl = new JLabel("Layout:");
+        layoutLbl.setForeground(DarkTheme.TEXT_MUTED);
+        gridModeCombo.setToolTipText("Auto-Fit all cameras to screen, or use paged 1×1 / 2×2 / 3×3 tiles");
+        gridModeCombo.addActionListener(e -> {
+            VideoGridPanel.GridMode selected = (VideoGridPanel.GridMode) gridModeCombo.getSelectedItem();
+            if (selected != null) {
+                videoGridPanel.setGridMode(selected);
+            }
+        });
+        prevPageBtn.addActionListener(e -> videoGridPanel.prevPage());
+        nextPageBtn.addActionListener(e -> videoGridPanel.nextPage());
+        prevPageBtn.setEnabled(false);
+        nextPageBtn.setEnabled(false);
+        pageInfoLabel.setForeground(DarkTheme.TEXT_PRIMARY);
+        pageInfoLabel.setFont(new Font("Monospaced", Font.PLAIN, 12));
+
+        left.add(layoutLbl);
+        left.add(gridModeCombo);
+        left.add(prevPageBtn);
+        left.add(pageInfoLabel);
+        left.add(nextPageBtn);
+
+        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        right.setOpaque(false);
+        JLabel aiLbl = new JLabel("Engine:");
+        aiLbl.setForeground(DarkTheme.TEXT_MUTED);
+        aiModeCombo.setToolTipText("FFT + TX Assist (recommended: motion-gated), FFT + TX Full, or FFT Only");
+        aiModeCombo.addActionListener(e -> {
+            TrackedPerson.TransformerMode selected = (TrackedPerson.TransformerMode) aiModeCombo.getSelectedItem();
+            if (selected != null) {
+                videoGridPanel.setTransformerMode(selected);
+            }
+        });
+        showOfflineCheck.setOpaque(false);
+        showOfflineCheck.setToolTipText("Include offline cameras as auto-reconnecting tiles in the grid");
+        showOfflineCheck.addActionListener(e -> controlPanel.setShowOfflineTiles(showOfflineCheck.isSelected()));
+        JButton quickScanBtn = new JButton("Scan LAN");
+        quickScanBtn.setToolTipText("Scan local subnet for Tapo cameras whose DHCP IP changed");
+        quickScanBtn.addActionListener(e -> controlPanel.scanLanForUnlistedCameras(this));
+        right.add(aiLbl);
+        right.add(aiModeCombo);
+        right.add(showOfflineCheck);
+        right.add(quickScanBtn);
+
+        strip.add(left, BorderLayout.WEST);
+        strip.add(right, BorderLayout.EAST);
+        return strip;
+    }
+
+    private JPanel buildOfflineBar() {
+        offlineBar.setBackground(new Color(45, 28, 16));
+        offlineBar.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(1, 0, 0, 0, DarkTheme.STATUS_WARN),
+                BorderFactory.createEmptyBorder(4, 8, 4, 8)));
+
+        offlineLabel.setForeground(DarkTheme.STATUS_WARN);
+        offlineLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
+        actions.setOpaque(false);
+        retryOfflineBtn.setToolTipText("Immediately probe offline cameras (also retries automatically every 30s)");
+        retryOfflineBtn.addActionListener(e -> controlPanel.retryOfflineCamerasNow());
+        scanLanBtn.setToolTipText("Scan LAN for Tapo cameras that received a new DHCP IP");
+        scanLanBtn.addActionListener(e -> controlPanel.scanLanForUnlistedCameras(this));
+
+        actions.add(retryOfflineBtn);
+        actions.add(scanLanBtn);
+
+        offlineBar.add(offlineLabel, BorderLayout.CENTER);
+        offlineBar.add(actions, BorderLayout.EAST);
+        offlineBar.setVisible(false);
+        return offlineBar;
+    }
+
+    private static String shortIp(String ip) {
+        if (ip == null) return "?";
+        int idx = ip.lastIndexOf('.');
+        return idx >= 0 ? ip.substring(idx) : ip;
+    }
+
+    private void resetAlarmBanner() {
+        alarmBannerLabel.setText("  MONITORING — NORMAL  ");
+        alarmBannerLabel.setBackground(DarkTheme.BG_ELEVATED);
+        alarmBannerLabel.setForeground(DarkTheme.STATUS_OK);
+        ackBtn.setVisible(false);
+    }
+
+    private void updateSnoozeButtonText() {
+        if (alarmManager.isSnoozed()) {
+            long rem = alarmManager.getSnoozeRemainingSeconds();
+            snoozeBtn.setText(String.format("Snoozed (%ds)", rem));
+        } else {
+            snoozeBtn.setText("Snooze 2m");
+        }
+    }
+
+    private void toggleSidebar(boolean show) {
+        if (show) {
+            controlPanel.setVisible(true);
+            splitPane.setDividerSize(6);
+            splitPane.setDividerLocation(Math.min(lastDividerLocation, getWidth() - 295));
+        } else {
+            lastDividerLocation = splitPane.getDividerLocation();
+            controlPanel.setVisible(false);
+            splitPane.setDividerSize(0);
+        }
+        revalidate();
+    }
+
+    private void installKeyboardShortcuts() {
+        JRootPane root = getRootPane();
+        InputMap im = root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW);
+        ActionMap am = root.getActionMap();
+
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_UP, KeyEvent.ALT_DOWN_MASK), "ptz-up",
+                () -> controlPanel.nudgePtz(PtzType.UP));
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, KeyEvent.ALT_DOWN_MASK), "ptz-down",
+                () -> controlPanel.nudgePtz(PtzType.DOWN));
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_LEFT, KeyEvent.ALT_DOWN_MASK), "ptz-left",
+                () -> controlPanel.nudgePtz(PtzType.LEFT));
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_RIGHT, KeyEvent.ALT_DOWN_MASK), "ptz-right",
+                () -> controlPanel.nudgePtz(PtzType.RIGHT));
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_UP, 0), "grid-prev", videoGridPanel::prevPage);
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_DOWN, 0), "grid-next", videoGridPanel::nextPage);
+    }
+
+    private static void bindKey(InputMap im, ActionMap am, KeyStroke ks, String name, Runnable action) {
+        im.put(ks, name);
+        am.put(name, new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                action.run();
+            }
+        });
+    }
+
+    /** Generates a crisp 64×64 window/taskbar icon matching assets/icon.svg. */
+    private static Image createWindowIcon() {
+        BufferedImage img = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = img.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setColor(DarkTheme.BG_DARKEST);
+        g.fillRoundRect(2, 2, 60, 60, 14, 14);
+        g.setColor(DarkTheme.ACCENT_SKY);
+        g.setStroke(new BasicStroke(3f));
+        g.drawOval(16, 10, 32, 32);
+        g.setColor(DarkTheme.STATUS_ALARM);
+        g.fillOval(46, 12, 7, 7);
+        g.setColor(DarkTheme.STATUS_OK);
+        g.setStroke(new BasicStroke(2.5f));
+        int[] xs = {8, 18, 23, 28, 33, 39, 44, 56};
+        int[] ys = {50, 50, 42, 56, 38, 56, 50, 50};
+        g.drawPolyline(xs, ys, xs.length);
+        g.dispose();
+        return img;
+    }
+}

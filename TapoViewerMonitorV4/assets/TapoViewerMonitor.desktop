@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TapoViewerMonitor
+GenericName=Multi-Camera Seizure Monitor
+Comment=eGPU-accelerated Tapo RTSP camera monitor with dual-engine epilepsy seizure detection
+Exec=/home/markvasey/Dropbox/GitHub/mystuff/TapoViewerMonitorV4/launch_desktop.sh
+Path=/home/markvasey/Dropbox/GitHub/mystuff/TapoViewerMonitorV4
+Icon=/home/markvasey/Dropbox/GitHub/mystuff/TapoViewerMonitorV4/assets/icon.svg
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=tapo;camera;rtsp;seizure;epilepsy;monitor;onvif;
+StartupNotify=true
+StartupWMClass=com-tapoviewer-TapoViewerMonitorApp

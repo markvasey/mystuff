@@ -1,0 +1,792 @@
+package com.tapoviewer.model;
+
+import com.tapoviewer.math.SeizureDetector;
+import org.bytedeco.opencv.opencv_core.Mat;
+import org.jtransforms.fft.DoubleFFT_1D;
+
+import java.awt.Rectangle;
+import java.util.Arrays;
+import java.util.LinkedList;
+
+/**
+ * Per-person state machine combining:
+ * <ol>
+ *   <li>Hann-windowed, true-PSD FFT clonic/tonic rhythm analysis (supporting both signed 2D
+ *       directional velocity and scalar pixel-motion fallback), with dynamic FPS adaptation.</li>
+ *   <li>Upright seated/desk posture guard (suppresses calm typing/writing/talking while still
+ *       allowing violent whole-body convulsions).</li>
+ *   <li>32-frame circular skeletal buffers in both v1 (51-D, {@code 1/maxDim}) and v2
+ *       body-centric+velocity (85-D) formats for the Spatio-Temporal Transformer.</li>
+ *   <li>Motion-gated Transformer EMA hysteresis and configurable fusion modes
+ *       ({@link TransformerMode}).</li>
+ *   <li>Static-object suppression (filters stationary wall/furniture false detections).</li>
+ * </ol>
+ */
+public class TrackedPerson {
+
+    /** Controls how the Spatio-Temporal Transformer fuses with the FFT engine. */
+    public enum TransformerMode {
+        CORROBORATE("FFT + TX Assist"),
+        INDEPENDENT("FFT + TX Full"),
+        OFF("FFT Only");
+
+        private final String label;
+        TransformerMode(String label) { this.label = label; }
+        @Override public String toString() { return label; }
+    }
+
+    private Rectangle bounds;
+    private Mat lastGrayRegion;
+
+    // Static-object spatial anchor tracking
+    private final double anchorCenterX;
+    private final double anchorCenterY;
+    private double maxCenterExcursionPx = 0.0;
+
+    // Joint coordinate history
+    private float[][] prevKeypoints;
+    private float[][] lastKeypoints; // [17][3] (x, y, conf)
+
+    // ── Skeletal Feature Buffers (for Transformer inference) ──────────────────
+    private final float[][] skeletalBuffer =
+            new float[SeizureDetector.SEQ_LEN][SeizureDetector.FEATURE_DIM];
+    private final float[][] bodyVelocityBuffer =
+            new float[SeizureDetector.SEQ_LEN][SeizureDetector.BODY_VELOCITY_FEATURE_DIM];
+    private final float[] prevBodyCoords = new float[17 * 2];
+    private boolean hasPrevBodyCoords = false;
+
+    private int skeletalHead = 0;
+    private int skeletalCount = 0;
+
+    // ── Transformer Smoothing, Motion Gate & Hysteresis ───────────────────────
+    private static final float TX_EMA_ALPHA = 0.45f;
+    private static final float TX_WARNING_THRESHOLD = 0.52f;
+    private static final float TX_CONFIRM_THRESHOLD = 0.72f;
+    private static final float TX_FAST_CONFIRM_THRESHOLD = 0.85f;
+    private static final int TX_CONFIRM_CONSECUTIVE = 3;
+    private static final int TX_FAST_CONFIRM_CONSECUTIVE = 2;
+
+    private TransformerMode transformerMode = TransformerMode.CORROBORATE;
+    private boolean transformerSeizure = false;
+    private boolean transformerWarning = false;
+    private boolean directTransformerOverride = false;
+    private float transformerSeizureProb = 0.0f;
+    private boolean hasTransformerSample = false;
+    private int consecutiveTxConfirmFrames = 0;
+    private int consecutiveTxFastConfirmFrames = 0;
+
+    // ── Posture Guard State (sitting at desk / dining table vs lying/thrashing)
+    private boolean uprightSeatedCalm = false;
+    private int seatedHoldFrames = 0;
+
+    // ── Motion & Directional Velocity History for FFT ─────────────────────────
+    private final LinkedList<Double> motionHistory = new LinkedList<>();
+    private final LinkedList<Double> vxHistory = new LinkedList<>();
+    private final LinkedList<Double> vyHistory = new LinkedList<>();
+    private final int historySize;
+    private final boolean frameSkipping;
+    private final double[] hannWindow;
+    private final double[] fftBuf1;
+    private final double[] fftBuf2;
+
+    private double effectiveFps;
+    private double resolutionHz;
+    private int minBin;
+    private int maxBin;
+    private int activeLimbsCount = 0;
+    private double recentMeanMotion = 0.0;
+
+    private final DoubleFFT_1D fft;
+
+    private static final double MIN_SEIZURE_MOTION = 50.0;
+    private static final double MIN_TX_RECENT_MEAN_MOTION = 2.5;
+    private static final double SEATED_OVERRIDE_MIN_AMP = 750.0;
+
+    // Two-stage FFT seizure validation fields
+    private final java.util.Queue<Boolean> warningHistory = new LinkedList<>();
+    private final int densityWindowSize;
+    private final int confirmationThresholdFrames;
+    private int warningFrameCount = 0;
+
+    private boolean seizureWarning = false;
+    private boolean seizureConfirmed = false;
+    private boolean seizureDetected = false;
+    private boolean tonicWarning = false;
+
+    private int consecutiveSeizureFrames = 0;
+    private int consecutiveTonicFrames = 0;
+    private int lastSeenFrames = 0;
+    private int totalTrackedFrames = 0;
+    private double cumulativeMotion = 0;
+
+    // Real-time tracking frequency telemetry
+    private double peakFrequencyHz = 0.0;
+    private double peakAmplitude = 0.0;
+    private double totalPower = 0.0;
+    private double papr = 0.0;
+
+    // ── Sparkline Telemetry Ring Buffer (UI visualization) ────────────────────
+    public static final int SPARKLINE_CAPACITY = 80;
+    private final float[] motionSparkline = new float[SPARKLINE_CAPACITY];
+    private final float[] txProbSparkline = new float[SPARKLINE_CAPACITY];
+    private int sparklineHead = 0;
+    private int sparklineCount = 0;
+
+    public TrackedPerson(Rectangle bounds) {
+        this(bounds, false);
+    }
+
+    public TrackedPerson(Rectangle bounds, boolean frameSkipping) {
+        this.bounds = bounds;
+        this.anchorCenterX = (bounds != null) ? bounds.getCenterX() : 0.0;
+        this.anchorCenterY = (bounds != null) ? bounds.getCenterY() : 0.0;
+        this.frameSkipping = frameSkipping;
+        if (frameSkipping) {
+            this.historySize = 32;
+            this.effectiveFps = 10.0;
+            this.densityWindowSize = 150; // 15 seconds @ 10 fps
+            this.confirmationThresholdFrames = 5; // 0.5 seconds
+        } else {
+            this.historySize = 64;
+            this.effectiveFps = 20.0;
+            this.densityWindowSize = 300; // 15 seconds @ 20 fps
+            this.confirmationThresholdFrames = 10; // 0.5 seconds
+        }
+        recomputeFrequencyBins();
+        this.fft = new DoubleFFT_1D(historySize);
+        this.fftBuf1 = new double[historySize];
+        this.fftBuf2 = new double[historySize];
+        this.hannWindow = new double[historySize];
+        for (int i = 0; i < historySize; i++) {
+            this.hannWindow[i] = 1.0 - Math.cos((2.0 * Math.PI * i) / (historySize - 1));
+        }
+    }
+
+    public void setTransformerMode(TransformerMode mode) {
+        if (mode != null) {
+            this.transformerMode = mode;
+        }
+    }
+
+    public TransformerMode getTransformerMode() {
+        return transformerMode;
+    }
+
+    public void setUprightSeatedCalm(boolean uprightSeatedCalm) {
+        if (uprightSeatedCalm) {
+            this.uprightSeatedCalm = true;
+            this.seatedHoldFrames = 15; // Sticky ~1.5s hold prevents brief head-nod/keyboard-look dropouts
+        } else if (seatedHoldFrames > 0) {
+            seatedHoldFrames--;
+            this.uprightSeatedCalm = true;
+        } else {
+            this.uprightSeatedCalm = false;
+        }
+    }
+
+    /** Immediately clears sticky seated hold when violent upper-body/torso motion occurs. */
+    public void clearUprightSeatedHold() {
+        this.seatedHoldFrames = 0;
+        this.uprightSeatedCalm = false;
+    }
+
+    public boolean isUprightSeatedCalm() {
+        return uprightSeatedCalm;
+    }
+
+    private void recomputeFrequencyBins() {
+        this.resolutionHz = effectiveFps / historySize;
+        int nyquistBin = historySize / 2;
+        this.minBin = Math.max(1, (int) Math.round(2.0 / resolutionHz));
+        this.maxBin = Math.min(nyquistBin, (int) Math.round(4.5 / resolutionHz));
+        if (this.maxBin < this.minBin) {
+            this.maxBin = this.minBin;
+        }
+    }
+
+    public void updateEffectiveFps(double measuredFps) {
+        if (Double.isFinite(measuredFps) && measuredFps >= 4.0 && measuredFps <= 60.0) {
+            this.effectiveFps = 0.2 * measuredFps + 0.8 * this.effectiveFps;
+            recomputeFrequencyBins();
+        }
+    }
+
+    public double getEffectiveFps() { return effectiveFps; }
+
+    public Rectangle getBounds() { return bounds; }
+
+    public void setBounds(Rectangle bounds) {
+        this.bounds = bounds;
+        if (bounds != null) {
+            double dist = Math.hypot(bounds.getCenterX() - anchorCenterX, bounds.getCenterY() - anchorCenterY);
+            if (dist > maxCenterExcursionPx) {
+                maxCenterExcursionPx = dist;
+            }
+        }
+    }
+
+    public Mat getLastGrayRegion() { return lastGrayRegion; }
+    public void setLastGrayRegion(Mat lastGrayRegion) {
+        if (this.lastGrayRegion != null) {
+            this.lastGrayRegion.release();
+        }
+        this.lastGrayRegion = lastGrayRegion;
+    }
+
+    public float[][] getPrevKeypoints() { return prevKeypoints; }
+    public float[][] getLastKeypoints() { return lastKeypoints; }
+    public void setLastKeypoints(float[][] keypoints) {
+        this.prevKeypoints = this.lastKeypoints;
+        this.lastKeypoints = keypoints;
+    }
+
+    // ── Skeletal Feature Buffer API ───────────────────────────────────────────
+
+    public void addSkeletalFrame(float[][] keypoints, int frameW, int frameH) {
+        float[] feature = new float[SeizureDetector.FEATURE_DIM];
+        float maxDim = Math.max(1.0f, Math.max(frameW, frameH));
+        float invMax = 1.0f / maxDim;
+
+        for (int j = 0; j < 17; j++) {
+            float conf = keypoints[j][2];
+            if (conf >= 0.3f) {
+                feature[3 * j]     = Math.min(1.0f, Math.max(0.0f, keypoints[j][0] * invMax));
+                feature[3 * j + 1] = Math.min(1.0f, Math.max(0.0f, keypoints[j][1] * invMax));
+            } else {
+                feature[3 * j]     = 0.0f;
+                feature[3 * j + 1] = 0.0f;
+            }
+            feature[3 * j + 2] = conf;
+        }
+
+        float[] bodyVel = buildBodyVelocityFeature(keypoints);
+
+        skeletalBuffer[skeletalHead] = feature;
+        bodyVelocityBuffer[skeletalHead] = bodyVel;
+        skeletalHead = (skeletalHead + 1) % SeizureDetector.SEQ_LEN;
+        if (skeletalCount < SeizureDetector.SEQ_LEN) skeletalCount++;
+    }
+
+    public void addOccludedSkeletalFrame() {
+        if (skeletalCount == 0) return;
+        int prevIdx = (skeletalHead - 1 + SeizureDetector.SEQ_LEN) % SeizureDetector.SEQ_LEN;
+        float[] prevV1 = skeletalBuffer[prevIdx];
+        float[] nextV1 = Arrays.copyOf(prevV1, prevV1.length);
+        for (int j = 0; j < 17; j++) {
+            nextV1[3 * j + 2] *= 0.90f;
+            if (nextV1[3 * j + 2] < 0.3f) {
+                nextV1[3 * j] = 0.0f;
+                nextV1[3 * j + 1] = 0.0f;
+            }
+        }
+
+        float[] prevV2 = bodyVelocityBuffer[prevIdx];
+        float[] nextV2 = Arrays.copyOf(prevV2, prevV2.length);
+        for (int j = 0; j < 17; j++) {
+            nextV2[5 * j + 2] = 0.0f;
+            nextV2[5 * j + 3] = 0.0f;
+            nextV2[5 * j + 4] *= 0.90f;
+            if (nextV2[5 * j + 4] < 0.3f) {
+                nextV2[5 * j] = 0.0f;
+                nextV2[5 * j + 1] = 0.0f;
+            }
+        }
+
+        skeletalBuffer[skeletalHead] = nextV1;
+        bodyVelocityBuffer[skeletalHead] = nextV2;
+        skeletalHead = (skeletalHead + 1) % SeizureDetector.SEQ_LEN;
+        if (skeletalCount < SeizureDetector.SEQ_LEN) skeletalCount++;
+    }
+
+    private float[] buildBodyVelocityFeature(float[][] keypoints) {
+        float[] feat = new float[SeizureDetector.BODY_VELOCITY_FEATURE_DIM];
+
+        float cx = 0f, cy = 0f;
+        int centerCount = 0;
+        int[] torsoJoints = {5, 6, 11, 12};
+        for (int j : torsoJoints) {
+            if (keypoints[j][2] >= 0.3f) {
+                cx += keypoints[j][0];
+                cy += keypoints[j][1];
+                centerCount++;
+            }
+        }
+        if (centerCount > 0) {
+            cx /= centerCount;
+            cy /= centerCount;
+        } else if (bounds != null) {
+            cx = bounds.x + bounds.width * 0.5f;
+            cy = bounds.y + bounds.height * 0.5f;
+        }
+
+        float scale = 100.0f;
+        if (bounds != null && bounds.width > 0 && bounds.height > 0) {
+            scale = (float) Math.hypot(bounds.width, bounds.height);
+        }
+        scale = Math.max(scale, 20.0f);
+        float invScale = 1.0f / scale;
+
+        for (int j = 0; j < 17; j++) {
+            float conf = keypoints[j][2];
+            if (conf >= 0.3f) {
+                float rx = Math.max(-2.0f, Math.min(2.0f, (keypoints[j][0] - cx) * invScale));
+                float ry = Math.max(-2.0f, Math.min(2.0f, (keypoints[j][1] - cy) * invScale));
+                float vx = hasPrevBodyCoords ? Math.max(-1.0f, Math.min(1.0f, rx - prevBodyCoords[2 * j])) : 0.0f;
+                float vy = hasPrevBodyCoords ? Math.max(-1.0f, Math.min(1.0f, ry - prevBodyCoords[2 * j + 1])) : 0.0f;
+
+                feat[5 * j]     = rx;
+                feat[5 * j + 1] = ry;
+                feat[5 * j + 2] = vx;
+                feat[5 * j + 3] = vy;
+                feat[5 * j + 4] = conf;
+
+                prevBodyCoords[2 * j]     = rx;
+                prevBodyCoords[2 * j + 1] = ry;
+            } else {
+                feat[5 * j]     = 0.0f;
+                feat[5 * j + 1] = 0.0f;
+                feat[5 * j + 2] = 0.0f;
+                feat[5 * j + 3] = 0.0f;
+                feat[5 * j + 4] = conf;
+            }
+        }
+        hasPrevBodyCoords = true;
+        return feat;
+    }
+
+    public boolean isSkeletalBufferReady() {
+        return skeletalCount >= SeizureDetector.SEQ_LEN;
+    }
+
+    public float[][] getSkeletalWindow() {
+        if (!isSkeletalBufferReady()) return null;
+
+        float[][] window = new float[SeizureDetector.SEQ_LEN][SeizureDetector.FEATURE_DIM];
+        for (int i = 0; i < SeizureDetector.SEQ_LEN; i++) {
+            int src = (skeletalHead + i) % SeizureDetector.SEQ_LEN;
+            System.arraycopy(skeletalBuffer[src], 0, window[i], 0, SeizureDetector.FEATURE_DIM);
+        }
+        return window;
+    }
+
+    public float[][] getBodyVelocityWindow() {
+        if (!isSkeletalBufferReady()) return null;
+
+        float[][] window = new float[SeizureDetector.SEQ_LEN][SeizureDetector.BODY_VELOCITY_FEATURE_DIM];
+        for (int i = 0; i < SeizureDetector.SEQ_LEN; i++) {
+            int src = (skeletalHead + i) % SeizureDetector.SEQ_LEN;
+            System.arraycopy(bodyVelocityBuffer[src], 0, window[i], 0, SeizureDetector.BODY_VELOCITY_FEATURE_DIM);
+        }
+        return window;
+    }
+
+    /**
+     * Updates the Transformer probability with EMA smoothing, hysteresis, AND a physical
+     * motion + posture gate so stationary objects (LED stars) and calmly seated people
+     * (typing/writing) cannot trigger false Transformer alarms.
+     */
+    public void updateTransformerProbability(float rawProb) {
+        if (rawProb < 0.0f || Float.isNaN(rawProb)) return;
+        if (transformerMode == TransformerMode.OFF) {
+            this.transformerSeizureProb = 0.0f;
+            this.transformerWarning = false;
+            this.transformerSeizure = false;
+            return;
+        }
+
+        float clamped = Math.max(0.0f, Math.min(1.0f, rawProb));
+
+        if (!hasTransformerSample) {
+            this.transformerSeizureProb = clamped;
+            hasTransformerSample = true;
+        } else {
+            this.transformerSeizureProb = TX_EMA_ALPHA * clamped + (1.0f - TX_EMA_ALPHA) * this.transformerSeizureProb;
+        }
+
+        // Physical motion gate: when motion history has been populated, require genuine physical
+        // motion before allowing the Transformer to warn or confirm a convulsive seizure.
+        boolean motionGatedOut = (!motionHistory.isEmpty()
+                && (recentMeanMotion < MIN_TX_RECENT_MEAN_MOTION
+                    || (motionHistory.size() >= historySize && totalPower < MIN_SEIZURE_MOTION)));
+
+        if (motionGatedOut || uprightSeatedCalm) {
+            this.transformerWarning = false;
+            this.transformerSeizure = false;
+            this.consecutiveTxConfirmFrames = 0;
+            this.consecutiveTxFastConfirmFrames = 0;
+        } else {
+            this.transformerWarning = (this.transformerSeizureProb >= TX_WARNING_THRESHOLD);
+
+            if (this.transformerSeizureProb >= TX_CONFIRM_THRESHOLD) {
+                consecutiveTxConfirmFrames++;
+            } else {
+                consecutiveTxConfirmFrames = 0;
+            }
+
+            if (this.transformerSeizureProb >= TX_FAST_CONFIRM_THRESHOLD) {
+                consecutiveTxFastConfirmFrames++;
+            } else {
+                consecutiveTxFastConfirmFrames = 0;
+            }
+
+            this.transformerSeizure = (consecutiveTxConfirmFrames >= TX_CONFIRM_CONSECUTIVE)
+                    || (consecutiveTxFastConfirmFrames >= TX_FAST_CONFIRM_CONSECUTIVE);
+        }
+
+        if (sparklineCount > 0) {
+            int lastIdx = (sparklineHead - 1 + SPARKLINE_CAPACITY) % SPARKLINE_CAPACITY;
+            txProbSparkline[lastIdx] = this.transformerSeizureProb;
+        }
+    }
+
+    /** Direct setter retained for unit-test compatibility. */
+    public void setTransformerSeizure(boolean detected) {
+        this.transformerSeizure = detected;
+        this.directTransformerOverride = detected;
+    }
+
+    /** Direct setter retained for unit-test compatibility. */
+    public void setTransformerSeizureProb(float prob) {
+        this.transformerSeizureProb = prob;
+    }
+
+    public boolean isTransformerSeizureDetected() { return transformerSeizure; }
+    public boolean isTransformerWarning() { return transformerWarning; }
+    public float getTransformerSeizureProb() { return transformerSeizureProb; }
+
+    // ── Motion Ingestion & FFT Analysis ───────────────────────────────────────
+
+    public void addMotion(double magnitude) {
+        addSignedMotion(Double.NaN, Double.NaN, magnitude, 0);
+    }
+
+    public void addSignedMotion(double vx, double vy, double magnitude, int activeLimbs) {
+        totalTrackedFrames++;
+        this.activeLimbsCount = activeLimbs;
+
+        motionHistory.add(magnitude);
+        cumulativeMotion += magnitude;
+        if (motionHistory.size() > historySize) {
+            motionHistory.removeFirst();
+        }
+
+        // Update rolling mean motion for physical-motion gate
+        double sum = 0.0;
+        for (Double v : motionHistory) sum += v;
+        this.recentMeanMotion = sum / motionHistory.size();
+
+        if (Double.isFinite(vx) && Double.isFinite(vy)) {
+            vxHistory.add(vx);
+            vyHistory.add(vy);
+            if (vxHistory.size() > historySize) {
+                vxHistory.removeFirst();
+                vyHistory.removeFirst();
+            }
+        } else {
+            vxHistory.clear();
+            vyHistory.clear();
+        }
+
+        motionSparkline[sparklineHead] = (float) Math.min(100.0, magnitude);
+        txProbSparkline[sparklineHead] = this.transformerSeizureProb;
+        sparklineHead = (sparklineHead + 1) % SPARKLINE_CAPACITY;
+        if (sparklineCount < SPARKLINE_CAPACITY) sparklineCount++;
+
+        analyzeSeizure();
+    }
+
+    public double getLastMotionValue() {
+        return motionHistory.isEmpty() ? 0.0 : motionHistory.getLast();
+    }
+
+    public double getRecentMeanMotion() {
+        return recentMeanMotion;
+    }
+
+    private void prepareWindowedSignal(LinkedList<Double> src, double[] dst) {
+        double mean = 0.0;
+        for (Double val : src) {
+            mean += val;
+        }
+        mean /= historySize;
+
+        int idx = 0;
+        for (Double val : src) {
+            dst[idx] = (val - mean) * hannWindow[idx];
+            idx++;
+        }
+    }
+
+    private void analyzeSeizure() {
+        if (motionHistory.size() < historySize) {
+            seizureWarning = false;
+            seizureConfirmed = false;
+            seizureDetected = false;
+            return;
+        }
+
+        boolean useDirectional2D = (vxHistory.size() == historySize && vyHistory.size() == historySize);
+
+        try {
+            if (useDirectional2D) {
+                prepareWindowedSignal(vxHistory, fftBuf1);
+                prepareWindowedSignal(vyHistory, fftBuf2);
+                fft.realForward(fftBuf1);
+                fft.realForward(fftBuf2);
+            } else {
+                prepareWindowedSignal(motionHistory, fftBuf1);
+                fft.realForward(fftBuf1);
+            }
+
+            int nyquistBin = historySize / 2;
+            double totalAmp = 0.0;
+            double totalPsd = 0.0;
+            double targetBandPsd = 0.0;
+            double maxAmp = 0.0;
+            int peakBin = 0;
+
+            double tonicBandPsd = 0.0;
+            double maxTonicAmp = 0.0;
+            int minTonicBin = Math.max(1, (int) Math.round((frameSkipping ? 3.5 : 6.0) / resolutionHz));
+            int maxTonicBin = nyquistBin;
+
+            for (int i = 1; i <= nyquistBin; i++) {
+                double psd;
+                if (i < nyquistBin) {
+                    double re1 = fftBuf1[2 * i];
+                    double im1 = fftBuf1[2 * i + 1];
+                    psd = re1 * re1 + im1 * im1;
+                    if (useDirectional2D) {
+                        double re2 = fftBuf2[2 * i];
+                        double im2 = fftBuf2[2 * i + 1];
+                        psd += re2 * re2 + im2 * im2;
+                    }
+                } else {
+                    double re1 = fftBuf1[1];
+                    psd = re1 * re1;
+                    if (useDirectional2D) {
+                        double re2 = fftBuf2[1];
+                        psd += re2 * re2;
+                    }
+                }
+
+                double amp = Math.sqrt(psd);
+                totalAmp += amp;
+                totalPsd += psd;
+
+                if (i >= minBin && i <= maxBin) {
+                    targetBandPsd += psd;
+                    if (amp > maxAmp) {
+                        maxAmp = amp;
+                        peakBin = i;
+                    }
+                }
+
+                if (i >= minTonicBin && i <= maxTonicBin) {
+                    tonicBandPsd += psd;
+                    if (amp > maxTonicAmp) {
+                        maxTonicAmp = amp;
+                    }
+                }
+            }
+
+            this.peakFrequencyHz = peakBin * resolutionHz;
+
+            if (frameSkipping) {
+                maxAmp *= 2.0;
+                maxTonicAmp *= 2.0;
+                totalAmp *= 2.0;
+            }
+
+            this.peakAmplitude = maxAmp;
+            this.totalPower = totalAmp;
+
+            int numAcBins = nyquistBin;
+            double averageAC = totalAmp / numAcBins;
+            this.papr = (averageAC > 0.001) ? (maxAmp / averageAC) : 0.0;
+            double tonicPapr = (averageAC > 0.001) ? (maxTonicAmp / averageAC) : 0.0;
+
+            double dominanceThreshold = frameSkipping ? 0.30 : 0.40;
+            double paprThreshold = frameSkipping ? 2.2 : 2.5;
+
+            if (activeLimbsCount == 1) {
+                dominanceThreshold += 0.08;
+                paprThreshold += 0.35;
+            }
+
+            if (totalAmp > MIN_SEIZURE_MOTION && totalPsd > 1e-6) {
+                double dominance = targetBandPsd / totalPsd;
+                double tonicDominance = tonicBandPsd / totalPsd;
+
+                double aspectRatio = 0.0;
+                if (bounds != null && bounds.width > 0) {
+                    aspectRatio = (double) bounds.height / bounds.width;
+                }
+
+                // Seated-at-desk/table guard: suppress mild hand-only motion (typing/writing/talking)
+                // when head & shoulders are upright and steady; still allow violent bilateral convulsions.
+                boolean postureAllowed = (aspectRatio <= 1.8)
+                        && (!uprightSeatedCalm || (maxAmp >= SEATED_OVERRIDE_MIN_AMP && activeLimbsCount >= 2));
+
+                boolean currentFrameSeizure = (dominance >= dominanceThreshold
+                        && maxAmp > 25.0
+                        && this.papr > paprThreshold
+                        && postureAllowed);
+                if (currentFrameSeizure) {
+                    consecutiveSeizureFrames++;
+                } else {
+                    consecutiveSeizureFrames = 0;
+                }
+
+                boolean currentFrameTonic = (tonicDominance >= (frameSkipping ? 0.25 : 0.30)
+                        && maxTonicAmp > (frameSkipping ? 8.0 : 10.0)
+                        && tonicPapr > (frameSkipping ? 2.0 : 2.2)
+                        && postureAllowed);
+                if (currentFrameTonic) {
+                    consecutiveTonicFrames++;
+                } else {
+                    consecutiveTonicFrames = 0;
+                }
+
+                boolean clonicActive = (consecutiveSeizureFrames >= 2);
+                boolean tonicActive = (consecutiveTonicFrames >= 2);
+
+                this.seizureWarning = clonicActive || tonicActive;
+                this.tonicWarning = tonicActive;
+
+                pushWarningHistory(clonicActive);
+                this.seizureConfirmed = (warningFrameCount >= confirmationThresholdFrames);
+                this.seizureDetected = this.seizureConfirmed;
+            } else {
+                consecutiveSeizureFrames = 0;
+                consecutiveTonicFrames = 0;
+                seizureWarning = false;
+                tonicWarning = false;
+
+                pushWarningHistory(false);
+                this.seizureConfirmed = (warningFrameCount >= confirmationThresholdFrames);
+                this.seizureDetected = this.seizureConfirmed;
+            }
+        } catch (Exception e) {
+            System.err.println("TrackedPerson: FFT analysis failed: " + e.getMessage());
+            seizureWarning = false;
+            tonicWarning = false;
+            seizureConfirmed = false;
+            seizureDetected = false;
+        }
+    }
+
+    private void pushWarningHistory(boolean clonicActive) {
+        warningHistory.add(clonicActive);
+        if (clonicActive) {
+            warningFrameCount++;
+        }
+        if (warningHistory.size() > densityWindowSize) {
+            boolean removed = warningHistory.poll();
+            if (removed) {
+                warningFrameCount--;
+            }
+        }
+    }
+
+    // ── Dual-Engine Fusion Predicates ─────────────────────────────────────────
+
+    public boolean isSeizureConfirmed() {
+        if (seizureConfirmed) return true;
+        if (directTransformerOverride) return true;
+        if (transformerMode == TransformerMode.OFF) return false;
+        if (transformerMode == TransformerMode.INDEPENDENT) {
+            return transformerSeizure || (seizureWarning && transformerWarning);
+        }
+        // CORROBORATE mode (default): Transformer elevates FFT Warning to Confirmed faster,
+        // without firing standalone false alarms on calm seated/desk footage.
+        return seizureWarning && transformerWarning;
+    }
+
+    public boolean isSeizureDetected() { return isSeizureConfirmed(); }
+
+    public boolean isSeizureWarning() {
+        if (seizureWarning) return true;
+        if (directTransformerOverride) return true;
+        if (transformerMode == TransformerMode.INDEPENDENT) {
+            return transformerWarning || transformerSeizure;
+        }
+        return false;
+    }
+
+    public boolean isFftConfirmed() { return seizureConfirmed; }
+    public boolean isFftWarning() { return seizureWarning; }
+    public boolean isTonicWarning() { return tonicWarning; }
+
+    public String getTriggerReason() {
+        boolean fftConf = seizureConfirmed;
+        boolean txConf = isSeizureConfirmed() && !fftConf && (transformerSeizure || directTransformerOverride);
+        if (fftConf && transformerSeizure) {
+            return String.format("FFT %.1fHz + TX %.2f", peakFrequencyHz, transformerSeizureProb);
+        } else if (seizureWarning && transformerWarning && transformerMode != TransformerMode.OFF) {
+            return String.format("Corroborated FFT %.1fHz + TX %.2f", peakFrequencyHz, transformerSeizureProb);
+        } else if (fftConf) {
+            return String.format("FFT Clonic %.1fHz", peakFrequencyHz);
+        } else if (txConf) {
+            return String.format("Transformer P=%.2f", transformerSeizureProb);
+        } else if (tonicWarning) {
+            return String.format("Tonic Warning %.1fHz", peakFrequencyHz);
+        } else if (seizureWarning) {
+            return String.format("FFT Warning %.1fHz", peakFrequencyHz);
+        } else if (transformerWarning && transformerMode != TransformerMode.OFF) {
+            return String.format("TX Warning P=%.2f", transformerSeizureProb);
+        }
+        return "Normal";
+    }
+
+    public double getPeakFrequencyHz() { return peakFrequencyHz; }
+    public double getPeakAmplitude() { return peakAmplitude; }
+    public double getTotalPower() { return totalPower; }
+    public double getPapr() { return papr; }
+
+    public int getSparklineCount() { return sparklineCount; }
+
+    public float[] getMotionSparkline() {
+        float[] out = new float[sparklineCount];
+        int start = (sparklineCount < SPARKLINE_CAPACITY) ? 0 : sparklineHead;
+        for (int i = 0; i < sparklineCount; i++) {
+            out[i] = motionSparkline[(start + i) % SPARKLINE_CAPACITY];
+        }
+        return out;
+    }
+
+    public float[] getTxProbSparkline() {
+        float[] out = new float[sparklineCount];
+        int start = (sparklineCount < SPARKLINE_CAPACITY) ? 0 : sparklineHead;
+        for (int i = 0; i < sparklineCount; i++) {
+            out[i] = txProbSparkline[(start + i) % SPARKLINE_CAPACITY];
+        }
+        return out;
+    }
+
+    /**
+     * Filters out stationary non-person false detections (wall LED stars, chairs, posters):
+     * triggers after 35 frames if bbox center stayed within 8 px with near-zero avg motion,
+     * OR after 50 frames with avg lifetime motion &lt; 0.2.
+     */
+    public boolean isLikelyStaticObject() {
+        int frames = Math.max(totalTrackedFrames, lastSeenFrames);
+        double avgMotion = cumulativeMotion / (frames + 1);
+        if (frames > 50 && avgMotion < 0.2) {
+            return true;
+        }
+        return (frames >= 35 && maxCenterExcursionPx < 8.0 && avgMotion < 0.5);
+    }
+
+    public int getTotalTrackedFrames() { return totalTrackedFrames; }
+    public int incrementLastSeen() { return ++lastSeenFrames; }
+    public void resetLastSeen() { lastSeenFrames = 0; }
+    public boolean isDetectedInCurrentFrame() { return lastSeenFrames == 0; }
+
+    public void release() {
+        if (lastGrayRegion != null) {
+            lastGrayRegion.release();
+            lastGrayRegion = null;
+        }
+    }
+}
