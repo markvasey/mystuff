@@ -13,6 +13,8 @@ import org.bytedeco.javacv.Frame;
 import org.bytedeco.javacv.Java2DFrameConverter;
 import org.bytedeco.javacv.OpenCVFrameConverter;
 import org.bytedeco.opencv.opencv_core.Mat;
+import org.bytedeco.opencv.opencv_core.Rect;
+import org.bytedeco.opencv.opencv_core.Scalar;
 import org.bytedeco.opencv.opencv_core.Size;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,10 +32,16 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import static org.bytedeco.opencv.global.opencv_core.absdiff;
+import static org.bytedeco.opencv.global.opencv_core.mean;
+import static org.bytedeco.opencv.global.opencv_imgproc.COLOR_BGR2GRAY;
+import static org.bytedeco.opencv.global.opencv_imgproc.INTER_AREA;
 import static org.bytedeco.opencv.global.opencv_imgproc.INTER_LINEAR;
+import static org.bytedeco.opencv.global.opencv_imgproc.cvtColor;
 
 /**
  * Low-latency RTSP camera tile with decoupled AI inference, automatic exponential-backoff
@@ -80,6 +88,126 @@ public class VideoPanel extends JPanel {
 
     private record PendingFrame(Mat mat, long timestampNs) {}
 
+    /**
+     * Detects frozen camera streams where decoded frames stop changing (including the
+     * ticking Tapo timestamp clock at the top of the frame) or stop arriving altogether.
+     * Samples once per second (&lt; 0.05 ms) to avoid per-frame overhead.
+     */
+    public static class StreamFreezeDetector {
+        public static final long DEFAULT_SAMPLE_INTERVAL_MS = 1_000L;
+        public static final long DEFAULT_FROZEN_TIMEOUT_MS  = 8_000L;
+        public static final long DEFAULT_STALL_TIMEOUT_MS   = 8_000L;
+        private static final double MIN_TOP_STRIP_DIFF      = 0.05;
+        private static final double MIN_FULL_FRAME_DIFF     = 0.02;
+
+        private final long sampleIntervalMs;
+        private final long frozenTimeoutMs;
+        private long lastSampleMs = -1L;
+        private long unchangedSinceMs = -1L;
+        private Mat prevFullThumb;
+        private Mat prevTopThumb;
+
+        public StreamFreezeDetector() {
+            this(DEFAULT_SAMPLE_INTERVAL_MS, DEFAULT_FROZEN_TIMEOUT_MS);
+        }
+
+        public StreamFreezeDetector(long sampleIntervalMs, long frozenTimeoutMs) {
+            this.sampleIntervalMs = Math.max(100L, sampleIntervalMs);
+            this.frozenTimeoutMs = Math.max(500L, frozenTimeoutMs);
+        }
+
+        public boolean needsSample(long nowMs) {
+            return lastSampleMs < 0L || (nowMs - lastSampleMs) >= sampleIntervalMs;
+        }
+
+        /**
+         * Inspects a BGR frame if the sample interval has elapsed.
+         *
+         * @return {@code true} if both the full frame and the top 12% clock strip have
+         *         remained virtually identical for at least {@code frozenTimeoutMs}.
+         */
+        public boolean checkFrame(Mat bgrMat, long nowMs) {
+            if (bgrMat == null || bgrMat.empty()) return false;
+            if (!needsSample(nowMs)) return false;
+            lastSampleMs = nowMs;
+
+            Mat fullThumb = makeGrayThumb(bgrMat, 64, 36);
+            int topH = Math.max(8, (int) Math.round(bgrMat.rows() * 0.12));
+            Mat topCrop = new Mat(bgrMat, new Rect(0, 0, bgrMat.cols(), Math.min(topH, bgrMat.rows())));
+            Mat topThumb;
+            try {
+                topThumb = makeGrayThumb(topCrop, 160, 24);
+            } finally {
+                topCrop.release();
+            }
+
+            boolean frozen = false;
+            if (prevFullThumb != null && prevTopThumb != null
+                    && prevFullThumb.rows() == fullThumb.rows() && prevFullThumb.cols() == fullThumb.cols()
+                    && prevTopThumb.rows() == topThumb.rows() && prevTopThumb.cols() == topThumb.cols()) {
+                double fullDiff = meanAbsDiff(prevFullThumb, fullThumb);
+                double topDiff = meanAbsDiff(prevTopThumb, topThumb);
+                if (topDiff >= MIN_TOP_STRIP_DIFF || fullDiff >= MIN_FULL_FRAME_DIFF) {
+                    unchangedSinceMs = -1L;
+                } else {
+                    if (unchangedSinceMs < 0L) {
+                        unchangedSinceMs = nowMs;
+                    }
+                    if ((nowMs - unchangedSinceMs) >= frozenTimeoutMs) {
+                        frozen = true;
+                    }
+                }
+            }
+
+            if (prevFullThumb != null) prevFullThumb.release();
+            if (prevTopThumb != null) prevTopThumb.release();
+            prevFullThumb = fullThumb;
+            prevTopThumb = topThumb;
+            return frozen;
+        }
+
+        public static boolean isStalled(long lastFrameWallMs, long nowMs, long stallTimeoutMs) {
+            return lastFrameWallMs > 0L && (nowMs - lastFrameWallMs) >= stallTimeoutMs;
+        }
+
+        public void release() {
+            if (prevFullThumb != null) { prevFullThumb.release(); prevFullThumb = null; }
+            if (prevTopThumb != null) { prevTopThumb.release(); prevTopThumb = null; }
+            lastSampleMs = -1L;
+            unchangedSinceMs = -1L;
+        }
+
+        private static Mat makeGrayThumb(Mat src, int w, int h) {
+            Mat resized = new Mat();
+            Mat gray = new Mat();
+            try {
+                org.bytedeco.opencv.global.opencv_imgproc.resize(
+                        src, resized, new Size(w, h), 0, 0, INTER_AREA);
+                if (resized.channels() > 1) {
+                    cvtColor(resized, gray, COLOR_BGR2GRAY);
+                } else {
+                    resized.copyTo(gray);
+                }
+                return gray;
+            } finally {
+                resized.release();
+            }
+        }
+
+        private static double meanAbsDiff(Mat a, Mat b) {
+            Mat diff = new Mat();
+            Scalar sc = null;
+            try {
+                absdiff(a, b, diff);
+                sc = mean(diff);
+                return sc.get(0);
+            } finally {
+                if (sc != null) sc.close();
+                diff.release();
+            }
+        }
+    }
+
     private volatile boolean running = false;
     private volatile BufferedImage currentFrame;
     private volatile String connectionError = null;
@@ -87,6 +215,11 @@ public class VideoPanel extends JPanel {
     private volatile double liveStreamFps = 0.0;
     private volatile int frameWidth = 0;
     private volatile int frameHeight = 0;
+    private volatile long lastFrameWallMs = 0L;
+    private volatile String activeMrl = null;
+    private volatile boolean activePreferGpuDecode = false;
+    private final AtomicLong streamGeneration = new AtomicLong(0L);
+    private Timer streamWatchdogTimer;
 
     private Thread grabberThread;
     private Thread inferenceThread;
@@ -222,6 +355,52 @@ public class VideoPanel extends JPanel {
 
         recordingUiTimer = new Timer(250, e -> updateRecordButtonState());
         recordingUiTimer.setRepeats(true);
+
+        streamWatchdogTimer = new Timer(1000, e -> checkStreamStallWatchdog());
+        streamWatchdogTimer.setRepeats(true);
+    }
+
+    private void checkStreamStallWatchdog() {
+        if (!running) return;
+        long lastMs = this.lastFrameWallMs;
+        if (lastMs <= 0L) return;
+
+        long silenceMs = System.currentTimeMillis() - lastMs;
+        if (StreamFreezeDetector.isStalled(lastMs, System.currentTimeMillis(),
+                StreamFreezeDetector.DEFAULT_STALL_TIMEOUT_MS)) {
+            logger.warn("[{}] Stream stalled (no frames received for {}s) — forcing reconnect.",
+                    cameraName, silenceMs / 1000L);
+            forceGrabberReconnect("Stream stalled — reconnecting...");
+        } else if (silenceMs >= 3_000L) {
+            // Repaint HUD so live dot turns amber and shows STALLED indicator immediately
+            repaint();
+        }
+    }
+
+    private void forceGrabberReconnect(String statusMessage) {
+        if (!running) return;
+        String mrl = this.activeMrl;
+        if (mrl == null) return;
+
+        long nextGen = streamGeneration.incrementAndGet();
+        lastFrameWallMs = 0L;
+        liveStreamFps = 0.0;
+        currentFrame = null;
+        connectionError = statusMessage;
+        trackingPipeline.reset();
+        renderList.clear();
+        repaint();
+
+        Thread oldGrabber = this.grabberThread;
+        if (oldGrabber != null) {
+            oldGrabber.interrupt();
+        }
+
+        Thread fresh = new Thread(() -> runGrabberLoop(mrl, activePreferGpuDecode, nextGen),
+                "rtsp-grabber-" + cameraName);
+        fresh.setDaemon(true);
+        this.grabberThread = fresh;
+        fresh.start();
     }
 
     /** Starts a 30-second clip recording, or stops an in-progress recording early. */
@@ -483,7 +662,17 @@ public class VideoPanel extends JPanel {
         String mrl = String.format("rtsp://%s:%s@%s:%d/%s", username, password, ip, port, stream);
         logger.info("[{}] Connecting to RTSP: rtsp://{}:****@{}:{}/{}", cameraName, username, ip, port, stream);
 
+        this.activeMrl = mrl;
+        this.activePreferGpuDecode = useGpuDecode;
+        this.lastFrameWallMs = 0L;
+        long gen = streamGeneration.incrementAndGet();
         running = true;
+
+        SwingUtilities.invokeLater(() -> {
+            if (running && streamWatchdogTimer != null && !streamWatchdogTimer.isRunning()) {
+                streamWatchdogTimer.start();
+            }
+        });
 
         // Dedicated AI inference worker thread (decoupled from RTSP decode/display via drop-oldest slot)
         inferenceThread = new Thread(this::runInferenceLoop, "ai-worker-" + cameraName);
@@ -491,7 +680,7 @@ public class VideoPanel extends JPanel {
         inferenceThread.start();
 
         // Dedicated RTSP grabber thread with automatic exponential-backoff reconnect & NVDEC fallback
-        grabberThread = new Thread(() -> runGrabberLoop(mrl, useGpuDecode), "rtsp-grabber-" + cameraName);
+        grabberThread = new Thread(() -> runGrabberLoop(mrl, useGpuDecode, gen), "rtsp-grabber-" + cameraName);
         grabberThread.setDaemon(true);
         grabberThread.start();
     }
@@ -551,11 +740,11 @@ public class VideoPanel extends JPanel {
         }
     }
 
-    private void runGrabberLoop(String mrl, boolean preferGpuDecode) {
+    private void runGrabberLoop(String mrl, boolean preferGpuDecode, long myGen) {
         int backoffSec = 2;
         boolean allowGpuAttempt = preferGpuDecode;
 
-        while (running) {
+        while (running && myGen == streamGeneration.get()) {
             FFmpegFrameGrabber localGrabber = null;
             try {
                 localGrabber = createConfiguredGrabber(mrl, allowGpuAttempt);
@@ -577,14 +766,18 @@ public class VideoPanel extends JPanel {
                     }
                 }
 
+                if (!running || myGen != streamGeneration.get()) break;
+
                 backoffSec = 2; // Reset backoff on successful connect
                 frameWidth = localGrabber.getImageWidth();
                 frameHeight = localGrabber.getImageHeight();
+                lastFrameWallMs = System.currentTimeMillis();
                 logger.info("[{}] Stream started ({}x{}, decode={})",
                         cameraName, frameWidth, frameHeight, activeDecodeMode);
 
                 OpenCVFrameConverter.ToMat toMatConverter = new OpenCVFrameConverter.ToMat();
                 Java2DFrameConverter java2DConverter = new Java2DFrameConverter();
+                StreamFreezeDetector freezeDetector = new StreamFreezeDetector();
                 Mat displayMat = new Mat();
                 BufferedImage[] displayBufs = new BufferedImage[2];
                 int bufSlot = 0;
@@ -594,12 +787,16 @@ public class VideoPanel extends JPanel {
                 int fpsFrameCount = 0;
 
                 try {
-                    while (running) {
+                    while (running && myGen == streamGeneration.get()) {
                         Frame frame = localGrabber.grabImage();
                         if (frame == null) {
                             logger.warn("[{}] Stream ended (EOF), will reconnect.", cameraName);
                             break;
                         }
+                        if (myGen != streamGeneration.get()) break;
+
+                        long nowWallMs = System.currentTimeMillis();
+                        lastFrameWallMs = nowWallMs;
                         connectionError = null;
                         frameIdx++;
                         fpsFrameCount++;
@@ -615,9 +812,21 @@ public class VideoPanel extends JPanel {
                         boolean needRec = rec != null && rec.isRecording();
                         boolean needAi = aiMonitoringEnabled && (frameIdx == 1 || frameIdx % 2 != 0);
                         boolean visibleOnScreen = isShowing() && getWidth() > 16 && getHeight() > 16;
+                        boolean needFreezeCheck = freezeDetector.needsSample(nowWallMs);
                         boolean needSnapshotCheck = !renderList.isEmpty();
 
-                        Mat rawMat = (needAi || visibleOnScreen || needRec) ? toMatConverter.convert(frame) : null;
+                        Mat rawMat = (needAi || visibleOnScreen || needRec || needFreezeCheck)
+                                ? toMatConverter.convert(frame) : null;
+
+                        // Detect frozen encoder/decoder frames (image & top Tapo clock unchanged for 8s)
+                        if (needFreezeCheck && rawMat != null && !rawMat.empty()) {
+                            if (freezeDetector.checkFrame(rawMat, nowWallMs)) {
+                                logger.warn("[{}] Frozen image detected (no pixel/clock change for {}s) — reconnecting.",
+                                        cameraName, StreamFreezeDetector.DEFAULT_FROZEN_TIMEOUT_MS / 1000L);
+                                connectionError = "Frozen image — reconnecting...";
+                                break;
+                            }
+                        }
 
                         // Feed clean raw decoded frame (no UI overlays) to active clip recorder
                         if (needRec && rawMat != null && !rawMat.empty()) {
@@ -664,9 +873,11 @@ public class VideoPanel extends JPanel {
                                 displayBufs[bufSlot] = target;
                             }
                             copyMatBgrToBufferedImage(sourceForCopy, target);
-                            currentFrame = target;
-                            bufSlot ^= 1;
-                            repaint();
+                            if (myGen == streamGeneration.get()) {
+                                currentFrame = target;
+                                bufSlot ^= 1;
+                                repaint();
+                            }
                         }
 
                         // Capture full-HD snapshot only when a confirmed seizure alert is active
@@ -678,22 +889,30 @@ public class VideoPanel extends JPanel {
                         }
                     }
                 } finally {
+                    freezeDetector.release();
                     displayMat.release();
                 }
             } catch (Exception e) {
-                if (!running) break;
+                if (!running || myGen != streamGeneration.get()) break;
                 String safeErr = sanitizeCredentials(e.getMessage());
                 logger.warn("[{}] Stream error: {}", cameraName, safeErr);
                 connectionError = formatConnectionError(safeErr);
-                repaint();
             } finally {
                 safeReleaseGrabber(localGrabber);
             }
 
-            if (!running) break;
+            if (!running || myGen != streamGeneration.get()) break;
+
+            // Immediately clear stale frame on EOF/freeze/error so a frozen image never looks live
+            currentFrame = null;
+            liveStreamFps = 0.0;
+            lastFrameWallMs = 0L;
+            trackingPipeline.reset();
+            renderList.clear();
+            repaint();
 
             // Exponential backoff reconnect loop (2s → 4s → 8s → 15s)
-            for (int s = backoffSec; s > 0 && running; s--) {
+            for (int s = backoffSec; s > 0 && running && myGen == streamGeneration.get(); s--) {
                 connectionError = "Reconnecting in " + s + "s...";
                 repaint();
                 try {
@@ -706,11 +925,15 @@ public class VideoPanel extends JPanel {
             backoffSec = Math.min(15, backoffSec * 2);
         }
 
-        // Clean panel visual state when stopped
-        currentFrame = null;
-        trackingPipeline.reset();
-        renderList.clear();
-        repaint();
+        // Clean panel visual state when stopped (only if still the active stream generation)
+        if (myGen == streamGeneration.get()) {
+            currentFrame = null;
+            liveStreamFps = 0.0;
+            lastFrameWallMs = 0L;
+            trackingPipeline.reset();
+            renderList.clear();
+            repaint();
+        }
     }
 
     private FFmpegFrameGrabber createConfiguredGrabber(String mrl, boolean useGpuDecode) {
@@ -722,8 +945,9 @@ public class VideoPanel extends JPanel {
         g.setOption("probesize", "32768");
         g.setOption("analyzeduration", "500000");
         g.setOption("reorder_queue_size", "0");
-        g.setOption("stimeout", "4000000");
-        g.setOption("timeout", "4000000");
+        g.setOption("rw_timeout", "5000000");
+        g.setOption("timeout", "5000000");
+        g.setOption("stimeout", "5000000");
         if (useGpuDecode) {
             g.setVideoCodecName("h264_cuvid");
         }
@@ -946,8 +1170,15 @@ public class VideoPanel extends JPanel {
     }
 
     private void drawTopHud(Graphics2D g2, int vx, int vy, boolean alarm, boolean warn) {
+        long lastMs = this.lastFrameWallMs;
+        long silenceSec = (lastMs > 0L) ? Math.max(0L, (System.currentTimeMillis() - lastMs) / 1000L) : 0L;
+        boolean stalled = silenceSec >= 3L;
+
         String meta = String.format("%.1f fps | %s%s", liveStreamFps, activeDecodeMode,
                 aiMonitoringEnabled ? "" : " | VIEW ONLY");
+        if (stalled) {
+            meta += " | STALLED (" + silenceSec + "s)";
+        }
         if (zoneDrawMode != ZoneDrawMode.NONE) {
             meta += (zoneDrawMode == ZoneDrawMode.MONITORING_ROI ? " | DRAW ROI" : " | DRAW DEAD-ZONE");
         }
@@ -960,8 +1191,9 @@ public class VideoPanel extends JPanel {
         g2.setColor(COLOR_HUD_BG);
         g2.fillRoundRect(vx + 8, vy + 8, pillW, 24, 10, 10);
 
-        // Live status indicator dot
-        Color dotColor = alarm ? DarkTheme.STATUS_ALARM : (warn ? DarkTheme.STATUS_WARN : DarkTheme.STATUS_OK);
+        // Live status indicator dot (amber when stalled, red on alarm)
+        Color dotColor = alarm ? DarkTheme.STATUS_ALARM
+                : ((warn || stalled) ? DarkTheme.STATUS_WARN : DarkTheme.STATUS_OK);
         g2.setColor(dotColor);
         g2.fillOval(vx + 15, vy + 16, 8, 8);
 
@@ -1148,6 +1380,11 @@ public class VideoPanel extends JPanel {
      */
     public void signalStopAsync() {
         running = false;
+        streamGeneration.incrementAndGet();
+        lastFrameWallMs = 0L;
+        if (streamWatchdogTimer != null) {
+            streamWatchdogTimer.stop();
+        }
         ClipRecorder rec = this.activeRecorder;
         if (rec != null) {
             rec.requestShutdownStop();
@@ -1261,6 +1498,9 @@ public class VideoPanel extends JPanel {
         stop();
         if (recordingUiTimer != null) {
             recordingUiTimer.stop();
+        }
+        if (streamWatchdogTimer != null) {
+            streamWatchdogTimer.stop();
         }
         if (yoloDetector != null && ownsDetector) {
             yoloDetector.close();

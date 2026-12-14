@@ -360,6 +360,50 @@ public class TrackingPipelineTest {
         assertTrue(elapsedMs < 500L, "Parallel stop across 8 panels took too long: " + elapsedMs + "ms");
     }
 
+    @Test
+    public void testStreamFreezeDetectorDetectsStoppedClockAndArrivalStall() {
+        var detector = new VideoPanel.StreamFreezeDetector(1_000L, 8_000L);
+        Mat baseFrame = Mat.zeros(360, 640, CV_8UC3).asMat();
+        try {
+            // 1. Live dark room with ONLY a tiny ticking Tapo clock at top-left (30x12 white patch shifting)
+            //    must NEVER be flagged as frozen.
+            for (int sec = 0; sec <= 12; sec++) {
+                Mat ticking = baseFrame.clone();
+                try {
+                    int x = 10 + (sec % 2) * 20;
+                    org.bytedeco.opencv.global.opencv_imgproc.rectangle(
+                            ticking,
+                            new org.bytedeco.opencv.opencv_core.Rect(x, 8, 18, 12),
+                            new org.bytedeco.opencv.opencv_core.Scalar(255, 255, 255, 0),
+                            -1, 8, 0);
+                    assertFalse(detector.checkFrame(ticking, sec * 1_000L),
+                            "Ticking clock in top strip must keep stream marked alive at t=" + sec + "s");
+                } finally {
+                    ticking.release();
+                }
+            }
+
+            // 2. Frozen identical frame (clock stops ticking!) must trigger after 8 seconds
+            boolean detectedFreeze = false;
+            for (int sec = 13; sec <= 22; sec++) {
+                if (detector.checkFrame(baseFrame, sec * 1_000L)) {
+                    detectedFreeze = true;
+                    assertTrue(sec >= 21, "Should not trigger freeze before 8s unchanged (triggered at " + sec + "s)");
+                    break;
+                }
+            }
+            assertTrue(detectedFreeze, "Frozen identical frames with stopped clock must trigger reconnect.");
+
+            // 3. Arrival-stall watchdog helper
+            assertFalse(VideoPanel.StreamFreezeDetector.isStalled(0L, 20_000L, 8_000L));
+            assertFalse(VideoPanel.StreamFreezeDetector.isStalled(10_000L, 17_999L, 8_000L));
+            assertTrue(VideoPanel.StreamFreezeDetector.isStalled(10_000L, 18_000L, 8_000L));
+        } finally {
+            detector.release();
+            baseFrame.release();
+        }
+    }
+
     private static float[][] buildSeatedKeypoints(float cx, float shY, float wristOffset) {
         float[][] k = new float[17][3];
         k[0]  = new float[]{cx, shY - 55, 0.9f};              // Nose clearly above shoulders
