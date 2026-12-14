@@ -1142,38 +1142,63 @@ public class VideoPanel extends JPanel {
         }
     }
 
-    public void stop() {
+    /**
+     * Phase 1 of fast parallel shutdown: signals RTSP grabber, AI inference worker,
+     * and any active clip recorder to stop without blocking.
+     */
+    public void signalStopAsync() {
+        running = false;
         ClipRecorder rec = this.activeRecorder;
         if (rec != null) {
-            rec.stopAndAwait(true, 2500L);
+            rec.requestShutdownStop();
+        }
+        synchronized (inferenceSignal) {
+            inferenceSignal.notifyAll();
+        }
+        Thread iThread = this.inferenceThread;
+        if (iThread != null) {
+            iThread.interrupt();
+        }
+        Thread gThread = this.grabberThread;
+        if (gThread != null) {
+            gThread.interrupt();
+        }
+    }
+
+    /**
+     * Phase 2 of fast parallel shutdown: waits up to the given bounded timeouts for
+     * background threads and any active MP4 recorder to finalize, then clears UI state.
+     */
+    public void awaitStop(long grabberTimeoutMs, long inferenceTimeoutMs, long recorderTimeoutMs) {
+        ClipRecorder rec = this.activeRecorder;
+        if (rec != null) {
+            rec.stopAndAwait(true, recorderTimeoutMs);
             this.activeRecorder = null;
             this.stoppingRecorder = false;
         }
         SwingUtilities.invokeLater(this::updateRecordButtonState);
 
-        running = false;
-        synchronized (inferenceSignal) {
-            inferenceSignal.notifyAll();
-        }
-
-        Thread gThread = this.grabberThread;
         Thread iThread = this.inferenceThread;
-        this.grabberThread = null;
+        Thread gThread = this.grabberThread;
         this.inferenceThread = null;
+        this.grabberThread = null;
 
-        if (gThread != null) {
-            gThread.interrupt();
-            try { gThread.join(1200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        if (iThread != null && inferenceTimeoutMs > 0) {
+            try { iThread.join(inferenceTimeoutMs); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
-        if (iThread != null) {
-            iThread.interrupt();
-            try { iThread.join(1200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        if (gThread != null && grabberTimeoutMs > 0) {
+            try { gThread.join(grabberTimeoutMs); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
 
         currentFrame = null;
         trackingPipeline.reset();
         renderList.clear();
         repaint();
+    }
+
+    public void stop() {
+        signalStopAsync();
+        awaitStop(400L, 400L, 2500L);
     }
 
     /** Masks passwords embedded in {@code rtsp://user:pass@host} URLs before logging or UI display. */
@@ -1234,6 +1259,9 @@ public class VideoPanel extends JPanel {
 
     public void release() {
         stop();
+        if (recordingUiTimer != null) {
+            recordingUiTimer.stop();
+        }
         if (yoloDetector != null && ownsDetector) {
             yoloDetector.close();
         }

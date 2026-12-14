@@ -57,10 +57,11 @@ public class MainFrame extends JFrame {
 
     private int lastDividerLocation = 1040;
     private final javax.swing.Timer snoozeDisplayTimer;
+    private volatile boolean shuttingDown = false;
 
     public MainFrame() {
         setTitle("TapoViewerMonitor V4 — eGPU Seizure Monitor");
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
         setSize(1380, 860);
         setMinimumSize(new Dimension(980, 640));
         setLayout(new BorderLayout());
@@ -155,14 +156,47 @@ public class MainFrame extends JFrame {
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent e) {
-                snoozeDisplayTimer.stop();
-                telemetryMonitor.shutdown();
-                videoGridPanel.stop();
-                videoGridPanel.release();
-                controlPanel.release();
-                alarmManager.shutdown();
+                initiateFastShutdown();
             }
         });
+    }
+
+    private void initiateFastShutdown() {
+        if (shuttingDown) return;
+        shuttingDown = true;
+
+        // 1. Immediately hide & dispose window on EDT so clicking 'X' feels instantaneous
+        boolean recordingActive = videoGridPanel.hasActiveRecording();
+        snoozeDisplayTimer.stop();
+        setVisible(false);
+        dispose();
+
+        // 2. Fail-safe watchdog in case native FFmpeg/CUDA/ONNX teardown stalls on a dead RTSP socket
+        long watchdogMs = recordingActive ? 4500L : 2000L;
+        Thread watchdog = new Thread(() -> {
+            try {
+                Thread.sleep(watchdogMs);
+            } catch (InterruptedException ignored) {
+                return;
+            }
+            Runtime.getRuntime().halt(0);
+        }, "shutdown-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+
+        // 3. Release resources cleanly off the EDT (parallel camera stop + ONNX + GOWA cleanup)
+        Thread cleanup = new Thread(() -> {
+            try {
+                telemetryMonitor.shutdown();
+                controlPanel.release();
+                alarmManager.shutdown();
+                videoGridPanel.release();
+            } finally {
+                System.exit(0);
+            }
+        }, "app-shutdown");
+        cleanup.setDaemon(true);
+        cleanup.start();
     }
 
     private JPanel buildTopToolbar() {

@@ -644,10 +644,28 @@ public class VideoGridPanel extends JPanel {
         }
     }
 
+    /**
+     * Stops all active cameras in parallel using two-phase shutdown (non-blocking signal
+     * to all feeds first, then a shared 500 ms total join budget instead of serial 1.2 s/cam waits).
+     */
     public void stop() {
-        for (VideoPanel panel : videoPanels) {
-            panel.stop();
+        if (videoPanels.isEmpty()) return;
+        List<VideoPanel> snapshot = new ArrayList<>(videoPanels);
+        for (VideoPanel panel : snapshot) {
+            panel.signalStopAsync();
         }
+        long deadlineMs = System.currentTimeMillis() + 500L;
+        for (VideoPanel panel : snapshot) {
+            long rem = Math.max(10L, deadlineMs - System.currentTimeMillis());
+            panel.awaitStop(rem, rem, 2500L);
+        }
+    }
+
+    public boolean hasActiveRecording() {
+        for (VideoPanel panel : videoPanels) {
+            if (panel.isRecording()) return true;
+        }
+        return false;
     }
 
     public void release() {
@@ -655,16 +673,19 @@ public class VideoGridPanel extends JPanel {
             occupancyTimer.stop();
         }
         stop();
-        for (VideoPanel panel : videoPanels) {
-            panel.release();
-        }
+        List<VideoPanel> snapshot = new ArrayList<>(videoPanels);
         videoPanels.clear();
         occupancyStates.clear();
+        for (VideoPanel panel : snapshot) {
+            panel.release();
+        }
         if (sharedDetector != null) {
             sharedDetector.close();
+            sharedDetector = null;
         }
         if (sharedSeizureDetector != null) {
             sharedSeizureDetector.close();
+            sharedSeizureDetector = null;
         }
     }
 }

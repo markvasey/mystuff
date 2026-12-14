@@ -139,6 +139,12 @@ public class ClipRecorder {
         active = false;
     }
 
+    /** Requests a shutdown stop (non-blocking, suppresses post-recording Save dialog). */
+    public void requestShutdownStop() {
+        stopByShutdown = true;
+        active = false;
+    }
+
     /** Stops recording and waits up to {@code timeoutMs} for the MP4 container to finalize. */
     public void stopAndAwait(boolean shutdown, long timeoutMs) {
         if (shutdown) {

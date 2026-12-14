@@ -339,6 +339,27 @@ public class TrackingPipelineTest {
         assertTrue(state.isVisible());
     }
 
+    @Test
+    public void testVideoPanelParallelStopCompletesQuickly() {
+        // Verify signalStopAsync() + awaitStop() across 8 panels stays well below 500ms
+        java.util.List<VideoPanel> panels = new java.util.ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            panels.add(new VideoPanel(null, null));
+        }
+        long startNs = System.nanoTime();
+        for (VideoPanel p : panels) {
+            p.signalStopAsync();
+        }
+        long deadlineMs = System.currentTimeMillis() + 500L;
+        for (VideoPanel p : panels) {
+            long rem = Math.max(10L, deadlineMs - System.currentTimeMillis());
+            p.awaitStop(rem, rem, 500L);
+            p.release();
+        }
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+        assertTrue(elapsedMs < 500L, "Parallel stop across 8 panels took too long: " + elapsedMs + "ms");
+    }
+
     private static float[][] buildSeatedKeypoints(float cx, float shY, float wristOffset) {
         float[][] k = new float[17][3];
         k[0]  = new float[]{cx, shY - 55, 0.9f};              // Nose clearly above shoulders
