@@ -4,6 +4,7 @@ import com.tapoviewer.cli.DatasetExtractor;
 import com.tapoviewer.model.TrackedPerson;
 import com.tapoviewer.model.ZoneStore;
 import com.tapoviewer.ui.AlarmManager;
+import com.tapoviewer.ui.MainFrame;
 import com.tapoviewer.ui.SystemTelemetryMonitor;
 import com.tapoviewer.ui.VideoGridPanel;
 import com.tapoviewer.ui.VideoPanel;
@@ -417,6 +418,12 @@ public class TrackingPipelineTest {
             detector.release();
             baseFrame.release();
         }
+    }
+
+    @Test
+    public void testSidebarChevronSymbolReflectsVisibility() {
+        assertEquals(">>", MainFrame.chevronSymbol(true), "Visible sidebar chevron should point right (>> to hide).");
+        assertEquals("<<", MainFrame.chevronSymbol(false), "Collapsed sidebar chevron should point left (<< to show).");
     }
 
     private static float[][] buildSeatedKeypoints(float cx, float shY, float wristOffset) {

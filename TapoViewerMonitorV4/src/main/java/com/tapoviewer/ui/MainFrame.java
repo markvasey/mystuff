@@ -37,7 +37,8 @@ public class MainFrame extends JFrame {
     private final JCheckBox whatsAppAlertsCheck = new JCheckBox("WhatsApp", false);
     private final JButton snoozeBtn = new JButton("Snooze 2m");
     private final JButton testAlarmBtn = new JButton("Test Alarm");
-    private final JToggleButton sidebarToggleBtn = new JToggleButton("Sidebar", true);
+    private JButton sidebarChevronBtn;
+    private boolean sidebarVisible = true;
 
     // Grid layout & pagination strip
     private final JComboBox<VideoGridPanel.GridMode> gridModeCombo =
@@ -90,9 +91,14 @@ public class MainFrame extends JFrame {
 
         add(buildTopToolbar(), BorderLayout.NORTH);
 
-        splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftWorkspace, controlPanel);
+        JPanel sidebarWrapper = new JPanel(new BorderLayout());
+        sidebarWrapper.setBackground(DarkTheme.BG_DARKEST);
+        sidebarWrapper.add(buildSidebarChevronStrip(), BorderLayout.WEST);
+        sidebarWrapper.add(controlPanel, BorderLayout.CENTER);
+
+        splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftWorkspace, sidebarWrapper);
         splitPane.setResizeWeight(1.0);
-        splitPane.setDividerSize(6);
+        splitPane.setDividerSize(5);
         splitPane.setBorder(null);
         add(splitPane, BorderLayout.CENTER);
 
@@ -292,19 +298,65 @@ public class MainFrame extends JFrame {
         testAlarmBtn.setToolTipText("Play a test alarm chime to verify speaker volume");
         testAlarmBtn.addActionListener(e -> alarmManager.playTestAlarm());
 
-        sidebarToggleBtn.setToolTipText("Show or hide the control sidebar");
-        sidebarToggleBtn.addActionListener(e -> toggleSidebar(sidebarToggleBtn.isSelected()));
-
         rightPanel.add(occupiedOnlyCheck);
         rightPanel.add(popupAlertsCheck);
         rightPanel.add(whatsAppAlertsCheck);
         rightPanel.add(muteBtn);
         rightPanel.add(snoozeBtn);
         rightPanel.add(testAlarmBtn);
-        rightPanel.add(sidebarToggleBtn);
         bar.add(rightPanel, BorderLayout.EAST);
 
         return bar;
+    }
+
+    private JPanel buildSidebarChevronStrip() {
+        JPanel strip = new JPanel(new GridBagLayout());
+        strip.setBackground(DarkTheme.BG_DARKEST);
+        strip.setPreferredSize(new Dimension(20, 0));
+        strip.setMinimumSize(new Dimension(20, 0));
+        strip.setBorder(BorderFactory.createMatteBorder(0, 1, 0, 0, DarkTheme.BORDER_SUBTLE));
+
+        sidebarChevronBtn = new JButton(chevronSymbol(sidebarVisible)) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                int w = getWidth();
+                int h = getHeight();
+                boolean hover = getModel().isRollover();
+
+                g2.setColor(hover ? DarkTheme.BG_ELEVATED : DarkTheme.BG_SURFACE);
+                g2.fillRoundRect(1, 0, w - 2, h - 1, 8, 8);
+                g2.setColor(hover ? DarkTheme.ACCENT_SKY : DarkTheme.BORDER_SUBTLE);
+                g2.drawRoundRect(1, 0, w - 2, h - 1, 8, 8);
+
+                g2.setFont(new Font("Monospaced", Font.BOLD, 11));
+                g2.setColor(hover ? DarkTheme.ACCENT_SKY : DarkTheme.TEXT_PRIMARY);
+                FontMetrics fm = g2.getFontMetrics();
+                String txt = getText();
+                int tx = (w - fm.stringWidth(txt)) / 2;
+                int ty = (h - fm.getHeight()) / 2 + fm.getAscent();
+                g2.drawString(txt, tx, ty);
+                g2.dispose();
+            }
+        };
+        sidebarChevronBtn.setOpaque(false);
+        sidebarChevronBtn.setContentAreaFilled(false);
+        sidebarChevronBtn.setBorderPainted(false);
+        sidebarChevronBtn.setFocusPainted(false);
+        sidebarChevronBtn.setFocusable(false);
+        sidebarChevronBtn.setPreferredSize(new Dimension(18, 60));
+        sidebarChevronBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        sidebarChevronBtn.setToolTipText("Hide sidebar");
+        sidebarChevronBtn.addActionListener(e -> toggleSidebar(!sidebarVisible));
+
+        strip.add(sidebarChevronBtn);
+        return strip;
+    }
+
+    /** Returns {@code ">>"} when sidebar is visible (click to hide) or {@code "<<"} when collapsed (click to show). */
+    public static String chevronSymbol(boolean sidebarVisible) {
+        return sidebarVisible ? ">>" : "<<";
     }
 
     private JPanel buildGridControlBar() {
@@ -413,16 +465,25 @@ public class MainFrame extends JFrame {
     }
 
     private void toggleSidebar(boolean show) {
+        this.sidebarVisible = show;
+        if (sidebarChevronBtn != null) {
+            sidebarChevronBtn.setText(chevronSymbol(show));
+            sidebarChevronBtn.setToolTipText(show ? "Hide sidebar" : "Show sidebar");
+            sidebarChevronBtn.repaint();
+        }
         if (show) {
             controlPanel.setVisible(true);
-            splitPane.setDividerSize(6);
-            splitPane.setDividerLocation(Math.min(lastDividerLocation, getWidth() - 295));
+            splitPane.setDividerSize(5);
+            int targetLoc = Math.max(400, Math.min(lastDividerLocation, splitPane.getWidth() - 315));
+            splitPane.setDividerLocation(targetLoc);
         } else {
             lastDividerLocation = splitPane.getDividerLocation();
             controlPanel.setVisible(false);
             splitPane.setDividerSize(0);
+            splitPane.resetToPreferredSizes();
         }
         revalidate();
+        repaint();
     }
 
     private void installKeyboardShortcuts() {
