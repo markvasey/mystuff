@@ -13,6 +13,7 @@ import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -56,9 +57,96 @@ public class VideoGridPanel extends JPanel {
         public String toString() { return label; }
     }
 
-    public record PageState(int currentPage, int totalPages, int totalCameras, GridMode mode, String focusedCamera) {}
+    public record PageState(
+            int currentPage,
+            int totalPages,
+            int visibleCameras,
+            int totalCameras,
+            GridMode mode,
+            String focusedCamera,
+            boolean occupiedOnly
+    ) {}
+
+    /**
+     * Per-camera presence hysteresis state machine for {@code Occupied Only} mode:
+     * <ul>
+     *   <li>Shows a hidden camera after {@code showDelayMs} (default 3 s) of sustained presence
+     *       (tolerating brief &le; 1 s detection dips without resetting).</li>
+     *   <li>Hides a visible camera after {@code hideDelayMs} (default 60 s) with no people detected.</li>
+     *   <li>Shows immediately on urgent activity (seizure warning/alarm or active clip recording)
+     *       and never hides while urgent activity continues.</li>
+     * </ul>
+     */
+    public static class OccupancyState {
+        public static final long DEFAULT_SHOW_DELAY_MS = 3_000L;
+        public static final long DEFAULT_DIP_TOLERANCE_MS = 1_000L;
+        public static final long DEFAULT_HIDE_DELAY_MS = 60_000L;
+
+        private final long showDelayMs;
+        private final long dipToleranceMs;
+        private final long hideDelayMs;
+
+        private boolean visible = false;
+        private long presenceStartMs = -1L;
+        private long lastSeenMs = -1L;
+
+        public OccupancyState() {
+            this(DEFAULT_SHOW_DELAY_MS, DEFAULT_DIP_TOLERANCE_MS, DEFAULT_HIDE_DELAY_MS);
+        }
+
+        public OccupancyState(long showDelayMs, long dipToleranceMs, long hideDelayMs) {
+            this.showDelayMs = Math.max(0L, showDelayMs);
+            this.dipToleranceMs = Math.max(0L, dipToleranceMs);
+            this.hideDelayMs = Math.max(0L, hideDelayMs);
+        }
+
+        /** Updates state at {@code nowMs} and returns {@code true} if visibility changed. */
+        public boolean update(boolean personPresent, boolean urgentOverride, long nowMs) {
+            boolean wasVisible = this.visible;
+            if (urgentOverride) {
+                this.visible = true;
+                this.lastSeenMs = nowMs;
+                if (this.presenceStartMs < 0L) {
+                    this.presenceStartMs = nowMs;
+                }
+            } else if (personPresent) {
+                this.lastSeenMs = nowMs;
+                if (this.presenceStartMs < 0L) {
+                    this.presenceStartMs = nowMs;
+                }
+                if (!this.visible && (nowMs - this.presenceStartMs) >= showDelayMs) {
+                    this.visible = true;
+                }
+            } else {
+                if (this.presenceStartMs >= 0L && this.lastSeenMs >= 0L
+                        && (nowMs - this.lastSeenMs) > dipToleranceMs) {
+                    this.presenceStartMs = -1L;
+                }
+                if (this.visible && (this.lastSeenMs < 0L || (nowMs - this.lastSeenMs) >= hideDelayMs)) {
+                    this.visible = false;
+                    this.presenceStartMs = -1L;
+                }
+            }
+            return this.visible != wasVisible;
+        }
+
+        public void forceVisible(long nowMs) {
+            this.visible = true;
+            this.lastSeenMs = nowMs;
+            if (this.presenceStartMs < 0L) {
+                this.presenceStartMs = nowMs;
+            }
+        }
+
+        public boolean isVisible() {
+            return visible;
+        }
+    }
 
     private final List<VideoPanel> videoPanels = new ArrayList<>();
+    private final Map<String, OccupancyState> occupancyStates = new HashMap<>();
+    private boolean occupiedOnlyMode = false;
+    private final javax.swing.Timer occupancyTimer;
     private volatile YoloPoseDetector sharedDetector;
     private volatile SeizureDetector sharedSeizureDetector;
     private volatile boolean modelsReady = false;
@@ -93,6 +181,10 @@ public class VideoGridPanel extends JPanel {
         statusLabel.setForeground(DarkTheme.ACCENT_SKY);
         statusLabel.setFont(new Font("SansSerif", Font.BOLD, 16));
         add(statusLabel, BorderLayout.CENTER);
+
+        occupancyTimer = new javax.swing.Timer(500, e -> pollOccupancyStates());
+        occupancyTimer.setRepeats(true);
+        occupancyTimer.start();
 
         initModelsAsync();
     }
@@ -249,7 +341,7 @@ public class VideoGridPanel extends JPanel {
         if (focusedPanel != null) {
             focusedPanel = null;
         }
-        int totalPages = computePageCount(videoPanels.size(), gridMode);
+        int totalPages = computePageCount(getDisplayedPanels().size(), gridMode);
         if (totalPages <= 1) return;
         currentPage = (currentPage - 1 + totalPages) % totalPages;
         rebuildVisibleGrid();
@@ -259,10 +351,70 @@ public class VideoGridPanel extends JPanel {
         if (focusedPanel != null) {
             focusedPanel = null;
         }
-        int totalPages = computePageCount(videoPanels.size(), gridMode);
+        int totalPages = computePageCount(getDisplayedPanels().size(), gridMode);
         if (totalPages <= 1) return;
         currentPage = (currentPage + 1) % totalPages;
         rebuildVisibleGrid();
+    }
+
+    public boolean isOccupiedOnlyMode() {
+        return occupiedOnlyMode;
+    }
+
+    /**
+     * Enables or disables {@code Occupied Only} filtering. Hidden cameras continue running
+     * RTSP decode + AI inference in the background and appear automatically after 3 s of
+     * sustained presence (or immediately on alarm/recording), hiding after 60 s empty.
+     */
+    public void setOccupiedOnlyMode(boolean enabled) {
+        if (this.occupiedOnlyMode == enabled) return;
+        this.occupiedOnlyMode = enabled;
+        this.currentPage = 0;
+        if (enabled && focusedPanel != null) {
+            OccupancyState st = occupancyStates.get(focusedPanel.getCameraName());
+            if (st == null || !st.isVisible()) {
+                focusedPanel = null;
+            }
+        }
+        pollOccupancyStates();
+        rebuildVisibleGrid();
+    }
+
+    private void pollOccupancyStates() {
+        if (videoPanels.isEmpty()) return;
+        long nowMs = System.currentTimeMillis();
+        boolean anyVisibilityChanged = false;
+        for (VideoPanel panel : videoPanels) {
+            OccupancyState state = occupancyStates.computeIfAbsent(
+                    panel.getCameraName(), k -> new OccupancyState());
+            boolean changed = state.update(panel.hasActivePerson(), panel.hasUrgentActivity(), nowMs);
+            if (changed) {
+                anyVisibilityChanged = true;
+            }
+        }
+        if (occupiedOnlyMode && anyVisibilityChanged) {
+            if (focusedPanel != null) {
+                OccupancyState focusedState = occupancyStates.get(focusedPanel.getCameraName());
+                if (focusedState == null || !focusedState.isVisible()) {
+                    focusedPanel = null;
+                }
+            }
+            rebuildVisibleGrid();
+        }
+    }
+
+    private List<VideoPanel> getDisplayedPanels() {
+        if (!occupiedOnlyMode) {
+            return videoPanels;
+        }
+        List<VideoPanel> active = new ArrayList<>(videoPanels.size());
+        for (VideoPanel panel : videoPanels) {
+            OccupancyState state = occupancyStates.get(panel.getCameraName());
+            if (state != null && state.isVisible()) {
+                active.add(panel);
+            }
+        }
+        return active;
     }
 
     /**
@@ -271,8 +423,12 @@ public class VideoGridPanel extends JPanel {
      */
     public boolean jumpToCamera(String cameraName) {
         if (cameraName == null) return false;
-        for (int i = 0; i < videoPanels.size(); i++) {
-            VideoPanel p = videoPanels.get(i);
+        OccupancyState state = occupancyStates.computeIfAbsent(cameraName, k -> new OccupancyState());
+        state.forceVisible(System.currentTimeMillis());
+
+        List<VideoPanel> displayed = getDisplayedPanels();
+        for (int i = 0; i < displayed.size(); i++) {
+            VideoPanel p = displayed.get(i);
             if (cameraName.equals(p.getCameraName())) {
                 if (focusedPanel != null && focusedPanel != p) {
                     focusedPanel = p;
@@ -319,6 +475,7 @@ public class VideoGridPanel extends JPanel {
                             String username, String password, boolean useGpu) {
         stop();
         videoPanels.clear();
+        occupancyStates.clear();
         focusedPanel = null;
         currentPage = 0;
 
@@ -369,14 +526,15 @@ public class VideoGridPanel extends JPanel {
         });
 
         videoPanels.add(panel);
+        occupancyStates.putIfAbsent(name, new OccupancyState());
         panel.play(name, ip, 554, stream, username, password, useGpu);
     }
 
     private void rebuildVisibleGrid() {
         removeAll();
-        int total = videoPanels.size();
+        int totalConnected = videoPanels.size();
 
-        if (total == 0) {
+        if (totalConnected == 0) {
             setLayout(new BorderLayout());
             statusLabel.setText("No active cameras connected.");
             add(statusLabel, BorderLayout.CENTER);
@@ -386,7 +544,32 @@ public class VideoGridPanel extends JPanel {
             return;
         }
 
-        if (focusedPanel != null && videoPanels.contains(focusedPanel)) {
+        List<VideoPanel> displayed = getDisplayedPanels();
+        int totalDisplayed = displayed.size();
+
+        if (occupiedOnlyMode && totalDisplayed == 0) {
+            focusedPanel = null;
+            setLayout(new BorderLayout(0, 12));
+            statusLabel.setForeground(DarkTheme.TEXT_MUTED);
+            statusLabel.setText(String.format(
+                    "Occupied Only — monitoring %d camera%s in background (no people detected)",
+                    totalConnected, totalConnected == 1 ? "" : "s"));
+            statusLabel.setBorder(BorderFactory.createEmptyBorder(18, 12, 6, 12));
+            add(statusLabel, BorderLayout.NORTH);
+            if (telemetryPanel != null) {
+                JPanel centerWrap = new JPanel(new GridBagLayout());
+                centerWrap.setBackground(DarkTheme.BG_DARKEST);
+                telemetryPanel.setPreferredSize(new Dimension(460, 280));
+                centerWrap.add(telemetryPanel);
+                add(centerWrap, BorderLayout.CENTER);
+            }
+            revalidate();
+            repaint();
+            notifyPageState();
+            return;
+        }
+
+        if (focusedPanel != null && displayed.contains(focusedPanel)) {
             setLayout(new BorderLayout());
             add(focusedPanel, BorderLayout.CENTER);
             revalidate();
@@ -396,7 +579,7 @@ public class VideoGridPanel extends JPanel {
         }
         focusedPanel = null;
 
-        int totalPages = computePageCount(total, gridMode);
+        int totalPages = computePageCount(totalDisplayed, gridMode);
         if (currentPage >= totalPages) currentPage = totalPages - 1;
         if (currentPage < 0) currentPage = 0;
 
@@ -404,10 +587,10 @@ public class VideoGridPanel extends JPanel {
         int endIdx;
         if (gridMode.getMaxPerPage() <= 0) {
             startIdx = 0;
-            endIdx = total;
+            endIdx = totalDisplayed;
         } else {
             startIdx = currentPage * gridMode.getMaxPerPage();
-            endIdx = Math.min(total, startIdx + gridMode.getMaxPerPage());
+            endIdx = Math.min(totalDisplayed, startIdx + gridMode.getMaxPerPage());
         }
 
         int visibleCount = endIdx - startIdx;
@@ -415,13 +598,14 @@ public class VideoGridPanel extends JPanel {
         setLayout(new GridLayout(dims[0], dims[1], 5, 5));
 
         for (int i = startIdx; i < endIdx; i++) {
-            add(videoPanels.get(i));
+            add(displayed.get(i));
         }
 
         // Fill spare grid slot(s): place live CPU/GPU System Telemetry in the first spare cell!
         int totalCells = dims[0] * dims[1];
         for (int pad = visibleCount; pad < totalCells; pad++) {
             if (pad == visibleCount && telemetryPanel != null) {
+                telemetryPanel.setPreferredSize(null);
                 add(telemetryPanel);
             } else {
                 JPanel emptySlot = new JPanel();
@@ -436,7 +620,7 @@ public class VideoGridPanel extends JPanel {
     }
 
     private void toggleFocusPanel(VideoPanel target) {
-        if (videoPanels.size() <= 1) return;
+        if (getDisplayedPanels().size() <= 1) return;
         focusedPanel = (focusedPanel == target) ? null : target;
         rebuildVisibleGrid();
     }
@@ -444,10 +628,12 @@ public class VideoGridPanel extends JPanel {
     private void notifyPageState() {
         Consumer<PageState> listener = this.pageStateListener;
         if (listener != null) {
-            int total = videoPanels.size();
-            int pages = computePageCount(total, gridMode);
+            int totalConnected = videoPanels.size();
+            int totalDisplayed = getDisplayedPanels().size();
+            int pages = computePageCount(totalDisplayed, gridMode);
             String focusName = (focusedPanel != null) ? focusedPanel.getCameraName() : null;
-            listener.accept(new PageState(currentPage + 1, pages, total, gridMode, focusName));
+            listener.accept(new PageState(
+                    currentPage + 1, pages, totalDisplayed, totalConnected, gridMode, focusName, occupiedOnlyMode));
         }
     }
 
@@ -465,11 +651,15 @@ public class VideoGridPanel extends JPanel {
     }
 
     public void release() {
+        if (occupancyTimer != null) {
+            occupancyTimer.stop();
+        }
         stop();
         for (VideoPanel panel : videoPanels) {
             panel.release();
         }
         videoPanels.clear();
+        occupancyStates.clear();
         if (sharedDetector != null) {
             sharedDetector.close();
         }

@@ -31,6 +31,7 @@ public class MainFrame extends JFrame {
     private final JLabel alarmBannerLabel = new JLabel("  MONITORING — NORMAL  ");
     private final JButton ackBtn = new JButton("Acknowledge");
     private final JToggleButton muteBtn = new JToggleButton("Mute");
+    private final JCheckBox occupiedOnlyCheck = new JCheckBox("Occupied Only", false);
     private final JCheckBox popupAlertsCheck = new JCheckBox("Popup Alerts", false);
     private final JButton snoozeBtn = new JButton("Snooze 2m");
     private final JButton testAlarmBtn = new JButton("Test Alarm");
@@ -106,6 +107,12 @@ public class MainFrame extends JFrame {
                 pageInfoLabel.setText("Focus: " + state.focusedCamera() + " (double-click to exit)");
                 prevPageBtn.setEnabled(false);
                 nextPageBtn.setEnabled(false);
+            } else if (state.occupiedOnly()) {
+                pageInfoLabel.setText(String.format("Page %d / %d (%d / %d occupied)",
+                        state.currentPage(), state.totalPages(), state.visibleCameras(), state.totalCameras()));
+                boolean multiPage = state.totalPages() > 1;
+                prevPageBtn.setEnabled(multiPage);
+                nextPageBtn.setEnabled(multiPage);
             } else {
                 pageInfoLabel.setText(String.format("Page %d / %d (%d cams)",
                         state.currentPage(), state.totalPages(), state.totalCameras()));
@@ -195,6 +202,10 @@ public class MainFrame extends JFrame {
             muteBtn.setText(muteBtn.isSelected() ? "Muted" : "Mute");
         });
 
+        occupiedOnlyCheck.setOpaque(false);
+        occupiedOnlyCheck.setToolTipText("Only display cameras with people (shows after 3 s sustained presence, hides after 60 s empty; hidden cameras stay monitored in background)");
+        occupiedOnlyCheck.addActionListener(e -> videoGridPanel.setOccupiedOnlyMode(occupiedOnlyCheck.isSelected()));
+
         popupAlertsCheck.setOpaque(false);
         popupAlertsCheck.setToolTipText("Show desktop popup notifications on confirmed seizure alerts (off by default)");
         popupAlertsCheck.addActionListener(e -> alarmManager.setDesktopPopupEnabled(popupAlertsCheck.isSelected()));
@@ -215,6 +226,7 @@ public class MainFrame extends JFrame {
         sidebarToggleBtn.setToolTipText("Show or hide the control sidebar");
         sidebarToggleBtn.addActionListener(e -> toggleSidebar(sidebarToggleBtn.isSelected()));
 
+        rightPanel.add(occupiedOnlyCheck);
         rightPanel.add(popupAlertsCheck);
         rightPanel.add(muteBtn);
         rightPanel.add(snoozeBtn);

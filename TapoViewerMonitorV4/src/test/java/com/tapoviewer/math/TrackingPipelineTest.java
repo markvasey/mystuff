@@ -300,6 +300,45 @@ public class TrackingPipelineTest {
                 "Actual NVDEC codec failures should still trigger CPU decode fallback.");
     }
 
+    @Test
+    public void testOccupiedOnlyHysteresisTimingsAndUrgentOverride() {
+        var state = new VideoGridPanel.OccupancyState(3_000L, 1_000L, 60_000L);
+        assertFalse(state.isVisible(), "Camera with no people starts hidden in Occupied Only mode.");
+
+        // 1. Brief 1.5s false glitch must NOT show the camera
+        assertFalse(state.update(true, false, 1_000L));
+        assertFalse(state.update(true, false, 2_500L));
+        assertFalse(state.isVisible());
+        // Disappears > 1s dip tolerance -> resets show timer
+        assertFalse(state.update(false, false, 4_000L));
+        assertFalse(state.isVisible());
+
+        // 2. Sustained presence with a brief 500ms detection dip DOES show at 3s
+        assertFalse(state.update(true, false, 10_000L));
+        assertFalse(state.update(false, false, 11_000L)); // 500ms-1000ms dip tolerated
+        assertFalse(state.update(true, false, 11_500L));
+        assertFalse(state.update(true, false, 12_900L));
+        assertFalse(state.isVisible());
+        assertTrue(state.update(true, false, 13_000L), "Should transition to visible at 3.0s sustained presence.");
+        assertTrue(state.isVisible());
+
+        // 3. Disappearing for 59.5s keeps camera visible; returning resets hide countdown
+        assertFalse(state.update(false, false, 72_500L));
+        assertTrue(state.isVisible());
+        assertFalse(state.update(true, false, 72_600L));
+        assertTrue(state.isVisible());
+
+        // 4. Full 60s absence hides the camera
+        assertFalse(state.update(false, false, 132_500L));
+        assertTrue(state.isVisible());
+        assertTrue(state.update(false, false, 132_600L), "Should hide after 60s without people.");
+        assertFalse(state.isVisible());
+
+        // 5. Urgent override (seizure alarm or active clip recording) shows immediately at 0ms
+        assertTrue(state.update(false, true, 140_000L), "Urgent override must show hidden camera immediately.");
+        assertTrue(state.isVisible());
+    }
+
     private static float[][] buildSeatedKeypoints(float cx, float shY, float wristOffset) {
         float[][] k = new float[17][3];
         k[0]  = new float[]{cx, shY - 55, 0.9f};              // Nose clearly above shoulders

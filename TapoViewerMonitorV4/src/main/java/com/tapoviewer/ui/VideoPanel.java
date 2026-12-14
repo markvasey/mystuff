@@ -256,6 +256,25 @@ public class VideoPanel extends JPanel {
         return rec != null && rec.isRecording();
     }
 
+    /** Returns {@code true} if at least one non-static person is currently tracked on this camera. */
+    public boolean hasActivePerson() {
+        return !renderList.isEmpty();
+    }
+
+    /**
+     * Returns {@code true} if this camera should be displayed immediately regardless of
+     * occupancy show/hide hysteresis (active clip recording or active seizure warning/alarm).
+     */
+    public boolean hasUrgentActivity() {
+        if (isRecording() || stoppingRecorder) return true;
+        for (TrackedPerson p : renderList) {
+            if (p.isSeizureConfirmed() || p.isSeizureWarning()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void updateRecordButtonState() {
         if (recordButton == null) return;
         ClipRecorder rec = this.activeRecorder;
