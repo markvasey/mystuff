@@ -37,7 +37,7 @@ Two complementary detection engines run on every processed frame inside a unifie
 
 ### Monitoring UI & Productivity Tools
 - **Dynamic Multi-Camera Layouts & Pagination:** Supports `Auto-Fit`, `1×1`, `2×2`, and `3×3` layouts with `Prev`/`Next` pagination, double-click tile maximize, offline camera banner with one-click `Retry Offline` / `Scan LAN`, and automatic jump-to-camera on alarm.
-- **`Occupied Only` Camera Filtering:** Optional toolbar toggle (off by default, next to `Popup Alerts`) with per-camera presence hysteresis — displays a camera after **3 s** of sustained presence (tolerating ≤ 1 s detection dips), hides it after **60 s** empty (saving display CPU/GPU while keeping background AI running), and shows immediately on any seizure warning/alarm or active recording.
+- **`Occupied Only` Camera Filtering:** Toolbar toggle (**on by default**, next to `Popup Alerts`) with per-camera presence hysteresis — displays a camera after **3 s** of sustained presence (tolerating ≤ 1 s detection dips), hides it after **60 s** empty (saving display CPU/GPU while keeping background AI running), and shows immediately on any seizure warning/alarm or active recording.
 - **30-Second Per-Camera Clip Recording (`ClipRecorder` + `RecordingSaveDialog`):**
   - Bottom-right `● REC` pill on every camera tile records clean raw H.264 MP4 frames (before UI overlays, with MPEG-4 fallback, resolution-scaled bitrate up to 6 Mbps, and strictly monotonic frame-number indexing for bursty RTSP TCP streams).
   - Auto-stops at **30 s** (or earlier on click) into `TestVideos/Recorded/<Camera>_<yyyyMMdd_HHmmss>.mp4`, then opens a non-blocking dark dialog to optionally rename the clip, attach a `.txt` commentary sidecar, keep the default, or discard.

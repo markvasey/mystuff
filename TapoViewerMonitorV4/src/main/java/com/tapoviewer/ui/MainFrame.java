@@ -32,7 +32,7 @@ public class MainFrame extends JFrame {
     private final JLabel alarmBannerLabel = new JLabel("  MONITORING — NORMAL  ");
     private final JButton ackBtn = new JButton("Acknowledge");
     private final JToggleButton muteBtn = new JToggleButton("Mute");
-    private final JCheckBox occupiedOnlyCheck = new JCheckBox("Occupied Only", false);
+    private final JCheckBox occupiedOnlyCheck = new JCheckBox("Occupied Only", VideoGridPanel.DEFAULT_OCCUPIED_ONLY);
     private final JCheckBox popupAlertsCheck = new JCheckBox("Popup Alerts", false);
     private final JCheckBox whatsAppAlertsCheck = new JCheckBox("WhatsApp", false);
     private final JButton snoozeBtn = new JButton("Snooze 2m");

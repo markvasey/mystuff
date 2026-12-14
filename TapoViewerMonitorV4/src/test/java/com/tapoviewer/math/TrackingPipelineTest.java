@@ -302,6 +302,8 @@ public class TrackingPipelineTest {
 
     @Test
     public void testOccupiedOnlyHysteresisTimingsAndUrgentOverride() {
+        assertTrue(VideoGridPanel.DEFAULT_OCCUPIED_ONLY,
+                "Occupied Only mode must default to enabled on startup.");
         var state = new VideoGridPanel.OccupancyState(3_000L, 1_000L, 60_000L);
         assertFalse(state.isVisible(), "Camera with no people starts hidden in Occupied Only mode.");
 

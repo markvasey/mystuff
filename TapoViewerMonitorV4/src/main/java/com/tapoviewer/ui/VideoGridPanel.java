@@ -143,9 +143,11 @@ public class VideoGridPanel extends JPanel {
         }
     }
 
+    public static final boolean DEFAULT_OCCUPIED_ONLY = true;
+
     private final List<VideoPanel> videoPanels = new ArrayList<>();
     private final Map<String, OccupancyState> occupancyStates = new HashMap<>();
-    private boolean occupiedOnlyMode = false;
+    private boolean occupiedOnlyMode = DEFAULT_OCCUPIED_ONLY;
     private final javax.swing.Timer occupancyTimer;
     private volatile YoloPoseDetector sharedDetector;
     private volatile SeizureDetector sharedSeizureDetector;
@@ -376,6 +378,10 @@ public class VideoGridPanel extends JPanel {
                 focusedPanel = null;
             }
         }
+        if (!modelsReady && videoPanels.isEmpty()) {
+            notifyPageState();
+            return;
+        }
         pollOccupancyStates();
         rebuildVisibleGrid();
     }
@@ -536,6 +542,8 @@ public class VideoGridPanel extends JPanel {
 
         if (totalConnected == 0) {
             setLayout(new BorderLayout());
+            statusLabel.setBorder(null);
+            statusLabel.setForeground(DarkTheme.TEXT_MUTED);
             statusLabel.setText("No active cameras connected.");
             add(statusLabel, BorderLayout.CENTER);
             revalidate();

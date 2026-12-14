@@ -1121,7 +1121,8 @@ public class VideoPanel extends JPanel {
             g2.setColor(DarkTheme.TEXT_MUTED);
             g2.setFont(FONT_OFFLINE);
             String err = this.connectionError;
-            String status = cameraName + " (" + (err != null ? err : "Offline") + ")";
+            String fallbackState = (this.lastFrameWallMs > 0L) ? "Live — loading frame..." : "Offline";
+            String status = cameraName + " (" + (err != null ? err : fallbackState) + ")";
             FontMetrics fm = g2.getFontMetrics();
             int sx = (getWidth() - fm.stringWidth(status)) / 2;
             int sy = (getHeight() - fm.getHeight()) / 2 + fm.getAscent();
