@@ -166,12 +166,39 @@ public class WhatsAppAlertService {
     }
 
     /**
-     * Checks GOWA reachability and, if unreachable, starts {@code start-gowa.sh} in the background
-     * and polls up to ~6 seconds for the REST server to begin accepting requests.
+     * Checks GOWA reachability and login state. If unreachable, starts {@code start-gowa.sh}
+     * in the background and polls up to ~10 seconds for the REST server to become reachable
+     * and finish auto-connecting WhatsApp. If already reachable and mid-connection, waits
+     * briefly for auto-connect to complete.
      */
     public GowaStatus ensureGowaRunning() {
         GowaStatus current = checkStatus();
+        if (current.ready()) {
+            logger.info("GOWA already running and connected at {} (device={})", baseUrl, current.deviceId());
+            return current;
+        }
         if (current.reachable()) {
+            // If GOWA was started moments ago and is still auto-connecting, wait briefly for login
+            if (current.detail() != null && current.detail().toLowerCase(java.util.Locale.ROOT).contains("connecting")) {
+                try {
+                    GowaStatus polled = current;
+                    for (int attempt = 0; attempt < 20; attempt++) {
+                        Thread.sleep(500);
+                        polled = checkStatus();
+                        if (polled.ready()
+                                || !polled.reachable()
+                                || polled.detail() == null
+                                || !polled.detail().toLowerCase(java.util.Locale.ROOT).contains("connecting")) {
+                            break;
+                        }
+                    }
+                    logger.info("GOWA running at {} (ready={}: {})", baseUrl, polled.ready(), polled.detail());
+                    return polled;
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return current;
+                }
+            }
             logger.info("GOWA already running at {} (ready={}: {})", baseUrl, current.ready(), current.detail());
             return current;
         }
@@ -195,8 +222,9 @@ public class WhatsAppAlertService {
             Process proc = pb.start();
             this.managedGowaProcess = proc;
 
-            // Poll up to 6 seconds for GOWA REST server to come online
-            for (int attempt = 0; attempt < 12; attempt++) {
+            // Poll up to 10 seconds for GOWA to become reachable AND finish auto-connecting WhatsApp
+            GowaStatus lastPolled = null;
+            for (int attempt = 0; attempt < 20; attempt++) {
                 Thread.sleep(500);
                 if (!proc.isAlive()) {
                     String err = "GOWA exited immediately (code " + proc.exitValue()
@@ -205,13 +233,19 @@ public class WhatsAppAlertService {
                     return new GowaStatus(false, false, deviceId, err);
                 }
                 GowaStatus polled = checkStatus();
-                if (polled.reachable()) {
-                    logger.info("GOWA started successfully (ready={}: {})", polled.ready(), polled.detail());
+                lastPolled = polled;
+                if (polled.ready()) {
+                    logger.info("GOWA started and logged in (device={}: {})", polled.deviceId(), polled.detail());
                     return polled;
                 }
             }
+            if (lastPolled != null && lastPolled.reachable()) {
+                logger.info("GOWA started but not yet logged in (device={}: {})",
+                        lastPolled.deviceId(), lastPolled.detail());
+                return lastPolled;
+            }
             return new GowaStatus(false, false, deviceId,
-                    "Started GOWA but server did not respond within 6s (see /tmp/gowa-tapoviewer.log)");
+                    "Started GOWA but server did not respond within 10s (see /tmp/gowa-tapoviewer.log)");
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             return new GowaStatus(false, false, deviceId, "Interrupted while starting GOWA");
@@ -333,7 +367,7 @@ public class WhatsAppAlertService {
             HttpResponse<String> resp = sendGet("/app/status");
             if (resp.statusCode() == 400 || resp.statusCode() == 404) {
                 Optional<String> rediscovered = discoverDevice();
-                if (rediscovered.isPresent()) {
+                if (rediscovered.isPresent() && !rediscovered.get().equals(this.deviceId)) {
                     this.deviceId = rediscovered.get();
                     resp = sendGet("/app/status");
                 }
@@ -356,6 +390,12 @@ public class WhatsAppAlertService {
             if (resp.statusCode() == 401 || resp.statusCode() == 403) {
                 return new GowaStatus(true, false, deviceId, "Auth failed (HTTP " + resp.statusCode() + ")");
             }
+
+            // Fallback: GOWA v3.7+ reports device login state on /devices (and returns 404 on /app/status)
+            GowaStatus fromDevices = checkStatusFromDevicesEndpoint();
+            if (fromDevices != null) {
+                return fromDevices;
+            }
             return new GowaStatus(true, false, deviceId, "HTTP " + resp.statusCode());
         } catch (ConnectException | HttpTimeoutException e) {
             return new GowaStatus(false, false, deviceId, "GOWA unreachable at " + baseUrl);
@@ -365,6 +405,82 @@ public class WhatsAppAlertService {
             Thread.currentThread().interrupt();
             return new GowaStatus(false, false, deviceId, "Interrupted");
         }
+    }
+
+    private GowaStatus checkStatusFromDevicesEndpoint() throws IOException, InterruptedException {
+        for (String path : new String[]{"/devices", "/app/devices"}) {
+            HttpResponse<String> resp = sendGet(path);
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                continue;
+            }
+            JsonNode devices = extractDeviceArray(parseJsonQuietly(resp.body()));
+            if (devices == null || !devices.isArray()) {
+                continue;
+            }
+            if (devices.isEmpty()) {
+                return new GowaStatus(true, false, null,
+                        "No WhatsApp device linked yet (open " + baseUrl + " to scan QR)");
+            }
+
+            // Prefer a device matching configured deviceId; fall back to any device if configured ID is stale
+            GowaStatus matched = evaluateDevices(devices, true);
+            if (matched != null) {
+                return matched;
+            }
+            GowaStatus any = evaluateDevices(devices, false);
+            if (any != null) {
+                return any;
+            }
+        }
+        return null;
+    }
+
+    private GowaStatus evaluateDevices(JsonNode devices, boolean filterByConfiguredId) {
+        String fallbackId = null;
+        String fallbackState = "";
+        boolean sawCandidate = false;
+        for (JsonNode dev : devices) {
+            String id = firstNonBlank(dev.path("device_id").asText(""), dev.path("id").asText(""));
+            if (filterByConfiguredId && deviceId != null && !deviceId.isBlank()
+                    && !id.isBlank() && !deviceId.equals(id)) {
+                continue;
+            }
+            sawCandidate = true;
+            String state = dev.path("state").asText("");
+            if (fallbackId == null) {
+                fallbackId = id;
+                fallbackState = state;
+            }
+            if (isDeviceLoggedIn(dev)) {
+                if (!id.isBlank()) {
+                    this.deviceId = id;
+                }
+                return new GowaStatus(true, true, id.isBlank() ? deviceId : id, "Connected");
+            }
+        }
+        if (!sawCandidate) {
+            return null;
+        }
+        String detail = (!fallbackState.isBlank() && !"disconnected".equalsIgnoreCase(fallbackState))
+                ? "Device status: " + fallbackState
+                : "Not logged in (open " + baseUrl + " to scan QR)";
+        return new GowaStatus(true, false, fallbackId != null ? fallbackId : deviceId, detail);
+    }
+
+    private static boolean isDeviceLoggedIn(JsonNode dev) {
+        String state = dev.path("state").asText("");
+        if ("logged_in".equalsIgnoreCase(state) || "connected".equalsIgnoreCase(state)) {
+            return true;
+        }
+        if ("disconnected".equalsIgnoreCase(state) || "connecting".equalsIgnoreCase(state)
+                || "logged_out".equalsIgnoreCase(state)) {
+            return false;
+        }
+        boolean connected = dev.path("is_connected").asBoolean(false)
+                || dev.path("connected").asBoolean(false);
+        boolean loggedIn = dev.path("is_logged_in").asBoolean(false)
+                || dev.path("logged_in").asBoolean(false);
+        return connected && loggedIn;
     }
 
     public void sendTextMessage(String phone, String text) throws IOException, InterruptedException {

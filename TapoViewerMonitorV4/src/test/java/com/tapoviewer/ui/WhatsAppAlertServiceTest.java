@@ -179,6 +179,78 @@ public class WhatsAppAlertServiceTest {
         }
     }
 
+    @Test
+    public void testCheckStatusFallsBackToDevicesWhenAppStatusReturns404(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/app/status", ex -> sendJson(ex, 404, "{\"error\":\"404 page not found\"}"));
+        server.createContext("/devices", ex -> sendJson(ex, 200,
+                "{\"code\":\"SUCCESS\",\"message\":\"List devices\",\"results\":{\"data\":[{"
+                        + "\"id\":\"Primary\",\"state\":\"logged_in\",\"jid\":\"447000000001@s.whatsapp.net\""
+                        + "}],\"pagination\":{\"limit\":0,\"offset\":0,\"total\":1}}}"));
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, null, null, 60_000L, accountsFile, null);
+        try {
+            WhatsAppAlertService.GowaStatus status = svc.checkStatus();
+            assertTrue(status.reachable(), "GOWA should be reported reachable.");
+            assertTrue(status.ready(), "Logged-in device from /devices must report ready=true (green) even when /app/status returns 404.");
+            assertEquals("Primary", status.deviceId());
+            assertEquals("Connected", status.detail());
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testEnsureGowaRunningWaitsThroughConnectingStateUntilLoggedIn(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        AtomicReference<String> currentState = new AtomicReference<>("disconnected");
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/app/status", ex -> sendJson(ex, 404, "{\"error\":\"not found\"}"));
+        AtomicInteger devicesCalls = new AtomicInteger();
+        server.createContext("/devices", ex -> {
+            String state = currentState.get();
+            if ("connecting_then_login".equals(state)) {
+                // First few polls return connecting; once polled a couple times, switch to logged_in
+                state = (devicesCalls.incrementAndGet() <= 2) ? "connecting" : "logged_in";
+            }
+            sendJson(ex, 200, "{\"code\":\"SUCCESS\",\"results\":{\"data\":[{"
+                    + "\"id\":\"Primary\",\"state\":\"" + state + "\"}]}}");
+        });
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, "Primary", null, 60_000L, accountsFile, null);
+        try {
+            // Disconnected state must stay amber (reachable=true, ready=false)
+            WhatsAppAlertService.GowaStatus disconnected = svc.checkStatus();
+            assertTrue(disconnected.reachable());
+            assertFalse(disconnected.ready());
+
+            // Connecting state must also report ready=false on a single check...
+            currentState.set("connecting");
+            WhatsAppAlertService.GowaStatus connecting = svc.checkStatus();
+            assertTrue(connecting.reachable());
+            assertFalse(connecting.ready());
+            assertTrue(connecting.detail().toLowerCase().contains("connecting"));
+
+            // ...and ensureGowaRunning() should wait briefly through "connecting" until "logged_in" arrives
+            currentState.set("connecting_then_login");
+            WhatsAppAlertService.GowaStatus ready = svc.ensureGowaRunning();
+            assertTrue(ready.reachable());
+            assertTrue(ready.ready(), "ensureGowaRunning should wait for transient connecting state to reach logged_in.");
+            assertEquals("Primary", ready.deviceId());
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
     private static Path writeSampleAccounts(Path dir) throws IOException {
         Path file = dir.resolve("accounts.json");
         Files.writeString(file, """
