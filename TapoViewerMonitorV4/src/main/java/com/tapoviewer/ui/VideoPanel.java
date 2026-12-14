@@ -435,9 +435,18 @@ public class VideoPanel extends JPanel {
         return rec != null && rec.isRecording();
     }
 
-    /** Returns {@code true} if at least one non-static person is currently tracked on this camera. */
+    /**
+     * Returns {@code true} if at least one non-static person was actively detected by YOLO
+     * in the most recent AI frame (excluding 15-frame carried-forward occlusion ghosts so
+     * single-frame cobweb/fence glitches cannot look like 2 seconds of continuous presence).
+     */
     public boolean hasActivePerson() {
-        return !renderList.isEmpty();
+        for (TrackedPerson p : renderList) {
+            if (p.isDetectedInCurrentFrame() && !p.isLikelyStaticObject()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

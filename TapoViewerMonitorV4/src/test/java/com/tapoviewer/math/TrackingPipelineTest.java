@@ -307,38 +307,51 @@ public class TrackingPipelineTest {
         var state = new VideoGridPanel.OccupancyState(3_000L, 1_000L, 60_000L);
         assertFalse(state.isVisible(), "Camera with no people starts hidden in Occupied Only mode.");
 
-        // 1. Brief 1.5s false glitch must NOT show the camera
+        // 1. Sparse cobweb flickers (1 frame every 1.0s over 3s) must NOT show the camera
         assertFalse(state.update(true, false, 1_000L));
-        assertFalse(state.update(true, false, 2_500L));
-        assertFalse(state.isVisible());
-        // Disappears > 1s dip tolerance -> resets show timer
-        assertFalse(state.update(false, false, 4_000L));
+        assertFalse(state.update(false, false, 1_500L));
+        assertFalse(state.update(true, false, 2_000L));
+        assertFalse(state.update(false, false, 2_500L));
+        assertFalse(state.update(true, false, 3_000L));
+        assertFalse(state.update(false, false, 3_500L));
+        assertFalse(state.update(true, false, 4_000L)); // only 4 hits (< 5 minShowHits)
+        assertFalse(state.isVisible(), "Sparse cobweb flickers must not trigger Occupied Only display.");
+        // Gap > 1s dip tolerance -> resets streak completely
+        assertFalse(state.update(false, false, 5_500L));
         assertFalse(state.isVisible());
 
-        // 2. Sustained presence with a brief 500ms detection dip DOES show at 3s
+        // 2. Sustained real presence (500ms polls, with a brief 500ms dip) DOES show at 3.0s
         assertFalse(state.update(true, false, 10_000L));
-        assertFalse(state.update(false, false, 11_000L)); // 500ms-1000ms dip tolerated
+        assertFalse(state.update(true, false, 10_500L));
+        assertFalse(state.update(false, false, 11_000L)); // 500ms dip tolerated
         assertFalse(state.update(true, false, 11_500L));
-        assertFalse(state.update(true, false, 12_900L));
+        assertFalse(state.update(true, false, 12_000L));
+        assertFalse(state.update(true, false, 12_500L));
         assertFalse(state.isVisible());
         assertTrue(state.update(true, false, 13_000L), "Should transition to visible at 3.0s sustained presence.");
         assertTrue(state.isVisible());
 
-        // 3. Disappearing for 59.5s keeps camera visible; returning resets hide countdown
-        assertFalse(state.update(false, false, 72_500L));
+        // 3. Single stray cobweb glitch while empty must NOT reset the 60s hide countdown
+        assertFalse(state.update(false, false, 50_000L));
+        assertFalse(state.update(true, false, 50_500L));  // single isolated flicker
+        assertFalse(state.update(false, false, 51_000L));
         assertTrue(state.isVisible());
-        assertFalse(state.update(true, false, 72_600L));
-        assertTrue(state.isVisible());
-
-        // 4. Full 60s absence hides the camera
-        assertFalse(state.update(false, false, 132_500L));
-        assertTrue(state.isVisible());
-        assertTrue(state.update(false, false, 132_600L), "Should hide after 60s without people.");
+        assertTrue(state.update(false, false, 73_000L),
+                "Camera must still hide 60s after real person left despite 1 stray glitch at 50.5s.");
         assertFalse(state.isVisible());
 
-        // 5. Urgent override (seizure alarm or active clip recording) shows immediately at 0ms
-        assertTrue(state.update(false, true, 140_000L), "Urgent override must show hidden camera immediately.");
+        // 4. Urgent override (seizure alarm or active clip recording) shows immediately at 0ms
+        assertTrue(state.update(false, true, 100_000L), "Urgent override must show hidden camera immediately.");
         assertTrue(state.isVisible());
+
+        // 5. Returning with >= 2 consecutive positive polls refreshes the 60s hide timer
+        assertFalse(state.update(false, false, 150_000L));
+        assertFalse(state.update(true, false, 150_500L));
+        assertFalse(state.update(true, false, 151_000L)); // 2 consecutive hits refreshes hide timer!
+        assertFalse(state.update(false, false, 210_500L));
+        assertTrue(state.isVisible(), "Confirmed return must refresh the 60s hide timer.");
+        assertTrue(state.update(false, false, 211_000L), "Should hide 60s after confirmed return ends.");
+        assertFalse(state.isVisible());
     }
 
     @Test

@@ -668,7 +668,18 @@ public class ControlPanel extends JPanel {
             connectBtn.setEnabled(true);
 
             String firstCam = toDisplay.keySet().iterator().next();
-            cameraCombo.setSelectedItem(firstCam);
+            isAutoConnecting = true;
+            try {
+                cameraCombo.setSelectedItem(firstCam);
+            } finally {
+                isAutoConnecting = false;
+            }
+            String firstIp = resolveIpForCamera(firstCam);
+            if (firstIp != null) {
+                ipLabel.setText(firstIp);
+                connectPtz(firstCam, firstIp);
+            }
+            camAiEnabledCheck.setSelected(videoGridPanel.isSelectedCameraAiEnabled());
 
             javax.swing.Timer timer = new javax.swing.Timer(1000, evt -> connectBtn.setText("Disconnect"));
             timer.setRepeats(false);

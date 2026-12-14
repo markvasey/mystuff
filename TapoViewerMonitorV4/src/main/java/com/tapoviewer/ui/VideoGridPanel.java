@@ -81,23 +81,39 @@ public class VideoGridPanel extends JPanel {
         public static final long DEFAULT_SHOW_DELAY_MS = 3_000L;
         public static final long DEFAULT_DIP_TOLERANCE_MS = 1_000L;
         public static final long DEFAULT_HIDE_DELAY_MS = 60_000L;
+        public static final int DEFAULT_MIN_SHOW_HITS = 5;
+        public static final int DEFAULT_MIN_KEEPALIVE_HITS = 2;
 
         private final long showDelayMs;
         private final long dipToleranceMs;
         private final long hideDelayMs;
+        private final int minShowHits;
+        private final int minKeepAliveHits;
 
         private boolean visible = false;
         private long presenceStartMs = -1L;
-        private long lastSeenMs = -1L;
+        private long lastPositivePollMs = -1L;
+        private long lastConfirmedPresenceMs = -1L;
+        private int positiveHitsInStreak = 0;
+        private int consecutivePositivePolls = 0;
 
         public OccupancyState() {
-            this(DEFAULT_SHOW_DELAY_MS, DEFAULT_DIP_TOLERANCE_MS, DEFAULT_HIDE_DELAY_MS);
+            this(DEFAULT_SHOW_DELAY_MS, DEFAULT_DIP_TOLERANCE_MS, DEFAULT_HIDE_DELAY_MS,
+                    DEFAULT_MIN_SHOW_HITS, DEFAULT_MIN_KEEPALIVE_HITS);
         }
 
         public OccupancyState(long showDelayMs, long dipToleranceMs, long hideDelayMs) {
+            this(showDelayMs, dipToleranceMs, hideDelayMs,
+                    DEFAULT_MIN_SHOW_HITS, DEFAULT_MIN_KEEPALIVE_HITS);
+        }
+
+        public OccupancyState(long showDelayMs, long dipToleranceMs, long hideDelayMs,
+                              int minShowHits, int minKeepAliveHits) {
             this.showDelayMs = Math.max(0L, showDelayMs);
             this.dipToleranceMs = Math.max(0L, dipToleranceMs);
             this.hideDelayMs = Math.max(0L, hideDelayMs);
+            this.minShowHits = Math.max(1, minShowHits);
+            this.minKeepAliveHits = Math.max(1, minKeepAliveHits);
         }
 
         /** Updates state at {@code nowMs} and returns {@code true} if visibility changed. */
@@ -105,26 +121,44 @@ public class VideoGridPanel extends JPanel {
             boolean wasVisible = this.visible;
             if (urgentOverride) {
                 this.visible = true;
-                this.lastSeenMs = nowMs;
+                this.lastPositivePollMs = nowMs;
+                this.lastConfirmedPresenceMs = nowMs;
                 if (this.presenceStartMs < 0L) {
                     this.presenceStartMs = nowMs;
+                    this.positiveHitsInStreak = 0;
                 }
+                this.positiveHitsInStreak++;
+                this.consecutivePositivePolls++;
             } else if (personPresent) {
-                this.lastSeenMs = nowMs;
+                this.lastPositivePollMs = nowMs;
                 if (this.presenceStartMs < 0L) {
                     this.presenceStartMs = nowMs;
+                    this.positiveHitsInStreak = 0;
                 }
-                if (!this.visible && (nowMs - this.presenceStartMs) >= showDelayMs) {
+                this.positiveHitsInStreak++;
+                this.consecutivePositivePolls++;
+
+                if (!this.visible
+                        && (nowMs - this.presenceStartMs) >= showDelayMs
+                        && this.positiveHitsInStreak >= minShowHits) {
                     this.visible = true;
+                    this.lastConfirmedPresenceMs = nowMs;
+                } else if (this.visible && this.consecutivePositivePolls >= minKeepAliveHits) {
+                    this.lastConfirmedPresenceMs = nowMs;
                 }
             } else {
-                if (this.presenceStartMs >= 0L && this.lastSeenMs >= 0L
-                        && (nowMs - this.lastSeenMs) > dipToleranceMs) {
+                this.consecutivePositivePolls = 0;
+                if (this.presenceStartMs >= 0L && this.lastPositivePollMs >= 0L
+                        && (nowMs - this.lastPositivePollMs) > dipToleranceMs) {
                     this.presenceStartMs = -1L;
+                    this.positiveHitsInStreak = 0;
                 }
-                if (this.visible && (this.lastSeenMs < 0L || (nowMs - this.lastSeenMs) >= hideDelayMs)) {
+                if (this.visible
+                        && (this.lastConfirmedPresenceMs < 0L
+                            || (nowMs - this.lastConfirmedPresenceMs) >= hideDelayMs)) {
                     this.visible = false;
                     this.presenceStartMs = -1L;
+                    this.positiveHitsInStreak = 0;
                 }
             }
             return this.visible != wasVisible;
@@ -132,7 +166,8 @@ public class VideoGridPanel extends JPanel {
 
         public void forceVisible(long nowMs) {
             this.visible = true;
-            this.lastSeenMs = nowMs;
+            this.lastPositivePollMs = nowMs;
+            this.lastConfirmedPresenceMs = nowMs;
             if (this.presenceStartMs < 0L) {
                 this.presenceStartMs = nowMs;
             }
