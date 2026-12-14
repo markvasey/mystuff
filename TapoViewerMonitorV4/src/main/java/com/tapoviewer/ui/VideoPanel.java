@@ -521,12 +521,15 @@ public class VideoPanel extends JPanel {
                     renderList.clear();
                     renderList.addAll(visible);
 
-                    // Fire audible/desktop alert if any tracked person has a confirmed seizure
+                    // Fire audible/desktop/WhatsApp alert if any tracked person has a confirmed seizure
                     for (TrackedPerson person : visible) {
                         if (person.isSeizureConfirmed()) {
                             AlarmManager am = this.alarmManager;
                             if (am != null) {
-                                am.triggerAlarm(cameraName, person.getTriggerReason());
+                                byte[] snapshotJpeg = am.shouldCaptureWhatsAppSnapshot()
+                                        ? encodeMatToJpeg(mat)
+                                        : null;
+                                am.triggerAlarm(cameraName, person.getTriggerReason(), snapshotJpeg);
                             }
                             break;
                         }
@@ -732,6 +735,26 @@ public class VideoPanel extends JPanel {
         if (g == null) return;
         try { g.stop(); } catch (Exception ignored) {}
         try { g.release(); } catch (Exception ignored) {}
+    }
+
+    private static byte[] encodeMatToJpeg(Mat mat) {
+        if (mat == null || mat.empty()) return null;
+        org.bytedeco.javacpp.BytePointer buf = new org.bytedeco.javacpp.BytePointer();
+        try {
+            if (org.bytedeco.opencv.global.opencv_imgcodecs.imencode(".jpg", mat, buf)) {
+                int len = (int) buf.limit();
+                if (len > 0) {
+                    byte[] bytes = new byte[len];
+                    buf.get(bytes);
+                    return bytes;
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("Could not encode Mat to JPEG for WhatsApp snapshot: {}", e.getMessage());
+        } finally {
+            buf.deallocate();
+        }
+        return null;
     }
 
     private static void copyMatBgrToBufferedImage(Mat bgrMat, BufferedImage dest) {

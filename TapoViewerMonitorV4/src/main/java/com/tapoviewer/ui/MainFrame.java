@@ -22,6 +22,7 @@ public class MainFrame extends JFrame {
     private final VideoGridPanel videoGridPanel;
     private final ControlPanel controlPanel;
     private final AlarmManager alarmManager = new AlarmManager();
+    private final WhatsAppAlertService whatsAppAlertService = new WhatsAppAlertService();
     private final SystemTelemetryMonitor telemetryMonitor = new SystemTelemetryMonitor();
     private final JSplitPane splitPane;
 
@@ -33,6 +34,7 @@ public class MainFrame extends JFrame {
     private final JToggleButton muteBtn = new JToggleButton("Mute");
     private final JCheckBox occupiedOnlyCheck = new JCheckBox("Occupied Only", false);
     private final JCheckBox popupAlertsCheck = new JCheckBox("Popup Alerts", false);
+    private final JCheckBox whatsAppAlertsCheck = new JCheckBox("WhatsApp", false);
     private final JButton snoozeBtn = new JButton("Snooze 2m");
     private final JButton testAlarmBtn = new JButton("Test Alarm");
     private final JToggleButton sidebarToggleBtn = new JToggleButton("Sidebar", true);
@@ -64,6 +66,7 @@ public class MainFrame extends JFrame {
         setLayout(new BorderLayout());
         setIconImage(createWindowIcon());
 
+        alarmManager.setWhatsAppAlertService(whatsAppAlertService);
         videoGridPanel = new VideoGridPanel();
         videoGridPanel.setAlarmManager(alarmManager);
         videoGridPanel.setTelemetryMonitor(telemetryMonitor);
@@ -210,6 +213,38 @@ public class MainFrame extends JFrame {
         popupAlertsCheck.setToolTipText("Show desktop popup notifications on confirmed seizure alerts (off by default)");
         popupAlertsCheck.addActionListener(e -> alarmManager.setDesktopPopupEnabled(popupAlertsCheck.isSelected()));
 
+        whatsAppAlertsCheck.setOpaque(false);
+        whatsAppAlertsCheck.setToolTipText("Send WhatsApp seizure alerts with snapshot via GOWA (max 1/min; auto-starts GOWA if offline)");
+        whatsAppAlertsCheck.addActionListener(e -> {
+            boolean wantEnabled = whatsAppAlertsCheck.isSelected();
+            if (wantEnabled) {
+                whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_WARN);
+                whatsAppAlertsCheck.setToolTipText("Checking / starting GOWA server...");
+            } else {
+                whatsAppAlertsCheck.setForeground(DarkTheme.TEXT_PRIMARY);
+                whatsAppAlertsCheck.setToolTipText("Send WhatsApp seizure alerts with snapshot via GOWA (max 1/min; auto-starts GOWA if offline)");
+            }
+            whatsAppAlertService.setEnabledAsync(wantEnabled, status -> SwingUtilities.invokeLater(() -> {
+                if (!whatsAppAlertsCheck.isSelected()) {
+                    whatsAppAlertsCheck.setForeground(DarkTheme.TEXT_PRIMARY);
+                    return;
+                }
+                int count = whatsAppAlertService.getRecipients().size();
+                if (status.ready()) {
+                    whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_OK);
+                    whatsAppAlertsCheck.setToolTipText(String.format(
+                            "WhatsApp alerts ON — GOWA Connected (%d recipient%s, max 1/min with snapshot)",
+                            count, count == 1 ? "" : "s"));
+                } else if (status.reachable()) {
+                    whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_WARN);
+                    whatsAppAlertsCheck.setToolTipText("WhatsApp ON — " + status.detail());
+                } else {
+                    whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_ALARM);
+                    whatsAppAlertsCheck.setToolTipText("WhatsApp ON (GOWA offline) — " + status.detail());
+                }
+            }));
+        });
+
         snoozeBtn.setToolTipText("Temporarily silence audible alarms for 2 minutes");
         snoozeBtn.addActionListener(e -> {
             if (alarmManager.isSnoozed()) {
@@ -228,6 +263,7 @@ public class MainFrame extends JFrame {
 
         rightPanel.add(occupiedOnlyCheck);
         rightPanel.add(popupAlertsCheck);
+        rightPanel.add(whatsAppAlertsCheck);
         rightPanel.add(muteBtn);
         rightPanel.add(snoozeBtn);
         rightPanel.add(testAlarmBtn);

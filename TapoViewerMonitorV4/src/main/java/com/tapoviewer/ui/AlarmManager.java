@@ -30,6 +30,7 @@ public class AlarmManager {
     private final Map<String, Long> lastNotifyByCamera = new ConcurrentHashMap<>();
 
     private volatile BiConsumer<String, String> uiAlertListener;
+    private volatile WhatsAppAlertService whatsAppAlertService;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "seizure-alarm-worker");
@@ -39,6 +40,16 @@ public class AlarmManager {
 
     public void setUiAlertListener(BiConsumer<String, String> listener) {
         this.uiAlertListener = listener;
+    }
+
+    public void setWhatsAppAlertService(WhatsAppAlertService service) {
+        this.whatsAppAlertService = service;
+    }
+
+    /** Returns {@code true} when a WhatsApp snapshot JPEG should be encoded for this alert frame. */
+    public boolean shouldCaptureWhatsAppSnapshot() {
+        WhatsAppAlertService wa = this.whatsAppAlertService;
+        return wa != null && !isSnoozed() && wa.canSendNow(System.currentTimeMillis());
     }
 
     public boolean isMuted() {
@@ -80,6 +91,14 @@ public class AlarmManager {
      * Respects cooldown, mute, and snooze settings.
      */
     public void triggerAlarm(String cameraName, String triggerReason) {
+        triggerAlarm(cameraName, triggerReason, null);
+    }
+
+    /**
+     * Triggers an alarm notification with an optional JPEG snapshot for WhatsApp delivery.
+     * Respects per-channel cooldowns, mute (audio only), and snooze (audio + WhatsApp).
+     */
+    public void triggerAlarm(String cameraName, String triggerReason, byte[] snapshotJpeg) {
         BiConsumer<String, String> listener = this.uiAlertListener;
         if (listener != null) {
             listener.accept(cameraName, triggerReason);
@@ -106,6 +125,12 @@ public class AlarmManager {
                 } catch (java.util.concurrent.RejectedExecutionException ignored) {
                 }
             }
+        }
+
+        // Optional WhatsApp seizure alert with JPEG snapshot (off by default, max 1/minute, respects Snooze)
+        WhatsAppAlertService wa = this.whatsAppAlertService;
+        if (wa != null && !isSnoozed()) {
+            wa.submitAlert(cameraName, triggerReason, snapshotJpeg);
         }
     }
 
@@ -184,5 +209,9 @@ public class AlarmManager {
 
     public void shutdown() {
         executor.shutdownNow();
+        WhatsAppAlertService wa = this.whatsAppAlertService;
+        if (wa != null) {
+            wa.shutdown();
+        }
     }
 }

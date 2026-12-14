@@ -1,0 +1,203 @@
+package com.tapoviewer.ui;
+
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Unit tests for {@link WhatsAppAlertService} and its integration with {@link AlarmManager}.
+ * Uses a local embedded {@link HttpServer} to verify GOWA REST protocol compliance,
+ * multipart snapshot delivery, text fallback, and strict 1-per-minute rate limiting.
+ */
+public class WhatsAppAlertServiceTest {
+
+    @Test
+    public void testCheckStatusAndDeviceAutoDiscovery(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        AtomicReference<String> seenDeviceHeader = new AtomicReference<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/devices", ex -> sendJson(ex, 200,
+                "{\"results\":[{\"device_id\":\"dev-42\",\"is_connected\":true,\"is_logged_in\":true}]}"));
+        server.createContext("/app/status", ex -> {
+            seenDeviceHeader.set(ex.getRequestHeaders().getFirst("X-Device-Id"));
+            sendJson(ex, 200, "{\"results\":{\"is_connected\":true,\"is_logged_in\":true,\"jid\":\"12345@s.whatsapp.net\"}}");
+        });
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, null, null, 60_000L, accountsFile, null);
+        try {
+            WhatsAppAlertService.GowaStatus status = svc.checkStatus();
+            assertTrue(status.reachable());
+            assertTrue(status.ready());
+            assertEquals("dev-42", status.deviceId());
+            assertEquals("dev-42", seenDeviceHeader.get());
+            assertEquals(2, svc.getRecipients().size());
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testSendSnapshotImageMultipartAndOnePerMinuteRateLimit(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        List<String> imageBodies = Collections.synchronizedList(new ArrayList<>());
+        List<String> contentTypes = Collections.synchronizedList(new ArrayList<>());
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/devices", ex -> sendJson(ex, 200,
+                "{\"results\":[{\"device_id\":\"dev-1\",\"is_connected\":true}]}"));
+        server.createContext("/send/image", ex -> {
+            contentTypes.add(ex.getRequestHeaders().getFirst("Content-Type"));
+            byte[] body = ex.getRequestBody().readAllBytes();
+            imageBodies.add(new String(body, StandardCharsets.ISO_8859_1));
+            sendJson(ex, 200, "{\"code\":\"SUCCESS\",\"message\":\"Sent\"}");
+        });
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, "dev-1", null, 60_000L, accountsFile, null);
+        try {
+            assertFalse(svc.isEnabled(), "WhatsApp alerts must be off by default.");
+            assertFalse(svc.submitAlert("Ollie's Room", "FFT 3.2Hz", new byte[]{1, 2, 3}, 100_000L),
+                    "Disabled service must not submit alerts.");
+
+            svc.setEnabled(true);
+            byte[] fakeJpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x11, 0x22};
+
+            // Deliver synchronously to verify multipart payload
+            assertTrue(svc.deliverAlertBlocking("Ollie's Room", "Corroborated FFT 3.2Hz + TX 0.96", fakeJpeg, 100_000L));
+            assertEquals(2, imageBodies.size(), "Both recipients should receive the snapshot alert.");
+            assertTrue(contentTypes.get(0).startsWith("multipart/form-data; boundary="));
+            assertTrue(imageBodies.get(0).contains("447000000001@s.whatsapp.net"));
+            assertTrue(imageBodies.get(0).contains("SEIZURE ALERT - Ollie's Room"));
+            assertTrue(imageBodies.get(0).contains("filename=\"seizure_alert.jpg\""));
+            assertTrue(imageBodies.get(1).contains("447000000002@s.whatsapp.net"));
+
+            // Strict 1-message-per-minute global rate limit
+            assertTrue(svc.submitAlert("Ollie's Room", "Test 1", fakeJpeg, 200_000L));
+            assertFalse(svc.submitAlert("Ollie's Room", "Test 2 (30s later)", fakeJpeg, 230_000L),
+                    "Second alert within 60s must be rate-limited.");
+            assertFalse(svc.submitAlert("Cinema Room", "Test 3 (59s later, other cam)", fakeJpeg, 259_999L),
+                    "Global 1/min cap must block alerts within 60s across cameras.");
+            assertTrue(svc.submitAlert("Ollie's Room", "Test 4 (60s later)", fakeJpeg, 260_000L),
+                    "Alert at exactly 60s must be allowed.");
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testImageEndpointFailureFallsBackToTextMessage(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        AtomicInteger imageAttempts = new AtomicInteger();
+        List<String> textBodies = Collections.synchronizedList(new ArrayList<>());
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/send/image", ex -> {
+            imageAttempts.incrementAndGet();
+            sendJson(ex, 500, "{\"code\":\"INTERNAL_ERROR\",\"message\":\"image unsupported\"}");
+        });
+        server.createContext("/send/message", ex -> {
+            textBodies.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            sendJson(ex, 200, "{\"code\":\"SUCCESS\",\"message\":\"Sent\"}");
+        });
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, "dev-1", null, 60_000L, accountsFile, null);
+        try {
+            svc.setEnabled(true);
+            assertTrue(svc.deliverAlertBlocking("Hallway", "FFT Clonic 3.0Hz", new byte[]{1, 2, 3, 4}, 100_000L));
+            assertEquals(2, imageAttempts.get());
+            assertEquals(2, textBodies.size(), "Must fall back to /send/message for every recipient.");
+            assertTrue(textBodies.get(0).contains("SEIZURE ALERT - Hallway"));
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testAlarmManagerRespectsSnoozeAndIgnoresLocalMute(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        WhatsAppAlertService svc = new WhatsAppAlertService(
+                "http://127.0.0.1:1", "dev-1", null, 60_000L, accountsFile, null);
+        AlarmManager am = new AlarmManager();
+        am.setWhatsAppAlertService(svc);
+        try {
+            assertFalse(am.shouldCaptureWhatsAppSnapshot(), "Off by default.");
+
+            svc.setEnabled(true);
+            assertTrue(am.shouldCaptureWhatsAppSnapshot());
+
+            // Local speaker mute must NOT disable remote WhatsApp alerts
+            am.setMuted(true);
+            assertTrue(am.shouldCaptureWhatsAppSnapshot(), "Local Mute should not block WhatsApp alerts.");
+
+            // Snooze 2m MUST suppress WhatsApp alerts
+            am.snoozeMinutes(2);
+            assertFalse(am.shouldCaptureWhatsAppSnapshot(), "Snooze must pause WhatsApp alerts.");
+
+            am.clearSnooze();
+            assertTrue(am.shouldCaptureWhatsAppSnapshot());
+        } finally {
+            am.shutdown();
+        }
+    }
+
+    @Test
+    public void testUnreachableGowaReportsOfflineGracefully(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        // Port 1 on localhost refuses connections immediately
+        WhatsAppAlertService svc = new WhatsAppAlertService(
+                "http://127.0.0.1:1", null, null, 60_000L, accountsFile, null);
+        try {
+            WhatsAppAlertService.GowaStatus status = svc.checkStatus();
+            assertFalse(status.reachable());
+            assertFalse(status.ready());
+            assertNotNull(status.detail());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    private static Path writeSampleAccounts(Path dir) throws IOException {
+        Path file = dir.resolve("accounts.json");
+        Files.writeString(file, """
+                {
+                  "accounts": [
+                    { "name": "Caregiver1", "phone": "447000000001" },
+                    { "name": "Caregiver2", "phone": "+44 7000 000002" }
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+        return file;
+    }
+
+    private static void sendJson(com.sun.net.httpserver.HttpExchange ex, int status, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().add("Content-Type", "application/json");
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+}
