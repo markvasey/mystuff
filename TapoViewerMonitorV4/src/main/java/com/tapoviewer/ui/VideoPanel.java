@@ -1,5 +1,6 @@
 package com.tapoviewer.ui;
 
+import com.tapoviewer.camera.ClipRecorder;
 import com.tapoviewer.math.SeizureDetector;
 import com.tapoviewer.math.TrackingPipeline;
 import com.tapoviewer.math.YoloPoseDetector;
@@ -65,6 +66,11 @@ public class VideoPanel extends JPanel {
     private static final Color COLOR_EXCL_FILL    = new Color(148, 163, 184, 55);
     private static final Color COLOR_EXCL_BORDER  = new Color(248, 113, 113, 210);
     private static final Color COLOR_SPARK_BG     = new Color(10, 15, 26, 195);
+    private static final Color COLOR_REC_IDLE_BG  = new Color(10, 15, 26, 205);
+    private static final Color COLOR_REC_HOVER_BG = new Color(30, 41, 59, 230);
+    private static final Color COLOR_REC_ACTIVE   = new Color(220, 38, 38, 235);
+    private static final Color COLOR_REC_BORDER   = new Color(252, 165, 165, 220);
+    private static final Font FONT_REC_BTN        = new Font("SansSerif", Font.BOLD, 11);
     private static final int[][] SKELETON_EDGES   = {
         {5, 6}, {5, 7}, {7, 9}, {6, 8}, {8, 10},
         {11, 12}, {11, 13}, {13, 15}, {12, 14}, {14, 16},
@@ -114,6 +120,14 @@ public class VideoPanel extends JPanel {
     private Point dragCurrent = null;
     private volatile Rectangle lastVideoDrawRect = new Rectangle(0, 0, 1, 1);
 
+    // 30-second clip recording state & bottom-right overlay control
+    private volatile ClipRecorder activeRecorder = null;
+    private volatile boolean stoppingRecorder = false;
+    private volatile String statusToastMessage = null;
+    private volatile long statusToastExpiresMs = 0L;
+    private JButton recordButton;
+    private Timer recordingUiTimer;
+
     public VideoPanel() {
         this(new YoloPoseDetector(), new SeizureDetector(), true, true);
     }
@@ -137,7 +151,167 @@ public class VideoPanel extends JPanel {
         }
         setBackground(DarkTheme.BG_DARKEST);
         setLayout(new BorderLayout());
+        installRecordButtonOverlay();
         installZoneDrawingMouseHandler();
+    }
+
+    private void installRecordButtonOverlay() {
+        recordButton = new JButton("REC") {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+                int w = getWidth();
+                int h = getHeight();
+                ClipRecorder rec = activeRecorder;
+                boolean isRec = (rec != null && rec.isRecording()) || stoppingRecorder;
+                boolean streamReady = (currentFrame != null && frameWidth > 0 && frameHeight > 0);
+                boolean hover = getModel().isRollover();
+
+                Color bg;
+                if (isRec) {
+                    bg = COLOR_REC_ACTIVE;
+                } else if (!streamReady) {
+                    bg = new Color(10, 15, 26, 130);
+                } else {
+                    bg = hover ? COLOR_REC_HOVER_BG : COLOR_REC_IDLE_BG;
+                }
+
+                g2.setColor(bg);
+                g2.fillRoundRect(0, 0, w - 1, h - 1, 14, 14);
+                g2.setColor(isRec ? COLOR_REC_BORDER : DarkTheme.BORDER_SUBTLE);
+                g2.setStroke(STROKE_THIN);
+                g2.drawRoundRect(0, 0, w - 1, h - 1, 14, 14);
+
+                // Icon: white stop square when recording, red/grey dot when idle
+                if (isRec) {
+                    g2.setColor(Color.WHITE);
+                    g2.fillRoundRect(10, (h - 8) / 2, 8, 8, 2, 2);
+                } else {
+                    g2.setColor(streamReady ? DarkTheme.STATUS_ALARM : DarkTheme.TEXT_MUTED);
+                    g2.fillOval(10, (h - 9) / 2, 9, 9);
+                }
+
+                // Label text
+                g2.setFont(FONT_REC_BTN);
+                g2.setColor(isRec ? Color.WHITE : (streamReady ? DarkTheme.TEXT_PRIMARY : DarkTheme.TEXT_MUTED));
+                FontMetrics fm = g2.getFontMetrics();
+                String label = getText();
+                int textX = 24;
+                int textY = (h - fm.getHeight()) / 2 + fm.getAscent();
+                g2.drawString(label, textX, textY);
+                g2.dispose();
+            }
+        };
+        recordButton.setOpaque(false);
+        recordButton.setContentAreaFilled(false);
+        recordButton.setBorderPainted(false);
+        recordButton.setFocusPainted(false);
+        recordButton.setFocusable(false);
+        recordButton.setPreferredSize(new Dimension(86, 26));
+        recordButton.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        recordButton.setToolTipText("Record 30s clip to TestVideos/Recorded");
+        recordButton.addActionListener(e -> toggleRecording());
+
+        JPanel southBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 8));
+        southBar.setOpaque(false);
+        southBar.setFocusable(false);
+        southBar.add(recordButton);
+        add(southBar, BorderLayout.SOUTH);
+
+        recordingUiTimer = new Timer(250, e -> updateRecordButtonState());
+        recordingUiTimer.setRepeats(true);
+    }
+
+    /** Starts a 30-second clip recording, or stops an in-progress recording early. */
+    public void toggleRecording() {
+        ClipRecorder current = this.activeRecorder;
+        if (current != null && current.isRecording()) {
+            stoppingRecorder = true;
+            current.stopAsync();
+            updateRecordButtonState();
+            return;
+        }
+        if (stoppingRecorder) return;
+
+        if (currentFrame == null || frameWidth <= 0 || frameHeight <= 0) {
+            showStatusToast("Camera offline — cannot record");
+            return;
+        }
+
+        double fps = (liveStreamFps >= 5.0 && liveStreamFps <= 60.0) ? liveStreamFps : 15.0;
+        ClipRecorder recorder = new ClipRecorder(
+                cameraName, frameWidth, frameHeight, fps, this::handleRecordingFinished);
+        this.activeRecorder = recorder;
+        recorder.start();
+        if (recordingUiTimer != null && !recordingUiTimer.isRunning()) {
+            recordingUiTimer.start();
+        }
+        updateRecordButtonState();
+    }
+
+    public boolean isRecording() {
+        ClipRecorder rec = this.activeRecorder;
+        return rec != null && rec.isRecording();
+    }
+
+    private void updateRecordButtonState() {
+        if (recordButton == null) return;
+        ClipRecorder rec = this.activeRecorder;
+        if (stoppingRecorder) {
+            recordButton.setText("SAVE...");
+            recordButton.setToolTipText("Finalizing recorded clip...");
+        } else if (rec != null && rec.isRecording()) {
+            int remSec = Math.max(0, rec.getRemainingSecondsCeil());
+            recordButton.setText(String.format("REC %ds", remSec));
+            recordButton.setToolTipText("Recording (" + remSec + "s left) — click to stop early");
+        } else {
+            recordButton.setText("REC");
+            recordButton.setToolTipText("Record 30s clip to TestVideos/Recorded");
+            if (recordingUiTimer != null && recordingUiTimer.isRunning()) {
+                recordingUiTimer.stop();
+            }
+        }
+        recordButton.repaint();
+    }
+
+    private void handleRecordingFinished(ClipRecorder.RecordingResult result) {
+        SwingUtilities.invokeLater(() -> {
+            activeRecorder = null;
+            stoppingRecorder = false;
+            updateRecordButtonState();
+
+            if (result.stoppedByShutdown()) {
+                return;
+            }
+            if (!result.isSuccess()) {
+                String reason = (result.errorMessage() != null)
+                        ? result.errorMessage()
+                        : "no frames captured";
+                showStatusToast("Recording failed: " + reason);
+                return;
+            }
+
+            Window owner = SwingUtilities.getWindowAncestor(this);
+            RecordingSaveDialog dialog = new RecordingSaveDialog(owner, result, this::showStatusToast);
+            dialog.setVisible(true);
+            dialog.toFront();
+        });
+    }
+
+    private void showStatusToast(String message) {
+        statusToastMessage = message;
+        statusToastExpiresMs = System.currentTimeMillis() + 3500L;
+        repaint();
+        Timer clearTimer = new Timer(3600, e -> {
+            if (System.currentTimeMillis() >= statusToastExpiresMs) {
+                statusToastMessage = null;
+                repaint();
+            }
+        });
+        clearTimer.setRepeats(false);
+        clearTimer.start();
     }
 
     private void installZoneDrawingMouseHandler() {
@@ -367,9 +541,10 @@ public class VideoPanel extends JPanel {
                     localGrabber.start();
                     activeDecodeMode = allowGpuAttempt ? "NVDEC" : "CPU";
                 } catch (Exception startEx) {
-                    if (allowGpuAttempt) {
+                    String safeMsg = sanitizeCredentials(startEx.getMessage());
+                    if (allowGpuAttempt && !isNetworkOpenError(safeMsg)) {
                         logger.warn("[{}] NVDEC start failed ({}), falling back to CPU decode.",
-                                cameraName, startEx.getMessage());
+                                cameraName, safeMsg);
                         safeReleaseGrabber(localGrabber);
                         allowGpuAttempt = false;
                         localGrabber = createConfiguredGrabber(mrl, false);
@@ -414,11 +589,18 @@ public class VideoPanel extends JPanel {
                             fpsWindowStartNs = nowNs;
                         }
 
+                        ClipRecorder rec = this.activeRecorder;
+                        boolean needRec = rec != null && rec.isRecording();
                         boolean needAi = aiMonitoringEnabled && (frameIdx == 1 || frameIdx % 2 != 0);
                         boolean visibleOnScreen = isShowing() && getWidth() > 16 && getHeight() > 16;
                         boolean needSnapshotCheck = !renderList.isEmpty();
 
-                        Mat rawMat = (needAi || visibleOnScreen) ? toMatConverter.convert(frame) : null;
+                        Mat rawMat = (needAi || visibleOnScreen || needRec) ? toMatConverter.convert(frame) : null;
+
+                        // Feed clean raw decoded frame (no UI overlays) to active clip recorder
+                        if (needRec && rawMat != null && !rawMat.empty()) {
+                            rec.offerFrame(rawMat, nowNs);
+                        }
 
                         // Hand off every odd frame to decoupled AI worker when AI monitoring is enabled
                         if (needAi && rawMat != null && !rawMat.empty()) {
@@ -478,8 +660,9 @@ public class VideoPanel extends JPanel {
                 }
             } catch (Exception e) {
                 if (!running) break;
-                logger.warn("[{}] Stream error: {}", cameraName, e.getMessage());
-                connectionError = formatConnectionError(e.getMessage());
+                String safeErr = sanitizeCredentials(e.getMessage());
+                logger.warn("[{}] Stream error: {}", cameraName, safeErr);
+                connectionError = formatConnectionError(safeErr);
                 repaint();
             } finally {
                 safeReleaseGrabber(localGrabber);
@@ -658,9 +841,13 @@ public class VideoPanel extends JPanel {
             // Draw Top HUD Status Pill (Camera Name + FPS + Decode Mode + Live Dot)
             drawTopHud(g2, vx, vy, anyConfirmedAlarm, anyWarning);
 
-            // Draw Bottom-Right Sparkline Telemetry Widget
+            // Draw Bottom-Right Sparkline Telemetry Widget (offset so it never overlaps the Record button)
             if (showSparkline && primaryPerson != null && primaryPerson.getSparklineCount() > 2) {
-                drawSparkline(g2, primaryPerson, vx + newW - 156, vy + newH - 58, 146, 48);
+                int sparkW = 146;
+                int sparkH = 48;
+                int sparkX = (newW >= 270) ? (vx + newW - sparkW - 104) : (vx + newW - sparkW - 10);
+                int sparkY = (newW >= 270) ? (vy + newH - sparkH - 10) : (vy + newH - sparkH - 42);
+                drawSparkline(g2, primaryPerson, Math.max(vx + 6, sparkX), Math.max(vy + 38, sparkY), sparkW, sparkH);
             }
         } else {
             g2.setColor(DarkTheme.BG_SURFACE);
@@ -673,6 +860,24 @@ public class VideoPanel extends JPanel {
             int sx = (getWidth() - fm.stringWidth(status)) / 2;
             int sy = (getHeight() - fm.getHeight()) / 2 + fm.getAscent();
             g2.drawString(status, sx, sy);
+        }
+
+        // Draw transient save/discard/offline toast next to the bottom-right Record button
+        String toast = this.statusToastMessage;
+        if (toast != null && System.currentTimeMillis() < statusToastExpiresMs) {
+            g2.setFont(FONT_HUD_META);
+            FontMetrics fm = g2.getFontMetrics();
+            int tw = fm.stringWidth(toast) + 16;
+            int th = 22;
+            int tx = Math.max(8, getWidth() - tw - 104);
+            int ty = Math.max(38, getHeight() - th - 10);
+            g2.setColor(COLOR_HUD_BG);
+            g2.fillRoundRect(tx, ty, tw, th, 8, 8);
+            g2.setColor(DarkTheme.ACCENT_SKY);
+            g2.setStroke(STROKE_THIN);
+            g2.drawRoundRect(tx, ty, tw, th, 8, 8);
+            g2.setColor(DarkTheme.TEXT_PRIMARY);
+            g2.drawString(toast, tx + 8, ty + 15);
         }
 
         // Draw active drag preview when editing ROI / Dead Zone
@@ -896,6 +1101,14 @@ public class VideoPanel extends JPanel {
     }
 
     public void stop() {
+        ClipRecorder rec = this.activeRecorder;
+        if (rec != null) {
+            rec.stopAndAwait(true, 2500L);
+            this.activeRecorder = null;
+            this.stoppingRecorder = false;
+        }
+        SwingUtilities.invokeLater(this::updateRecordButtonState);
+
         running = false;
         synchronized (inferenceSignal) {
             inferenceSignal.notifyAll();
@@ -921,8 +1134,37 @@ public class VideoPanel extends JPanel {
         repaint();
     }
 
+    /** Masks passwords embedded in {@code rtsp://user:pass@host} URLs before logging or UI display. */
+    public static String sanitizeCredentials(String msg) {
+        if (msg == null) return null;
+        return msg.replaceAll("(rtsp://[^:@/\\s]+:)[^@/\\s]+(@)", "$1****$2");
+    }
+
+    /**
+     * Returns {@code true} when an FFmpeg grabber start failure is caused by a network/auth/input
+     * open problem rather than a GPU NVDEC codec failure, so transient Wi-Fi drops do not
+     * permanently downgrade a camera to CPU decode.
+     */
+    public static boolean isNetworkOpenError(String msg) {
+        if (msg == null) return false;
+        String lower = msg.toLowerCase();
+        return lower.contains("avformat_open_input")
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("-110")
+                || lower.contains("-111")
+                || lower.contains("-113")
+                || lower.contains("connection refused")
+                || lower.contains("no route to host")
+                || lower.contains("host is unreachable")
+                || lower.contains("401")
+                || lower.contains("unauthorized")
+                || lower.contains("404");
+    }
+
     private String formatConnectionError(String msg) {
         if (msg == null) return "Offline";
+        msg = sanitizeCredentials(msg);
         if (msg.contains("-808465656") || msg.contains("-825242872") || msg.contains("401 Unauthorized") || msg.contains("Unauthorized")) {
             return "Unauthorized (401)";
         }
@@ -932,7 +1174,7 @@ public class VideoPanel extends JPanel {
         if (msg.contains("Connection refused") || msg.contains("-111")) {
             return "Connection Refused";
         }
-        if (msg.contains("Host is unreachable") || msg.contains("-113")) {
+        if (msg.contains("Host is unreachable") || msg.contains("No route to host") || msg.contains("-113")) {
             return "Host Unreachable";
         }
         if (msg.contains("404 Not Found") || msg.contains("Server returned 404")) {

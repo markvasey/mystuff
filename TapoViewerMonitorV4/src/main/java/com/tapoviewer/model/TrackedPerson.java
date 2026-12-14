@@ -101,6 +101,11 @@ public class TrackedPerson {
     private static final double MIN_SEIZURE_MOTION = 50.0;
     private static final double MIN_TX_RECENT_MEAN_MOTION = 2.5;
     private static final double SEATED_OVERRIDE_MIN_AMP = 750.0;
+    /** Raw mean grayscale pixel absdiff floor (0..255): below this is dark-sensor noise on stationary furniture. */
+    public static final double MIN_VISUAL_PIXEL_DIFF_FRAME = 0.70;
+    public static final double MIN_VISUAL_PIXEL_DIFF_ROLLING = 0.75;
+
+    private double recentMeanVisualDiff = Double.NaN;
 
     // Two-stage FFT seizure validation fields
     private final java.util.Queue<Boolean> warningHistory = new LinkedList<>();
@@ -404,10 +409,12 @@ public class TrackedPerson {
         }
 
         // Physical motion gate: when motion history has been populated, require genuine physical
-        // motion before allowing the Transformer to warn or confirm a convulsive seizure.
-        boolean motionGatedOut = (!motionHistory.isEmpty()
-                && (recentMeanMotion < MIN_TX_RECENT_MEAN_MOTION
-                    || (motionHistory.size() >= historySize && totalPower < MIN_SEIZURE_MOTION)));
+        // motion (and actual pixel movement, not stationary dark-furniture YOLO jitter) before
+        // allowing the Transformer to warn or confirm a convulsive seizure.
+        boolean motionGatedOut = isVisuallyStationary()
+                || (!motionHistory.isEmpty()
+                    && (recentMeanMotion < MIN_TX_RECENT_MEAN_MOTION
+                        || (motionHistory.size() >= historySize && totalPower < MIN_SEIZURE_MOTION)));
 
         if (motionGatedOut || uprightSeatedCalm) {
             this.transformerWarning = false;
@@ -782,6 +789,22 @@ public class TrackedPerson {
     public int incrementLastSeen() { return ++lastSeenFrames; }
     public void resetLastSeen() { lastSeenFrames = 0; }
     public boolean isDetectedInCurrentFrame() { return lastSeenFrames == 0; }
+
+    public void recordVisualPixelDiff(double meanAbsDiff) {
+        if (!Double.isFinite(meanAbsDiff) || meanAbsDiff < 0.0) return;
+        if (!Double.isFinite(this.recentMeanVisualDiff)) {
+            this.recentMeanVisualDiff = meanAbsDiff;
+        } else {
+            this.recentMeanVisualDiff = 0.25 * meanAbsDiff + 0.75 * this.recentMeanVisualDiff;
+        }
+    }
+
+    public double getRecentMeanVisualDiff() { return recentMeanVisualDiff; }
+
+    public boolean isVisuallyStationary() {
+        return Double.isFinite(recentMeanVisualDiff)
+                && recentMeanVisualDiff < MIN_VISUAL_PIXEL_DIFF_ROLLING;
+    }
 
     public void release() {
         if (lastGrayRegion != null) {

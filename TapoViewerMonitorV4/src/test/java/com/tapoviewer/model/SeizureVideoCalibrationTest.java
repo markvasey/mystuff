@@ -204,4 +204,120 @@ public class SeizureVideoCalibrationTest {
             return null;
         }
     }
+
+    /**
+     * Standalone CLI diagnostic matching live VideoPanel settings (YOLO conf=0.55, odd frames,
+     * CORROBORATE fusion) to inspect false positives on newly recorded clips.
+     * Usage: {@code ./mvnw -o exec:java -Dexec.classpathScope=test -Dexec.mainClass=com.tapoviewer.model.SeizureVideoCalibrationTest -Dexec.args="TestVideos/Recorded"}
+     */
+    public static void main(String[] args) throws Exception {
+        String dirPath = (args != null && args.length > 0) ? args[0] : "TestVideos/Recorded";
+        File dir = new File(dirPath);
+        File[] files = dir.listFiles((d, name) -> DatasetExtractor.isVideoFile(name));
+        if (files == null || files.length == 0) {
+            System.out.println("No videos found in " + dirPath);
+            return;
+        }
+        java.util.Arrays.sort(files, java.util.Comparator.comparing(File::getName));
+        org.bytedeco.ffmpeg.global.avutil.av_log_set_level(org.bytedeco.ffmpeg.global.avutil.AV_LOG_ERROR);
+
+        System.out.println("| Video | Frames | RawDet | Visible | Confirmed | FFTWarn | TXWarn | MaxTX | MaxAmp | MaxPAPR | PixelDiffMean | SampleTrigger |");
+        System.out.println("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+
+        try (YoloPoseDetector detector = new YoloPoseDetector();
+             SeizureDetector txDetector = new SeizureDetector()) {
+            for (File vf : files) {
+                int frames = 0, rawDet = 0, visible = 0, confirmed = 0, fftWarn = 0, txWarn = 0;
+                double maxTx = 0, maxAmp = 0, maxPapr = 0;
+                double sumPixelDiff = 0;
+                int pixelDiffSamples = 0;
+                String sampleTrigger = "";
+                String sampleBox = "";
+
+                try (FFmpegFrameGrabber grabber = new FFmpegFrameGrabber(vf)) {
+                    grabber.start();
+                    double srcFps = grabber.getFrameRate();
+                    if (!Double.isFinite(srcFps) || srcFps < 1.0 || srcFps > 240.0) srcFps = 15.0;
+                    long frameStepNs = Math.round((2.0 / srcFps) * 1_000_000_000.0);
+                    OpenCVFrameConverter.ToMat toMat = new OpenCVFrameConverter.ToMat();
+                    TrackingPipeline pipeline = new TrackingPipeline(true);
+                    pipeline.setUseCudaMotion(false);
+                    Mat prevGray = null;
+                    long simTsNs = frameStepNs;
+
+                    try {
+                        while (true) {
+                            Frame f = grabber.grabImage();
+                            if (f == null) break;
+                            frames++;
+                            if (frames > 1 && frames % 2 == 0) continue; // Mirror VideoPanel odd-frame AI sampling
+
+                            Mat mat = toMat.convert(f);
+                            if (mat == null || mat.empty()) continue;
+
+                            List<PoseDetection> dets = detector.detect(mat, 0.55f, 0.45f);
+                            if (!dets.isEmpty()) {
+                                rawDet++;
+                                if (sampleBox.isEmpty()) {
+                                    java.awt.Rectangle b = dets.get(0).bounds;
+                                    sampleBox = String.format("(%d,%d %dx%d conf=%.2f)", b.x, b.y, b.width, b.height, dets.get(0).confidence);
+                                }
+                            }
+
+                            List<TrackedPerson> people = pipeline.processFrame(mat, dets, txDetector, simTsNs);
+                            simTsNs += frameStepNs;
+                            if (!people.isEmpty()) visible++;
+
+                            // Measure actual pixel change inside the first visible person's bbox
+                            if (!people.isEmpty()) {
+                                java.awt.Rectangle b = people.get(0).getBounds();
+                                int x = Math.max(0, b.x);
+                                int y = Math.max(0, b.y);
+                                int w = Math.min(b.width, mat.cols() - x);
+                                int h = Math.min(b.height, mat.rows() - y);
+                                if (w > 4 && h > 4) {
+                                    Mat roi = new Mat(mat, new org.bytedeco.opencv.opencv_core.Rect(x, y, w, h));
+                                    Mat gray = new Mat();
+                                    org.bytedeco.opencv.global.opencv_imgproc.cvtColor(roi, gray, org.bytedeco.opencv.global.opencv_imgproc.COLOR_BGR2GRAY);
+                                    if (prevGray != null && prevGray.rows() == gray.rows() && prevGray.cols() == gray.cols()) {
+                                        Mat diff = new Mat();
+                                        org.bytedeco.opencv.global.opencv_core.absdiff(prevGray, gray, diff);
+                                        org.bytedeco.opencv.opencv_core.Scalar sc = org.bytedeco.opencv.global.opencv_core.mean(diff);
+                                        sumPixelDiff += sc.get(0);
+                                        pixelDiffSamples++;
+                                        sc.close();
+                                        diff.release();
+                                    }
+                                    if (prevGray != null) prevGray.release();
+                                    prevGray = gray;
+                                    roi.release();
+                                }
+                            }
+
+                            for (TrackedPerson p : people) {
+                                if (p.isSeizureConfirmed()) {
+                                    confirmed++;
+                                    if (sampleTrigger.isEmpty()) sampleTrigger = p.getTriggerReason();
+                                }
+                                if (p.isFftWarning()) fftWarn++;
+                                if (p.isTransformerWarning()) txWarn++;
+                                maxTx = Math.max(maxTx, p.getTransformerSeizureProb());
+                                maxAmp = Math.max(maxAmp, p.getPeakAmplitude());
+                                maxPapr = Math.max(maxPapr, p.getPapr());
+                            }
+                        }
+                    } finally {
+                        if (prevGray != null) prevGray.release();
+                        pipeline.reset();
+                    }
+                    grabber.stop();
+                }
+
+                double meanPix = pixelDiffSamples > 0 ? sumPixelDiff / pixelDiffSamples : 0.0;
+                System.out.printf("| %s | %d | %d | %d | %d | %d | %d | %.2f | %.1f | %.1f | %.2f | %s %s |\n",
+                        vf.getName(), frames, rawDet, visible, confirmed, fftWarn, txWarn,
+                        maxTx, maxAmp, maxPapr, meanPix, sampleTrigger, sampleBox);
+            }
+        }
+    }
 }

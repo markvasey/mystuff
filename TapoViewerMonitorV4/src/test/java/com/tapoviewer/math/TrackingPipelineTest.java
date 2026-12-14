@@ -6,6 +6,7 @@ import com.tapoviewer.model.ZoneStore;
 import com.tapoviewer.ui.AlarmManager;
 import com.tapoviewer.ui.SystemTelemetryMonitor;
 import com.tapoviewer.ui.VideoGridPanel;
+import com.tapoviewer.ui.VideoPanel;
 import org.bytedeco.opencv.opencv_core.Mat;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -248,6 +249,55 @@ public class TrackingPipelineTest {
             landscape.release();
             dst.release();
         }
+    }
+
+    @Test
+    public void testStationaryDarkFurnitureWildKeypointJitterSuppressedByVisualGate() {
+        // Reproduces Ollie's Room dark stationary furniture: zero actual pixel movement
+        // in the image, yet YOLO hallucinates 25px flickering keypoints on every frame.
+        TrackingPipeline pipeline = new TrackingPipeline(true);
+        pipeline.setUseCudaMotion(false);
+        Mat staticDarkFrame = Mat.zeros(720, 1280, CV_8UC3).asMat();
+        try {
+            long ts = 100_000_000L;
+            List<TrackedPerson> visible = List.of();
+            for (int f = 0; f < 45; f++) {
+                float wildJitter = (f % 2 == 0) ? 0.0f : 25.0f;
+                float[][] kpts = new float[17][3];
+                kpts[0]  = new float[]{220 + wildJitter, 420, 0.72f};
+                kpts[5]  = new float[]{190, 480 + wildJitter, 0.75f};
+                kpts[6]  = new float[]{260, 480 - wildJitter, 0.75f};
+                kpts[9]  = new float[]{170 + wildJitter, 560, 0.70f};
+                kpts[10] = new float[]{290 - wildJitter, 560, 0.70f};
+                kpts[11] = new float[]{200, 620, 0.65f};
+                var det = new YoloPoseDetector.PoseDetection(new Rectangle(10, 380, 450, 320), 0.72f, kpts);
+                visible = pipeline.processFrame(staticDarkFrame, List.of(det), null, ts);
+                for (TrackedPerson p : visible) {
+                    p.updateTransformerProbability(0.98f);
+                    assertFalse(p.isSeizureConfirmed(), "Stationary dark furniture must never trigger seizure alarm.");
+                    assertFalse(p.isTransformerWarning(), "Visual pixel gate must suppress TX warning on static furniture.");
+                }
+                ts += 100_000_000L;
+            }
+            assertTrue(visible.isEmpty(),
+                    "Stationary dark furniture with zero pixel change should be suppressed as static object.");
+        } finally {
+            pipeline.reset();
+            staticDarkFrame.release();
+        }
+    }
+
+    @Test
+    public void testVideoPanelSanitizesRtspCredentialsAndClassifiesNetworkErrors() {
+        String raw = "avformat_open_input() error -110: Could not open input \"rtsp://markvasey:s3cr3t-Pass@192.168.1.253:554/stream1\".";
+        String safe = VideoPanel.sanitizeCredentials(raw);
+        assertFalse(safe.contains("s3cr3t-Pass"), "Password must be redacted: " + safe);
+        assertTrue(safe.contains("rtsp://markvasey:****@192.168.1.253:554/stream1"), safe);
+
+        assertTrue(VideoPanel.isNetworkOpenError(safe), "Timeout (-110) must be classified as network error (keep NVDEC).");
+        assertTrue(VideoPanel.isNetworkOpenError("Connection to tcp://192.168.1.253:554 failed: No route to host (-113)"));
+        assertFalse(VideoPanel.isNetworkOpenError("Could not initialize h264_cuvid hardware decoder"),
+                "Actual NVDEC codec failures should still trigger CPU decode fallback.");
     }
 
     private static float[][] buildSeatedKeypoints(float cx, float shY, float wristOffset) {

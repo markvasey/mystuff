@@ -5,6 +5,7 @@ import com.tapoviewer.model.TrackedPerson;
 import org.bytedeco.opencv.opencv_core.Mat;
 import org.bytedeco.opencv.opencv_core.Rect;
 import org.bytedeco.opencv.opencv_core.Scalar;
+import org.bytedeco.opencv.opencv_core.Size;
 
 import java.awt.Rectangle;
 import java.awt.geom.Rectangle2D;
@@ -17,7 +18,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import static org.bytedeco.opencv.global.opencv_core.absdiff;
 import static org.bytedeco.opencv.global.opencv_core.mean;
 import static org.bytedeco.opencv.global.opencv_imgproc.COLOR_BGR2GRAY;
+import static org.bytedeco.opencv.global.opencv_imgproc.INTER_AREA;
 import static org.bytedeco.opencv.global.opencv_imgproc.cvtColor;
+import static org.bytedeco.opencv.global.opencv_imgproc.resize;
 
 /**
  * Unified person-tracking, raw-pixel-gated directional velocity extraction,
@@ -40,6 +43,9 @@ public class TrackingPipeline {
     private final List<Rectangle2D.Double> exclusionZones = new CopyOnWriteArrayList<>();
     private volatile Rectangle2D.Double monitoringRoi = null;
     private long lastFrameTimestampNs = -1L;
+    private Mat prevSmallGray = null;
+    private static final int DIFF_GRID_W = 320;
+    private static final int DIFF_GRID_H = 180;
 
     public TrackingPipeline(boolean frameSkipping) {
         this.frameSkipping = frameSkipping;
@@ -148,19 +154,37 @@ public class TrackingPipeline {
         trackedPeople.clear();
         trackedPeople.addAll(matchedPeople);
 
-        // 3. Motion quantification, posture analysis, FFT, and Transformer inference
-        List<TrackedPerson> visiblePeople = new ArrayList<>(trackedPeople.size());
-        for (TrackedPerson p : trackedPeople) {
-            p.setTransformerMode(transformerMode);
-            if (Double.isFinite(measuredFps)) {
-                p.updateEffectiveFps(measuredFps);
-            }
+        // 3. Compute a single full-frame 320x180 grayscale absdiff so per-person pixel-change
+        //    gating compares the EXACT same image coordinates (100% immune to YOLO bbox jitter).
+        Mat currSmallGray = buildSmallGrayFrame(fullMat);
+        Mat frameAbsDiff = null;
+        if (currSmallGray != null && prevSmallGray != null
+                && prevSmallGray.rows() == currSmallGray.rows()
+                && prevSmallGray.cols() == currSmallGray.cols()) {
+            frameAbsDiff = new Mat();
+            absdiff(prevSmallGray, currSmallGray, frameAbsDiff);
+        }
 
-            double motion = 0.0;
-            double dominantVx = Double.NaN;
-            double dominantVy = Double.NaN;
-            int activeLimbs = 0;
-            boolean poseValid = false;
+        // Motion quantification, posture analysis, FFT, and Transformer inference
+        List<TrackedPerson> visiblePeople = new ArrayList<>(trackedPeople.size());
+        try {
+            for (TrackedPerson p : trackedPeople) {
+                p.setTransformerMode(transformerMode);
+                if (Double.isFinite(measuredFps)) {
+                    p.updateEffectiveFps(measuredFps);
+                }
+
+                double motion = 0.0;
+                double dominantVx = Double.NaN;
+                double dominantVy = Double.NaN;
+                int activeLimbs = 0;
+                boolean poseValid = false;
+
+                // Measure exact raw pixel change inside bbox on the aligned frame-diff map
+                double visualDiff = sampleBoxVisualDiff(frameAbsDiff, p.getBounds(), frameW, frameH);
+                if (Double.isFinite(visualDiff)) {
+                    p.recordVisualPixelDiff(visualDiff);
+                }
 
             // Evaluate upright seated/desk posture (supports frontal, 3/4, and side-profile views)
             if (p.isDetectedInCurrentFrame() && p.getLastKeypoints() != null) {
@@ -299,6 +323,16 @@ public class TrackingPipeline {
                 }
             }
 
+            // Gate phantom YOLO keypoint jitter when raw pixels inside bbox did not physically move
+            if (Double.isFinite(visualDiff) && visualDiff < TrackedPerson.MIN_VISUAL_PIXEL_DIFF_FRAME) {
+                motion = 0.0;
+                if (poseValid) {
+                    dominantVx = 0.0;
+                    dominantVy = 0.0;
+                    activeLimbs = 0;
+                }
+            }
+
             if (poseValid) {
                 p.addSignedMotion(dominantVx, dominantVy, motion, activeLimbs);
             } else {
@@ -315,9 +349,18 @@ public class TrackingPipeline {
                 p.updateTransformerProbability(rawProb);
             }
 
-            if (!p.isLikelyStaticObject()) {
-                visiblePeople.add(p);
+                if (!p.isLikelyStaticObject()) {
+                    visiblePeople.add(p);
+                }
             }
+        } finally {
+            if (frameAbsDiff != null) {
+                frameAbsDiff.release();
+            }
+            if (prevSmallGray != null) {
+                prevSmallGray.release();
+            }
+            prevSmallGray = currSmallGray;
         }
 
         return visiblePeople;
@@ -455,6 +498,52 @@ public class TrackingPipeline {
         return filtered;
     }
 
+    private Mat buildSmallGrayFrame(Mat fullMat) {
+        if (fullMat == null || fullMat.empty()) return null;
+        Mat resized = new Mat();
+        Mat gray = new Mat();
+        try {
+            resize(fullMat, resized, new Size(DIFF_GRID_W, DIFF_GRID_H), 0, 0, INTER_AREA);
+            if (resized.channels() > 1) {
+                cvtColor(resized, gray, COLOR_BGR2GRAY);
+            } else {
+                resized.copyTo(gray);
+            }
+            return gray;
+        } catch (Exception e) {
+            gray.release();
+            return null;
+        } finally {
+            resized.release();
+        }
+    }
+
+    /**
+     * Samples mean absolute grayscale pixel change (0..255) inside {@code bounds} from the
+     * frame-aligned {@code 320x180} diff map. Immune to YOLO bounding-box jitter.
+     */
+    private double sampleBoxVisualDiff(Mat frameAbsDiff, Rectangle bounds, int frameW, int frameH) {
+        if (frameAbsDiff == null || frameAbsDiff.empty() || bounds == null || frameW <= 0 || frameH <= 0) {
+            return Double.NaN;
+        }
+        int gw = frameAbsDiff.cols();
+        int gh = frameAbsDiff.rows();
+        int sx = Math.max(0, Math.min(gw - 1, (int) Math.floor((double) bounds.x * gw / frameW)));
+        int sy = Math.max(0, Math.min(gh - 1, (int) Math.floor((double) bounds.y * gh / frameH)));
+        int sw = Math.max(1, Math.min(gw - sx, (int) Math.ceil((double) bounds.width * gw / frameW)));
+        int sh = Math.max(1, Math.min(gh - sy, (int) Math.ceil((double) bounds.height * gh / frameH)));
+
+        Mat roi = new Mat(frameAbsDiff, new Rect(sx, sy, sw, sh));
+        Scalar sc = null;
+        try {
+            sc = mean(roi);
+            return sc.get(0);
+        } finally {
+            if (sc != null) sc.close();
+            roi.release();
+        }
+    }
+
     public static double calculateIoU(Rectangle r1, Rectangle r2) {
         int ix = Math.max(r1.x, r2.x);
         int iy = Math.max(r1.y, r2.y);
@@ -471,6 +560,10 @@ public class TrackingPipeline {
             p.release();
         }
         trackedPeople.clear();
+        if (prevSmallGray != null) {
+            prevSmallGray.release();
+            prevSmallGray = null;
+        }
         lastFrameTimestampNs = -1L;
     }
 }
