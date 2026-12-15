@@ -28,14 +28,25 @@ fi
 mkdir -p target
 python3 -c "import os; os.setxattr('target', 'user.com.dropbox.ignored', b'1')" 2>/dev/null || true
 
-# 5. Build shaded dependency JAR only if missing or pom.xml changed; otherwise do a fast incremental compile
-if [ ! -f "target/TapoViewer.jar" ] || [ "pom.xml" -nt "target/TapoViewer.jar" ]; then
-    echo "Packaging target/TapoViewer.jar..."
-    ./mvnw -o package -DskipTests || ./mvnw package -DskipTests
-elif [ ! -d "target/classes" ] || [ -n "$(find src/main/java -newer target/classes/com/tapoviewer/TapoViewerMonitorApp.class -print -quit 2>/dev/null)" ]; then
-    echo "Incremental compile..."
-    ./mvnw -o compile --no-transfer-progress || ./mvnw compile --no-transfer-progress
-fi
+# 5. Build shaded dependency JAR only if missing, unshaded/corrupt (< 50 MB), or pom.xml changed;
+#    use flock so rapid double-clicks on the desktop icon never race against a half-written JAR.
+(
+    if ! flock -n 200; then
+        echo "Another build is already in progress; waiting..."
+        command -v notify-send >/dev/null && notify-send "TapoViewerMonitor V4" "Build already in progress — waiting for it to finish..." || true
+        flock -x 200
+    fi
+    JAR_SIZE=$(stat -c%s "target/TapoViewer.jar" 2>/dev/null || echo 0)
+    if [ ! -f "target/TapoViewer.jar" ] || [ "$JAR_SIZE" -lt 52428800 ] || [ "pom.xml" -nt "target/TapoViewer.jar" ]; then
+        echo "Packaging target/TapoViewer.jar..."
+        command -v notify-send >/dev/null && notify-send "TapoViewerMonitor V4" "Rebuilding dependencies after update (~1-2 min)..." || true
+        ./mvnw -o package -DskipTests || ./mvnw package -DskipTests
+    elif [ ! -f "target/classes/com/tapoviewer/TapoViewerMonitorApp.class" ] || [ -n "$(find src/main/java src/main/resources -type f -newer target/classes/com/tapoviewer/TapoViewerMonitorApp.class -print -quit 2>/dev/null)" ]; then
+        echo "Incremental compile..."
+        ./mvnw -o compile --no-transfer-progress || ./mvnw compile --no-transfer-progress
+        touch target/classes/com/tapoviewer/TapoViewerMonitorApp.class
+    fi
+) 200>/tmp/tapoviewer-build.lock
 
 # 6. Launch Application (target/classes takes precedence over TapoViewer.jar for instant rebuilds)
 exec java --add-modules jdk.incubator.vector \
