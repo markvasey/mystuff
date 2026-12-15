@@ -489,6 +489,113 @@ public class TrackingPipelineTest {
         assertEquals("<<", MainFrame.chevronSymbol(false), "Collapsed sidebar chevron should point left (<< to show).");
     }
 
+    @Test
+    public void testStaticCoatOnChairStaysSuppressedAcrossDropoutsAndWakesOnRealMotion() {
+        // Reproduces Living Room beige coat draped over dining chair:
+        // 1. Detected stationary for 40 frames -> suppressed & remembered
+        // 2. Drops out for 20 frames (track expires) and re-appears at same box -> stays hidden immediately
+        // 3. Real physical movement occurs inside the box -> wakes up and tracks immediately
+        TrackingPipeline pipeline = new TrackingPipeline(true);
+        pipeline.setUseCudaMotion(false);
+        Mat staticFrame = Mat.zeros(720, 1280, CV_8UC3).asMat();
+        Mat movingFrameA = Mat.zeros(720, 1280, CV_8UC3).asMat();
+        Mat movingFrameB = Mat.zeros(720, 1280, CV_8UC3).asMat();
+        org.bytedeco.opencv.global.opencv_imgproc.rectangle(
+                movingFrameA,
+                new org.bytedeco.opencv.opencv_core.Rect(745, 130, 190, 260),
+                new org.bytedeco.opencv.opencv_core.Scalar(140, 140, 140, 0),
+                -1, 8, 0);
+        org.bytedeco.opencv.global.opencv_imgproc.rectangle(
+                movingFrameB,
+                new org.bytedeco.opencv.opencv_core.Rect(745, 130, 190, 260),
+                new org.bytedeco.opencv.opencv_core.Scalar(220, 220, 220, 0),
+                -1, 8, 0);
+        try {
+            float[][] coatKpts = buildSeatedKeypoints(840, 180, 0.0f);
+            var coatDet = new YoloPoseDetector.PoseDetection(new Rectangle(748, 132, 185, 255), 0.62f, coatKpts);
+
+            long ts = 100_000_000L;
+            List<TrackedPerson> visible = List.of();
+            // Phase 1: 42 stationary frames -> coat becomes suppressed static object
+            for (int f = 0; f < 42; f++) {
+                visible = pipeline.processFrame(staticFrame, List.of(coatDet), null, ts);
+                ts += 135_000_000L;
+            }
+            assertTrue(visible.isEmpty(), "Stationary coat must be hidden after 35+ motionless frames.");
+            assertEquals(1, pipeline.getSuppressedStaticRegionCount());
+
+            // Phase 2: 20 missed frames (YOLO dips below 0.55 so track expires)
+            for (int f = 0; f < 20; f++) {
+                visible = pipeline.processFrame(staticFrame, List.of(), null, ts);
+                ts += 135_000_000L;
+            }
+            assertTrue(visible.isEmpty());
+            assertTrue(pipeline.getTrackedPeople().isEmpty(), "Expired track should be released.");
+
+            // Phase 3: Coat flickers back on at same box while still motionless -> MUST stay hidden immediately!
+            for (int f = 0; f < 10; f++) {
+                visible = pipeline.processFrame(staticFrame, List.of(coatDet), null, ts);
+                ts += 135_000_000L;
+                assertTrue(visible.isEmpty(), "Re-detected motionless coat must stay suppressed immediately (frame " + f + ").");
+            }
+
+            // Phase 4: Real person moves into that region (2 frames of real pixel change) -> wakes up immediately!
+            pipeline.processFrame(movingFrameA, List.of(coatDet), null, ts);
+            ts += 135_000_000L;
+            visible = pipeline.processFrame(movingFrameB, List.of(coatDet), null, ts);
+            assertEquals(1, visible.size(), "Real physical motion in previously static region must immediately resume tracking.");
+            assertEquals(0, pipeline.getSuppressedStaticRegionCount());
+        } finally {
+            pipeline.reset();
+            staticFrame.release();
+            movingFrameA.release();
+            movingFrameB.release();
+        }
+    }
+
+    @Test
+    public void testNestedUpperAndFullBodyBoxesMergeWhileDistinctPeopleStaySeparate() {
+        // Reproduces Cinema Room sofa pose: upper-body box (IoU ~0.27 with full-body box)
+        // shares the exact same head/shoulders and must merge into 1 track, while a second
+        // person sitting nearby remains a distinct 2nd track.
+        TrackingPipeline pipeline = new TrackingPipeline(true);
+        pipeline.setUseCudaMotion(false);
+        Mat frame = Mat.zeros(1080, 1920, CV_8UC3).asMat();
+        try {
+            Rectangle upperBox = new Rectangle(463, 492, 302, 352);
+            Rectangle fullBox  = new Rectangle(62, 494, 702, 548);
+            assertTrue(TrackingPipeline.calculateIoU(upperBox, fullBox) < 0.30, "Precondition: IoU below standard 0.30 threshold.");
+            assertTrue(TrackingPipeline.calculateContainment(upperBox, fullBox) > 0.90, "Precondition: upper box nested inside full box.");
+
+            float[][] person1UpperKpts = buildSeatedKeypoints(610, 620, 0.0f);
+            float[][] person1FullKpts  = buildSeatedKeypoints(612, 622, 4.0f);
+            float[][] person2Kpts      = buildSeatedKeypoints(1200, 620, 0.0f);
+
+            var upperDet = new YoloPoseDetector.PoseDetection(upperBox, 0.80f, person1UpperKpts);
+            var fullDet  = new YoloPoseDetector.PoseDetection(fullBox, 0.72f, person1FullKpts);
+            var person2  = new YoloPoseDetector.PoseDetection(new Rectangle(1060, 490, 280, 360), 0.85f, person2Kpts);
+
+            long ts = 100_000_000L;
+            // Frame 1: upper-body box only -> 1 track
+            List<TrackedPerson> visible = pipeline.processFrame(frame, List.of(upperDet), null, ts);
+            assertEquals(1, visible.size());
+            ts += 150_000_000L;
+
+            // Frame 2: full-body box on same person -> MUST associate with existing track (still 1 track, not 2!)
+            visible = pipeline.processFrame(frame, List.of(fullDet), null, ts);
+            assertEquals(1, visible.size(), "Upper-body to full-body flip on same person must stay 1 track.");
+            assertEquals(1, pipeline.getTrackedPeople().size());
+            ts += 150_000_000L;
+
+            // Frame 3: intra-frame duplicate (both upper & full emitted together) + 2nd distinct person -> exactly 2 tracks
+            visible = pipeline.processFrame(frame, List.of(upperDet, fullDet, person2), null, ts);
+            assertEquals(2, visible.size(), "Nested duplicate on person 1 must merge while distinct person 2 stays separate.");
+        } finally {
+            pipeline.reset();
+            frame.release();
+        }
+    }
+
     private static float[][] buildSeatedKeypoints(float cx, float shY, float wristOffset) {
         float[][] k = new float[17][3];
         k[0]  = new float[]{cx, shY - 55, 0.9f};              // Nose clearly above shoulders

@@ -148,6 +148,8 @@ public class TrackedPerson {
     private int lastSeenFrames = 0;
     private int totalTrackedFrames = 0;
     private double cumulativeMotion = 0;
+    private boolean confirmedStaticObject = false;
+    private int staticWakeFrames = 0;
 
     // Real-time tracking frequency telemetry
     private double peakFrequencyHz = 0.0;
@@ -952,17 +954,43 @@ public class TrackedPerson {
     }
 
     /**
-     * Filters out stationary non-person false detections (wall LED stars, chairs, posters):
+     * Filters out stationary non-person false detections (wall LED stars, draped coats, chairs, posters):
      * triggers after 35 frames if bbox center stayed within 8 px with near-zero avg motion,
-     * OR after 50 frames with avg lifetime motion &lt; 0.2.
+     * OR after 50 frames with avg lifetime motion &lt; 0.2. Once latched static, stays hidden
+     * across single-frame light flickers or occlusion drift until sustained physical pixel motion
+     * occurs (via {@link #updateStaticWakeState(double)}).
      */
     public boolean isLikelyStaticObject() {
-        int frames = Math.max(totalTrackedFrames, lastSeenFrames);
-        double avgMotion = cumulativeMotion / (frames + 1);
-        if (frames > 50 && avgMotion < 0.2) {
+        if (confirmedStaticObject) {
             return true;
         }
-        return (frames >= 35 && maxCenterExcursionPx < 8.0 && avgMotion < 0.5);
+        int frames = Math.max(totalTrackedFrames, lastSeenFrames);
+        double avgMotion = cumulativeMotion / (frames + 1);
+        boolean nowStatic = (frames > 50 && avgMotion < 0.2)
+                || (frames >= 35 && maxCenterExcursionPx < 8.0 && avgMotion < 0.5);
+        if (nowStatic) {
+            confirmedStaticObject = true;
+        }
+        return nowStatic;
+    }
+
+    /**
+     * Updates the static-object wake state from the current frame's aligned raw pixel diff.
+     * Once a track is confirmed static, requires 2 consecutive frames of real physical pixel
+     * movement (&ge; 1.5 mean grayscale absdiff) to un-hide it — preventing single-frame
+     * compression/lighting flickers or occluded-frame fallback drift from reviving coats/furniture.
+     */
+    public void updateStaticWakeState(double frameVisualDiff) {
+        if (!confirmedStaticObject) return;
+        if (Double.isFinite(frameVisualDiff) && frameVisualDiff >= 1.50) {
+            staticWakeFrames++;
+            if (staticWakeFrames >= 2) {
+                confirmedStaticObject = false;
+                staticWakeFrames = 0;
+            }
+        } else {
+            staticWakeFrames = 0;
+        }
     }
 
     public int getTotalTrackedFrames() { return totalTrackedFrames; }

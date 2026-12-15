@@ -49,6 +49,29 @@ public class TrackingPipeline {
     private static final int DIFF_GRID_W = 320;
     private static final int DIFF_GRID_H = 180;
 
+    // Static-object spatial suppression memory (prevents coats/furniture hovering near YOLO
+    // confidence threshold from expiring and respawning repeatedly as visible green boxes).
+    private static final double STATIC_SUPPRESS_MATCH_IOU = 0.60;
+    private static final double STATIC_WAKE_VISUAL_DIFF = 1.50;
+    private static final int STATIC_WAKE_CONSECUTIVE_FRAMES = 2;
+    private static final int MAX_SUPPRESSED_STATIC_REGIONS = 16;
+    private static final int STATIC_REGION_EXPIRE_UNSEEN_FRAMES = 3000;
+
+    private static final double NESTED_CONTAINMENT_THRESHOLD = 0.70;
+    private static final double SAME_PERSON_JOINT_DIST_RATIO = 0.16;
+
+    private static final class SuppressedStaticRegion {
+        final Rectangle bounds;
+        int wakeMotionFrames = 0;
+        int unseenFrames = 0;
+
+        SuppressedStaticRegion(Rectangle bounds) {
+            this.bounds = new Rectangle(bounds);
+        }
+    }
+
+    private final List<SuppressedStaticRegion> suppressedStaticRegions = new ArrayList<>();
+
     public TrackingPipeline(boolean frameSkipping) {
         this.frameSkipping = frameSkipping;
     }
@@ -126,55 +149,8 @@ public class TrackingPipeline {
             lastFrameTimestampNs = timestampNs;
         }
 
-        List<PoseDetection> detections = filterDetections(rawDetections, frameW, frameH);
-
-        // 1. IoU-based multi-person association
-        List<TrackedPerson> matchedPeople = new ArrayList<>();
-        for (PoseDetection det : detections) {
-            TrackedPerson bestMatch = null;
-            double maxIoU = 0.0;
-
-            for (TrackedPerson p : trackedPeople) {
-                double minIoU = p.isDetectedInCurrentFrame() ? 0.30 : 0.15;
-                double iou = calculateIoU(det.bounds, p.getBounds());
-                if (iou > minIoU && iou > maxIoU) {
-                    maxIoU = iou;
-                    bestMatch = p;
-                }
-            }
-
-            if (bestMatch != null) {
-                bestMatch.setBounds(det.bounds);
-                bestMatch.resetLastSeen();
-                trackedPeople.remove(bestMatch);
-                matchedPeople.add(bestMatch);
-            } else {
-                bestMatch = new TrackedPerson(det.bounds, frameSkipping);
-                bestMatch.setTransformerMode(transformerMode);
-                bestMatch.setExternalEscalationClock(true);
-                bestMatch.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
-                matchedPeople.add(bestMatch);
-            }
-
-            bestMatch.setLastKeypoints(det.keypoints);
-            bestMatch.addSkeletalFrame(det.keypoints, frameW, frameH);
-        }
-
-        // 2. Retain temporarily occluded tracks with decayed skeletal carry-forward
-        for (TrackedPerson p : trackedPeople) {
-            if (p.incrementLastSeen() < 15) {
-                p.addOccludedSkeletalFrame();
-                matchedPeople.add(p);
-            } else {
-                p.release();
-            }
-        }
-
-        trackedPeople.clear();
-        trackedPeople.addAll(matchedPeople);
-
-        // 3. Compute a single full-frame 320x180 grayscale absdiff so per-person pixel-change
-        //    gating compares the EXACT same image coordinates (100% immune to YOLO bbox jitter).
+        // Compute a single full-frame 320x180 grayscale absdiff up front so BOTH static-region
+        // wake checks and per-person pixel-change gating compare exact aligned coordinates.
         Mat currSmallGray = buildSmallGrayFrame(fullMat);
         Mat frameAbsDiff = null;
         if (currSmallGray != null && prevSmallGray != null
@@ -184,9 +160,81 @@ public class TrackingPipeline {
             absdiff(prevSmallGray, currSmallGray, frameAbsDiff);
         }
 
-        // Motion quantification, posture analysis, FFT, and Transformer inference
-        List<TrackedPerson> visiblePeople = new ArrayList<>(trackedPeople.size());
+        List<TrackedPerson> visiblePeople = new ArrayList<>();
         try {
+            // 0. Evict remembered static-object boxes immediately if real pixel motion starts there
+            //    (e.g., someone sits in the chair, grabs the draped coat, or moves in bed).
+            updateSuppressedStaticRegions(frameAbsDiff, frameW, frameH);
+
+            List<PoseDetection> detections = deduplicateNestedDetections(
+                    filterDetections(rawDetections, frameW, frameH));
+
+            // 1. IoU + nested-body-containment multi-person association
+            List<TrackedPerson> matchedPeople = new ArrayList<>();
+            for (PoseDetection det : detections) {
+                TrackedPerson bestMatch = null;
+                double bestScore = 0.0;
+
+                for (TrackedPerson p : trackedPeople) {
+                    double minIoU = p.isDetectedInCurrentFrame() ? 0.30 : 0.15;
+                    double iou = calculateIoU(det.bounds, p.getBounds());
+                    double score = (iou > minIoU) ? iou : 0.0;
+
+                    if (score == 0.0) {
+                        double containment = calculateContainment(det.bounds, p.getBounds());
+                        if (containment >= NESTED_CONTAINMENT_THRESHOLD
+                                && areSamePersonKeypoints(det.keypoints, p.getLastKeypoints(), det.bounds, p.getBounds())) {
+                            // Prefer genuine IoU matches over containment matches, but cleanly merge
+                            // upper-body vs full-body box flips on the exact same person.
+                            score = 0.10 + 0.15 * containment;
+                        }
+                    }
+
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestMatch = p;
+                    }
+                }
+
+                if (bestMatch != null) {
+                    bestMatch.setBounds(det.bounds);
+                    bestMatch.resetLastSeen();
+                    trackedPeople.remove(bestMatch);
+                    matchedPeople.add(bestMatch);
+                    bestMatch.setLastKeypoints(det.keypoints);
+                    bestMatch.addSkeletalFrame(det.keypoints, frameW, frameH);
+                } else if (matchesSuppressedStaticRegion(det.bounds)) {
+                    // Already proven to be a motionless coat/furniture object at this exact location:
+                    // keep suppressed without respawning a visible track until real motion occurs.
+                    continue;
+                } else {
+                    bestMatch = new TrackedPerson(det.bounds, frameSkipping);
+                    bestMatch.setTransformerMode(transformerMode);
+                    bestMatch.setExternalEscalationClock(true);
+                    bestMatch.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
+                    matchedPeople.add(bestMatch);
+                    bestMatch.setLastKeypoints(det.keypoints);
+                    bestMatch.addSkeletalFrame(det.keypoints, frameW, frameH);
+                }
+            }
+
+            // 2. Retain temporarily occluded tracks with decayed skeletal carry-forward
+            for (TrackedPerson p : trackedPeople) {
+                if (p.incrementLastSeen() < 15) {
+                    p.addOccludedSkeletalFrame();
+                    matchedPeople.add(p);
+                } else {
+                    if (p.isLikelyStaticObject() && p.getBounds() != null) {
+                        rememberSuppressedStaticRegion(p.getBounds());
+                    }
+                    p.release();
+                }
+            }
+
+            trackedPeople.clear();
+            trackedPeople.addAll(matchedPeople);
+
+            // 3. Motion quantification, posture analysis, FFT, Transformer, and escalation
             for (TrackedPerson p : trackedPeople) {
                 p.setTransformerMode(transformerMode);
                 p.setExternalEscalationClock(true);
@@ -205,6 +253,7 @@ public class TrackingPipeline {
                 double visualDiff = sampleBoxVisualDiff(frameAbsDiff, p.getBounds(), frameW, frameH);
                 if (Double.isFinite(visualDiff)) {
                     p.recordVisualPixelDiff(visualDiff);
+                    p.updateStaticWakeState(visualDiff);
                 }
 
             // Evaluate upright seated/desk posture (supports frontal, 3/4, and side-profile views).
@@ -304,7 +353,8 @@ public class TrackingPipeline {
             }
 
             // 3B. CUDA / CPU L1 norm-diff pixel-motion fallback under heavy occlusion
-            if (!poseValid) {
+            //     (skip if track is already confirmed static and visually motionless to avoid drift)
+            if (!poseValid && !(p.isLikelyStaticObject() && p.isVisuallyStationary())) {
                 Rectangle r = p.getBounds();
                 int expansionX = p.isDetectedInCurrentFrame() ? 0 : (int) (r.width * 0.125);
                 int expansionY = p.isDetectedInCurrentFrame() ? 0 : (int) (r.height * 0.125);
@@ -377,6 +427,8 @@ public class TrackingPipeline {
 
                 if (!p.isLikelyStaticObject()) {
                     visiblePeople.add(p);
+                } else if (p.getBounds() != null) {
+                    rememberSuppressedStaticRegion(p.getBounds());
                 }
             }
         } finally {
@@ -592,11 +644,123 @@ public class TrackingPipeline {
         return union > 0.0 ? (inter / union) : 0.0;
     }
 
+    /**
+     * Returns {@code intersectionArea / min(area(r1), area(r2))} in {@code [0, 1]}.
+     * High when an upper-body box is nested inside a full-body box of the same person.
+     */
+    public static double calculateContainment(Rectangle r1, Rectangle r2) {
+        if (r1 == null || r2 == null) return 0.0;
+        int ix = Math.max(r1.x, r2.x);
+        int iy = Math.max(r1.y, r2.y);
+        int iw = Math.min(r1.x + r1.width, r2.x + r2.width) - ix;
+        int ih = Math.min(r1.y + r1.height, r2.y + r2.height) - iy;
+        if (iw <= 0 || ih <= 0) return 0.0;
+        double inter = (double) iw * ih;
+        double minArea = Math.min((double) r1.width * r1.height, (double) r2.width * r2.height);
+        return minArea > 0.0 ? (inter / minArea) : 0.0;
+    }
+
+    /**
+     * Returns {@code true} when two pose detections share at least 2 closely aligned
+     * head/shoulder anchors ({@code nose, L-shoulder, R-shoulder}), confirming they belong
+     * to the same physical person rather than two adjacent people.
+     */
+    public static boolean areSamePersonKeypoints(float[][] k1, float[][] k2, Rectangle r1, Rectangle r2) {
+        if (k1 == null || k2 == null || k1.length < 17 || k2.length < 17 || r1 == null || r2 == null) {
+            return false;
+        }
+        double diag1 = Math.hypot(r1.width, r1.height);
+        double diag2 = Math.hypot(r2.width, r2.height);
+        double maxDist = Math.max(25.0, Math.min(diag1, diag2) * SAME_PERSON_JOINT_DIST_RATIO);
+
+        int shared = 0;
+        double distSum = 0.0;
+        for (int j : TORSO_HEAD_JOINTS) {
+            if (k1[j][2] >= 0.45f && k2[j][2] >= 0.45f) {
+                shared++;
+                distSum += Math.hypot(k1[j][0] - k2[j][0], k1[j][1] - k2[j][1]);
+            }
+        }
+        return shared >= 2 && (distSum / shared) <= maxDist;
+    }
+
+    /**
+     * Suppresses intra-frame nested duplicate detections (e.g., upper-body box nested inside
+     * full-body box on the same seated/reclining person whose IoU falls below standard NMS).
+     */
+    private static List<PoseDetection> deduplicateNestedDetections(List<PoseDetection> dets) {
+        if (dets.size() <= 1) return dets;
+        List<PoseDetection> sorted = new ArrayList<>(dets);
+        sorted.sort((a, b) -> Float.compare(b.confidence, a.confidence));
+        List<PoseDetection> kept = new ArrayList<>(sorted.size());
+        for (PoseDetection cand : sorted) {
+            boolean duplicate = false;
+            for (PoseDetection existing : kept) {
+                if (calculateContainment(cand.bounds, existing.bounds) >= NESTED_CONTAINMENT_THRESHOLD
+                        && areSamePersonKeypoints(cand.keypoints, existing.keypoints, cand.bounds, existing.bounds)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                kept.add(cand);
+            }
+        }
+        return kept;
+    }
+
+    private void updateSuppressedStaticRegions(Mat frameAbsDiff, int frameW, int frameH) {
+        if (suppressedStaticRegions.isEmpty()) return;
+        suppressedStaticRegions.removeIf(region -> {
+            region.unseenFrames++;
+            if (region.unseenFrames > STATIC_REGION_EXPIRE_UNSEEN_FRAMES) {
+                return true;
+            }
+            double vDiff = sampleBoxVisualDiff(frameAbsDiff, region.bounds, frameW, frameH);
+            if (Double.isFinite(vDiff) && vDiff >= STATIC_WAKE_VISUAL_DIFF) {
+                region.wakeMotionFrames++;
+                return region.wakeMotionFrames >= STATIC_WAKE_CONSECUTIVE_FRAMES;
+            }
+            region.wakeMotionFrames = 0;
+            return false;
+        });
+    }
+
+    private boolean matchesSuppressedStaticRegion(Rectangle bounds) {
+        if (bounds == null || suppressedStaticRegions.isEmpty()) return false;
+        for (SuppressedStaticRegion region : suppressedStaticRegions) {
+            if (calculateIoU(bounds, region.bounds) >= STATIC_SUPPRESS_MATCH_IOU) {
+                region.unseenFrames = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void rememberSuppressedStaticRegion(Rectangle bounds) {
+        if (bounds == null) return;
+        for (SuppressedStaticRegion region : suppressedStaticRegions) {
+            if (calculateIoU(bounds, region.bounds) >= STATIC_SUPPRESS_MATCH_IOU) {
+                region.unseenFrames = 0;
+                return;
+            }
+        }
+        if (suppressedStaticRegions.size() >= MAX_SUPPRESSED_STATIC_REGIONS) {
+            suppressedStaticRegions.remove(0);
+        }
+        suppressedStaticRegions.add(new SuppressedStaticRegion(bounds));
+    }
+
+    public int getSuppressedStaticRegionCount() {
+        return suppressedStaticRegions.size();
+    }
+
     public void reset() {
         for (TrackedPerson p : trackedPeople) {
             p.release();
         }
         trackedPeople.clear();
+        suppressedStaticRegions.clear();
         if (prevSmallGray != null) {
             prevSmallGray.release();
             prevSmallGray = null;
