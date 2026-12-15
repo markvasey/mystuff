@@ -35,6 +35,7 @@ public class YoloPoseDetector implements AutoCloseable {
     private final String inputName;
     private final boolean cudaEnabled;
     private final boolean useCudaPreprocess;
+    private volatile boolean artifactVerificationEnabled = true;
 
     private static class ThreadLocalBuffer {
         final ByteBuffer raw;
@@ -151,7 +152,29 @@ public class YoloPoseDetector implements AutoCloseable {
         return useCudaPreprocess;
     }
 
+    public boolean isArtifactVerificationEnabled() {
+        return artifactVerificationEnabled;
+    }
+
+    public void setArtifactVerificationEnabled(boolean enabled) {
+        this.artifactVerificationEnabled = enabled;
+    }
+
+    /**
+     * Detects people and 17-joint poses, applying {@link PersonDetectionVerifier} (Layers 1 &amp; 2)
+     * to reject near-field IR cobwebs, lens glare, trellises, and dark furniture hallucinations.
+     */
     public List<PoseDetection> detect(Mat mat, float confThreshold, float iouThreshold) {
+        List<PoseDetection> raw = detectRaw(mat, confThreshold, iouThreshold);
+        if (!artifactVerificationEnabled || raw.isEmpty()) {
+            return raw;
+        }
+        return PersonDetectionVerifier.filterDetections(
+                mat, raw, crop -> detectRaw(crop, PersonDetectionVerifier.CROP_VERIFY_MIN_CONF, iouThreshold));
+    }
+
+    /** Raw single-pass YOLOv8-pose inference + NMS without Layer 1/2 artifact verification. */
+    public List<PoseDetection> detectRaw(Mat mat, float confThreshold, float iouThreshold) {
         int origW = mat.cols();
         int origH = mat.rows();
         if (origW <= 0 || origH <= 0) {
