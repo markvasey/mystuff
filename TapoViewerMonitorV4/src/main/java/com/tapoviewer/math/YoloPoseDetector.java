@@ -34,6 +34,7 @@ public class YoloPoseDetector implements AutoCloseable {
     private final OrtSession session;
     private final String inputName;
     private final boolean cudaEnabled;
+    private final boolean useCudaPreprocess;
 
     private static class ThreadLocalBuffer {
         final ByteBuffer raw;
@@ -41,6 +42,7 @@ public class YoloPoseDetector implements AutoCloseable {
         final MemorySegment segment;
         final float[] cpuChwScratch;
         final Mat cpuResizedMat;
+        byte[] cpuBgrScratch;
 
         ThreadLocalBuffer() {
             this.raw = ByteBuffer.allocateDirect(3 * INPUT_SIZE * INPUT_SIZE * 4)
@@ -49,6 +51,7 @@ public class YoloPoseDetector implements AutoCloseable {
             this.segment = MemorySegment.ofBuffer(raw);
             this.cpuChwScratch = new float[3 * INPUT_SIZE * INPUT_SIZE];
             this.cpuResizedMat = new Mat();
+            this.cpuBgrScratch = new byte[INPUT_SIZE * INPUT_SIZE * 3];
         }
     }
 
@@ -68,6 +71,23 @@ public class YoloPoseDetector implements AutoCloseable {
     }
 
     public YoloPoseDetector() {
+        this(Boolean.getBoolean("tapo.yolo.cudaPreprocess"));
+    }
+
+    /** Factory allowing explicit CUDA vs CPU preprocessing selection (e.g., for parity tests). */
+    public static YoloPoseDetector createWithCudaPreprocess(boolean preferCudaPreprocess) {
+        return new YoloPoseDetector(preferCudaPreprocess);
+    }
+
+    /**
+     * Creates a YOLOv8-pose detector. Inference uses CUDA EP when available (with CPU fallback).
+     *
+     * @param preferCudaPreprocess if {@code true}, runs frame letterboxing via {@code CudaBridge}
+     *                             (adds a D→H→H→D PCIe round-trip unless IO-bound); {@code false}
+     *                             (default) uses reusable-buffer CPU OpenCV letterboxing, which is
+     *                             ~2× faster on PCIe x4 eGPUs and cuts PCIe traffic in half.
+     */
+    private YoloPoseDetector(boolean preferCudaPreprocess) {
         try {
             this.env = OrtEnvironment.getEnvironment();
             byte[] modelBytes;
@@ -87,7 +107,8 @@ public class YoloPoseDetector implements AutoCloseable {
                 cudaOpts.addCUDA(0);
                 createdSession = env.createSession(modelBytes, cudaOpts);
                 cudaOk = true;
-                logger.info("YoloPoseDetector: CUDA Execution Provider initialized successfully.");
+                logger.info("YoloPoseDetector: CUDA Execution Provider initialized successfully (preprocess={}).",
+                        preferCudaPreprocess ? "CUDA" : "CPU");
             } catch (Exception cudaEx) {
                 logger.warn("YoloPoseDetector: CUDA EP unavailable ({}), falling back to CPU.",
                         compactError(cudaEx));
@@ -104,6 +125,7 @@ public class YoloPoseDetector implements AutoCloseable {
 
             this.session = createdSession;
             this.cudaEnabled = cudaOk;
+            this.useCudaPreprocess = cudaOk && preferCudaPreprocess;
             this.inputName = session.getInputNames().iterator().next();
         } catch (Exception e) {
             throw new RuntimeException("Failed to initialize YoloPoseDetector", e);
@@ -125,6 +147,10 @@ public class YoloPoseDetector implements AutoCloseable {
         return cudaEnabled;
     }
 
+    public boolean isCudaPreprocessEnabled() {
+        return useCudaPreprocess;
+    }
+
     public List<PoseDetection> detect(Mat mat, float confThreshold, float iouThreshold) {
         int origW = mat.cols();
         int origH = mat.rows();
@@ -142,7 +168,7 @@ public class YoloPoseDetector implements AutoCloseable {
 
         ThreadLocalBuffer buf = threadLocalBuffer.get();
 
-        if (cudaEnabled) {
+        if (useCudaPreprocess) {
             long bgrAddr = mat.data().address();
             int step = (int) mat.step();
             MemorySegment bgrSeg = MemorySegment.ofAddress(bgrAddr)
@@ -212,8 +238,12 @@ public class YoloPoseDetector implements AutoCloseable {
         resize(srcBgr, buf.cpuResizedMat, new Size(newW, newH), 0, 0, INTER_LINEAR);
         int channels = buf.cpuResizedMat.channels();
         int step = (int) buf.cpuResizedMat.step();
-        byte[] bytes = new byte[newH * step];
-        buf.cpuResizedMat.data().get(bytes);
+        int needed = newH * step;
+        if (buf.cpuBgrScratch == null || buf.cpuBgrScratch.length < needed) {
+            buf.cpuBgrScratch = new byte[needed];
+        }
+        byte[] bytes = buf.cpuBgrScratch;
+        buf.cpuResizedMat.data().get(bytes, 0, needed);
 
         float[] chw = buf.cpuChwScratch;
         Arrays.fill(chw, LETTERBOX_PAD_VAL);

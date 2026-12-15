@@ -36,6 +36,22 @@ public class SeizureDetector implements AutoCloseable {
     private final ThreadLocal<FloatBuffer> threadLocalBuffer;
 
     public SeizureDetector() {
+        this(Boolean.getBoolean("tapo.transformer.cuda"));
+    }
+
+    /** Factory allowing explicit CUDA vs CPU EP selection (e.g., for parity tests). */
+    public static SeizureDetector createWithCudaPreference(boolean preferCuda) {
+        return new SeizureDetector(preferCuda);
+    }
+
+    /**
+     * Creates a Seizure Transformer detector. Defaults to single-threaded CPU EP, which runs
+     * faster than CUDA over an eGPU link for the tiny {@code [1, 32, 85]} (~10.8 KB) tensor,
+     * avoids GPU/PCIe contention with YOLO, and saves ~150 MiB VRAM.
+     *
+     * @param preferCuda if {@code true}, attempts CUDA EP first (falling back to CPU EP).
+     */
+    private SeizureDetector(boolean preferCuda) {
         try {
             this.env = OrtEnvironment.getEnvironment();
             byte[] modelBytes;
@@ -51,22 +67,25 @@ public class SeizureDetector implements AutoCloseable {
             OrtSession createdSession = null;
             boolean cudaOk = false;
 
-            // Attempt 1: CUDA EP (handles both missing libs AND "no CUDA-capable device" gracefully)
-            try (OrtSession.SessionOptions cudaOpts = new OrtSession.SessionOptions()) {
-                cudaOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                cudaOpts.addCUDA(0);
-                createdSession = env.createSession(modelBytes, cudaOpts);
-                cudaOk = true;
-                logger.info("SeizureDetector: CUDA Execution Provider initialized successfully.");
-            } catch (Exception cudaEx) {
-                logger.warn("SeizureDetector: CUDA EP unavailable ({}), falling back to CPU.",
-                        compactError(cudaEx));
+            // Optional CUDA EP (only when explicitly requested; CPU EP is faster for [1,32,85] on eGPUs)
+            if (preferCuda) {
+                try (OrtSession.SessionOptions cudaOpts = new OrtSession.SessionOptions()) {
+                    cudaOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                    cudaOpts.addCUDA(0);
+                    createdSession = env.createSession(modelBytes, cudaOpts);
+                    cudaOk = true;
+                    logger.info("SeizureDetector: CUDA Execution Provider initialized successfully.");
+                } catch (Exception cudaEx) {
+                    logger.warn("SeizureDetector: CUDA EP unavailable ({}), falling back to CPU.",
+                            compactError(cudaEx));
+                }
             }
 
-            // Attempt 2: Clean CPU EP fallback
+            // Default: low-overhead single-threaded CPU Execution Provider
             if (createdSession == null) {
                 try (OrtSession.SessionOptions cpuOpts = new OrtSession.SessionOptions()) {
                     cpuOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                    cpuOpts.setIntraOpNumThreads(1);
                     createdSession = env.createSession(modelBytes, cpuOpts);
                     logger.info("SeizureDetector: CPU Execution Provider initialized successfully.");
                 }

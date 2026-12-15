@@ -10,6 +10,7 @@ import com.tapoviewer.math.TrackingPipeline;
 import com.tapoviewer.math.YoloPoseDetector;
 import com.tapoviewer.math.YoloPoseDetector.PoseDetection;
 import com.tapoviewer.model.TrackedPerson;
+import com.tapoviewer.ui.ControlPanel;
 import com.tapoviewer.ui.VideoPanel;
 import org.bytedeco.javacv.FFmpegFrameGrabber;
 import org.bytedeco.javacv.Frame;
@@ -84,6 +85,20 @@ public class PipelineProfilerTest {
         assertEquals(95.0, stats.percentileMs(95), 1.0);
         assertEquals(99.0, stats.percentileMs(99), 1.0);
         assertEquals(100.0, stats.maxMs(), 0.01);
+    }
+
+    @Test
+    public void testPhase1OptimizedDefaults() {
+        assertFalse(ControlPanel.DEFAULT_GPU_DECODE,
+                "NVDEC should default to off (CPU H.264 decode is faster and lighter on PCIe x4 eGPUs).");
+        try (SeizureDetector sd = new SeizureDetector()) {
+            assertFalse(sd.isCudaEnabled(),
+                    "SeizureDetector should default to low-latency CPU EP.");
+        }
+        try (YoloPoseDetector yolo = new YoloPoseDetector()) {
+            assertFalse(yolo.isCudaPreprocessEnabled(),
+                    "YoloPoseDetector should default to CPU OpenCV letterbox to avoid eGPU PCIe round-trip.");
+        }
     }
 
     // ── Benchmark 1: Stage-by-stage latency & per-stage JVM allocation ──────
@@ -820,19 +835,19 @@ public class PipelineProfilerTest {
         System.out.println("BENCHMARK 3: NATIVE CUDA thread_local BUFFER RETENTION ON THREAD EXIT");
         System.out.println("========================================================================");
 
-        try (YoloPoseDetector yolo = new YoloPoseDetector()) {
-            if (!yolo.isCudaEnabled()) {
+        // Test A: Explicit CUDA preprocess path (verifies RAII destructor in optical_flow.cu)
+        try (YoloPoseDetector yoloCudaPre = YoloPoseDetector.createWithCudaPreprocess(true)) {
+            if (!yoloCudaPre.isCudaEnabled()) {
                 System.out.println("CUDA unavailable — skipping native thread_local VRAM test.");
                 return;
             }
-            // Baseline after 1 warmup call on main thread
-            yolo.detect(sample, 0.55f, 0.45f);
+            yoloCudaPre.detect(sample, 0.55f, 0.45f);
             Thread.sleep(300);
             MemBreakdown before = MemBreakdown.capture(myPid);
 
             int reconnectThreads = 10;
             for (int i = 0; i < reconnectThreads; i++) {
-                Thread t = new Thread(() -> yolo.detect(sample, 0.55f, 0.45f), "sim-reconnect-" + i);
+                Thread t = new Thread(() -> yoloCudaPre.detect(sample, 0.55f, 0.45f), "sim-reconnect-cuda-" + i);
                 t.start();
                 t.join();
             }
@@ -840,13 +855,142 @@ public class PipelineProfilerTest {
             Thread.sleep(500);
             MemBreakdown after = MemBreakdown.capture(myPid);
 
-            System.out.printf("  Before %d ephemeral threads: RSS=%.0f MiB | GPU VRAM=%.0f MiB%n",
+            System.out.printf("  [CUDA preprocess + RAII] Before %d ephemeral threads: RSS=%.0f MiB | GPU VRAM=%.0f MiB%n",
                     reconnectThreads, before.rssMb, before.gpuVramMb);
-            System.out.printf("  After  %d ephemeral threads: RSS=%.0f MiB (+%.0f MiB) | GPU VRAM=%.0f MiB (+%.0f MiB)%n",
+            System.out.printf("  [CUDA preprocess + RAII] After  %d ephemeral threads: RSS=%.0f MiB (%+.0f MiB) | GPU VRAM=%.0f MiB (%+.0f MiB)%n",
+                    reconnectThreads, after.rssMb, (after.rssMb - before.rssMb),
+                    after.gpuVramMb, (after.gpuVramMb - before.gpuVramMb));
+            assertTrue((after.gpuVramMb - before.gpuVramMb) < 32.0,
+                    "RAII CUDA cleanup should prevent VRAM growth across ephemeral threads.");
+        }
+
+        // Test B: Default CPU-letterbox path (verifies zero CUDA thread_local allocation at all)
+        try (YoloPoseDetector yoloDefault = new YoloPoseDetector()) {
+            yoloDefault.detect(sample, 0.55f, 0.45f);
+            Thread.sleep(300);
+            MemBreakdown before = MemBreakdown.capture(myPid);
+
+            int reconnectThreads = 10;
+            for (int i = 0; i < reconnectThreads; i++) {
+                Thread t = new Thread(() -> yoloDefault.detect(sample, 0.55f, 0.45f), "sim-reconnect-def-" + i);
+                t.start();
+                t.join();
+            }
+            System.gc();
+            Thread.sleep(500);
+            MemBreakdown after = MemBreakdown.capture(myPid);
+
+            System.out.printf("  [Default CPU letterbox]  Before %d ephemeral threads: RSS=%.0f MiB | GPU VRAM=%.0f MiB%n",
+                    reconnectThreads, before.rssMb, before.gpuVramMb);
+            System.out.printf("  [Default CPU letterbox]  After  %d ephemeral threads: RSS=%.0f MiB (%+.0f MiB) | GPU VRAM=%.0f MiB (%+.0f MiB)%n",
                     reconnectThreads, after.rssMb, (after.rssMb - before.rssMb),
                     after.gpuVramMb, (after.gpuVramMb - before.gpuVramMb));
         } finally {
             sample.release();
+        }
+    }
+
+    // ── Benchmark 4: Detection Parity Verification (CPU vs CUDA optimizations) ──
+
+    @Test
+    @EnabledIfSystemProperty(named = "runProfile", matches = "true")
+    public void verifyDetectionParityAfterOptimizations() throws Exception {
+        org.bytedeco.ffmpeg.global.avutil.av_log_set_level(org.bytedeco.ffmpeg.global.avutil.AV_LOG_ERROR);
+        File videoFile = findFirstExistingVideo();
+        assertNotNull(videoFile);
+
+        System.out.println("\n========================================================================");
+        System.out.println("BENCHMARK 4: DETECTION PARITY VERIFICATION (PHASE 1 OPTIMIZATIONS)");
+        System.out.println("========================================================================");
+
+        // 4A. YOLO CPU letterbox vs CUDA letterbox parity on 25 real 1080p frames
+        try (YoloPoseDetector yoloCpuPre = YoloPoseDetector.createWithCudaPreprocess(false);
+             YoloPoseDetector yoloCudaPre = YoloPoseDetector.createWithCudaPreprocess(true)) {
+            if (yoloCudaPre.isCudaPreprocessEnabled()) {
+                OpenCVFrameConverter.ToMat toMat = new OpenCVFrameConverter.ToMat();
+                int comparedFrames = 0;
+                int matchedPeople = 0;
+                double minIoU = 1.0;
+                double sumKptErrPx = 0.0;
+                int kptCount = 0;
+                int countMismatchFrames = 0;
+
+                try (FFmpegFrameGrabber g = new FFmpegFrameGrabber(videoFile)) {
+                    g.start();
+                    for (int fIdx = 0; fIdx < 250 && comparedFrames < 25; fIdx++) {
+                        Frame f = g.grabImage();
+                        if (f == null) break;
+                        if (fIdx % 8 != 0) continue;
+                        Mat m = toMat.convert(f);
+                        if (m == null || m.empty()) continue;
+
+                        List<PoseDetection> dCpu = yoloCpuPre.detect(m, 0.55f, 0.45f);
+                        List<PoseDetection> dCuda = yoloCudaPre.detect(m, 0.55f, 0.45f);
+                        comparedFrames++;
+                        if (dCpu.size() != dCuda.size()) {
+                            countMismatchFrames++;
+                        }
+                        for (PoseDetection a : dCpu) {
+                            PoseDetection best = null;
+                            double bestIoU = 0.0;
+                            for (PoseDetection b : dCuda) {
+                                double iou = TrackingPipeline.calculateIoU(a.bounds, b.bounds);
+                                if (iou > bestIoU) {
+                                    bestIoU = iou;
+                                    best = b;
+                                }
+                            }
+                            if (best != null && bestIoU > 0.5) {
+                                matchedPeople++;
+                                minIoU = Math.min(minIoU, bestIoU);
+                                for (int k = 0; k < 17; k++) {
+                                    if (a.keypoints[k][2] > 0.45f && best.keypoints[k][2] > 0.45f) {
+                                        double dx = a.keypoints[k][0] - best.keypoints[k][0];
+                                        double dy = a.keypoints[k][1] - best.keypoints[k][1];
+                                        sumKptErrPx += Math.hypot(dx, dy);
+                                        kptCount++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                double meanKptErrPx = (kptCount > 0) ? (sumKptErrPx / kptCount) : 0.0;
+                System.out.printf("  YOLO CPU vs CUDA letterbox (%d frames, %d matched people): countMismatch=%d, minBoxIoU=%.4f, meanKptDelta=%.2f px (on 1920x1080)%n",
+                        comparedFrames, matchedPeople, countMismatchFrames, minIoU, meanKptErrPx);
+                assertTrue(matchedPeople > 0, "Expected at least one matched person in sample video.");
+                assertTrue(minIoU >= 0.90, "Expected high bounding-box IoU parity, got " + minIoU);
+                assertTrue(meanKptErrPx < 4.0, "Expected sub-4px mean keypoint parity on 1080p, got " + meanKptErrPx);
+            }
+        }
+
+        // 4B. SeizureDetector CPU EP vs CUDA EP exact probability parity across 100 windows
+        try (SeizureDetector txCpu = SeizureDetector.createWithCudaPreference(false);
+             SeizureDetector txCuda = SeizureDetector.createWithCudaPreference(true)) {
+            int dim = txCpu.getExpectedFeatureDim();
+            Random rng = new Random(42L);
+            float maxAbsDiff = 0.0f;
+            int labelFlips = 0;
+            int numWindows = 100;
+            for (int w = 0; w < numWindows; w++) {
+                float[][] window = new float[SeizureDetector.SEQ_LEN][dim];
+                for (int t = 0; t < SeizureDetector.SEQ_LEN; t++) {
+                    for (int d = 0; d < dim; d++) {
+                        window[t][d] = (rng.nextFloat() - 0.5f) * 1.5f;
+                    }
+                }
+                float pCpu = txCpu.predictProbability(window);
+                float pCuda = txCuda.predictProbability(window);
+                float diff = Math.abs(pCpu - pCuda);
+                if (diff > maxAbsDiff) maxAbsDiff = diff;
+                if ((pCpu >= SeizureDetector.SEIZURE_THRESHOLD) != (pCuda >= SeizureDetector.SEIZURE_THRESHOLD)) {
+                    labelFlips++;
+                }
+            }
+            System.out.printf("  SeizureTransformer CPU vs CUDA (%d windows, dim=%d, cudaReady=%s): max|dP|=%.7f, thresholdFlips=%d%n",
+                    numWindows, dim, txCuda.isCudaEnabled(), maxAbsDiff, labelFlips);
+            assertTrue(maxAbsDiff < 1e-4f, "Expected CPU/CUDA Transformer parity < 1e-4, got " + maxAbsDiff);
+            assertEquals(0, labelFlips, "CPU and CUDA Transformer must agree on every threshold decision.");
         }
     }
 

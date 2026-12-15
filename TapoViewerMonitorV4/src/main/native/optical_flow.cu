@@ -118,6 +118,66 @@ __global__ void bgr_letterbox_to_chw_kernel(
 /* ========================================================================
  * Legacy helpers (kept for CudaBridge backward-compat)
  * ======================================================================== */
+/* ========================================================================
+ * RAII thread_local CUDA buffer managers (prevent VRAM & pinned RAM leaks
+ * when camera worker threads exit on reconnect / stream restart).
+ * ======================================================================== */
+namespace {
+
+struct MotionThreadContext {
+    cudaStream_t   stream            = nullptr;
+    unsigned char* d_prev            = nullptr;
+    unsigned char* d_curr            = nullptr;
+    Npp64f*        d_normDiff        = nullptr;
+    Npp64f*        h_result          = nullptr;
+    Npp8u*         d_scratch         = nullptr;
+    unsigned char* h_prev_pin        = nullptr;
+    unsigned char* h_curr_pin        = nullptr;
+    size_t         cached_capacity   = 0;
+    int            cached_scratch_cap = 0;
+
+    ~MotionThreadContext() {
+        if (stream) {
+            cudaStreamSynchronize(stream);
+        }
+        if (h_prev_pin)  cudaFreeHost(h_prev_pin);
+        if (h_curr_pin)  cudaFreeHost(h_curr_pin);
+        if (h_result)    cudaFreeHost(h_result);
+        if (d_prev)      cudaFree(d_prev);
+        if (d_curr)      cudaFree(d_curr);
+        if (d_normDiff)  cudaFree(d_normDiff);
+        if (d_scratch)   cudaFree(d_scratch);
+        if (stream)      cudaStreamDestroy(stream);
+        // Clear any cudaErrorCudartUnloading during JVM process teardown
+        (void)cudaGetLastError();
+    }
+};
+
+struct YoloPreprocThreadContext {
+    cudaStream_t   stream         = nullptr;
+    unsigned char* d_bgr_src      = nullptr;
+    unsigned char* h_bgr_pin      = nullptr;
+    size_t         cached_src_cap = 0;
+    float*         d_chw_f32      = nullptr;
+    float*         h_chw_pin      = nullptr;
+    bool           fixed_ready    = false;
+
+    ~YoloPreprocThreadContext() {
+        if (stream) {
+            cudaStreamSynchronize(stream);
+        }
+        if (h_bgr_pin) cudaFreeHost(h_bgr_pin);
+        if (h_chw_pin) cudaFreeHost(h_chw_pin);
+        if (d_bgr_src) cudaFree(d_bgr_src);
+        if (d_chw_f32) cudaFree(d_chw_f32);
+        if (stream)    cudaStreamDestroy(stream);
+        // Clear any cudaErrorCudartUnloading during JVM process teardown
+        (void)cudaGetLastError();
+    }
+};
+
+} /* anonymous namespace */
+
 extern "C" {
 
 void* cuda_malloc(size_t size) {
@@ -162,88 +222,79 @@ float calculate_motion_magnitude(const unsigned char* prev_host,
     size_t size = (size_t)width * (size_t)height;
     if (width <= 0 || height <= 0 || size == 0) return 0.0f;
 
-    thread_local static cudaStream_t stream        = nullptr;
-    thread_local static unsigned char* d_prev      = nullptr;
-    thread_local static unsigned char* d_curr      = nullptr;
-    thread_local static Npp64f*        d_normDiff  = nullptr;
-    thread_local static Npp64f*        h_result    = nullptr;
-    thread_local static Npp8u*         d_scratch   = nullptr;
-    thread_local static unsigned char* h_prev_pin  = nullptr;
-    thread_local static unsigned char* h_curr_pin  = nullptr;
-    thread_local static size_t cached_capacity     = 0;
-    thread_local static int cached_scratch_cap     = 0;
+    thread_local MotionThreadContext ctx;
 
-    if (!stream) {
-        CUDA_CHECK(cudaStreamCreate(&stream));
-        if (!stream) return 0.0f;
-        CUDA_CHECK(cudaMallocHost((void**)&h_result, sizeof(Npp64f)));
-        CUDA_CHECK(cudaMalloc((void**)&d_normDiff, sizeof(Npp64f)));
-        if (!h_result || !d_normDiff) return 0.0f;
+    if (!ctx.stream) {
+        CUDA_CHECK(cudaStreamCreate(&ctx.stream));
+        if (!ctx.stream) return 0.0f;
+        CUDA_CHECK(cudaMallocHost((void**)&ctx.h_result, sizeof(Npp64f)));
+        CUDA_CHECK(cudaMalloc((void**)&ctx.d_normDiff, sizeof(Npp64f)));
+        if (!ctx.h_result || !ctx.d_normDiff) return 0.0f;
     }
 
     NppStreamContext nppCtx;
     NPP_CHECK(nppGetStreamContext(&nppCtx));
-    nppCtx.hStream = stream;
+    nppCtx.hStream = ctx.stream;
 
     /* Grow-only allocation (with 25% headroom) prevents per-frame realloc on bbox jitter */
-    if (size > cached_capacity) {
+    if (size > ctx.cached_capacity) {
         size_t alloc_cap = size + (size >> 2) + 4096;
-        if (h_prev_pin) { cudaFreeHost(h_prev_pin); h_prev_pin = nullptr; }
-        if (h_curr_pin) { cudaFreeHost(h_curr_pin); h_curr_pin = nullptr; }
-        if (d_prev)     { cudaFree(d_prev);          d_prev     = nullptr; }
-        if (d_curr)     { cudaFree(d_curr);          d_curr     = nullptr; }
+        if (ctx.h_prev_pin) { cudaFreeHost(ctx.h_prev_pin); ctx.h_prev_pin = nullptr; }
+        if (ctx.h_curr_pin) { cudaFreeHost(ctx.h_curr_pin); ctx.h_curr_pin = nullptr; }
+        if (ctx.d_prev)     { cudaFree(ctx.d_prev);          ctx.d_prev     = nullptr; }
+        if (ctx.d_curr)     { cudaFree(ctx.d_curr);          ctx.d_curr     = nullptr; }
 
-        CUDA_CHECK(cudaMallocHost((void**)&h_prev_pin, alloc_cap));
-        CUDA_CHECK(cudaMallocHost((void**)&h_curr_pin, alloc_cap));
-        CUDA_CHECK(cudaMalloc((void**)&d_prev, alloc_cap));
-        CUDA_CHECK(cudaMalloc((void**)&d_curr, alloc_cap));
+        CUDA_CHECK(cudaMallocHost((void**)&ctx.h_prev_pin, alloc_cap));
+        CUDA_CHECK(cudaMallocHost((void**)&ctx.h_curr_pin, alloc_cap));
+        CUDA_CHECK(cudaMalloc((void**)&ctx.d_prev, alloc_cap));
+        CUDA_CHECK(cudaMalloc((void**)&ctx.d_curr, alloc_cap));
 
-        if (!h_prev_pin || !h_curr_pin || !d_prev || !d_curr) {
-            cached_capacity = 0;
+        if (!ctx.h_prev_pin || !ctx.h_curr_pin || !ctx.d_prev || !ctx.d_curr) {
+            ctx.cached_capacity = 0;
             fprintf(stderr, "[CUDA ERROR] Failed to allocate buffers in %s\n", __FUNCTION__);
             return 0.0f;
         }
-        cached_capacity = alloc_cap;
+        ctx.cached_capacity = alloc_cap;
     }
 
     /* Grow-only NPP scratch buffer */
     int scratchBytes = 0;
     NppiSize roi = {width, height};
     NPP_CHECK(nppiNormDiffL1GetBufferHostSize_8u_C1R_Ctx(roi, &scratchBytes, nppCtx));
-    if (scratchBytes > cached_scratch_cap) {
+    if (scratchBytes > ctx.cached_scratch_cap) {
         int newScratch = scratchBytes + (scratchBytes >> 2) + 256;
-        if (d_scratch) { cudaFree(d_scratch); d_scratch = nullptr; }
-        CUDA_CHECK(cudaMalloc((void**)&d_scratch, newScratch));
-        if (!d_scratch) {
-            cached_scratch_cap = 0;
+        if (ctx.d_scratch) { cudaFree(ctx.d_scratch); ctx.d_scratch = nullptr; }
+        CUDA_CHECK(cudaMalloc((void**)&ctx.d_scratch, newScratch));
+        if (!ctx.d_scratch) {
+            ctx.cached_scratch_cap = 0;
             fprintf(stderr, "[CUDA ERROR] Failed to allocate scratch in %s\n", __FUNCTION__);
             return 0.0f;
         }
-        cached_scratch_cap = newScratch;
+        ctx.cached_scratch_cap = newScratch;
     }
 
-    memcpy(h_prev_pin, prev_host, size);
-    memcpy(h_curr_pin, curr_host, size);
+    memcpy(ctx.h_prev_pin, prev_host, size);
+    memcpy(ctx.h_curr_pin, curr_host, size);
 
-    CUDA_CHECK(cudaMemcpyAsync(d_prev, h_prev_pin, size, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_curr, h_curr_pin, size, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ctx.d_prev, ctx.h_prev_pin, size, cudaMemcpyHostToDevice, ctx.stream));
+    CUDA_CHECK(cudaMemcpyAsync(ctx.d_curr, ctx.h_curr_pin, size, cudaMemcpyHostToDevice, ctx.stream));
 
     NPP_CHECK(nppiNormDiff_L1_8u_C1R_Ctx(
-        (const Npp8u*)d_prev, width,
-        (const Npp8u*)d_curr, width,
-        roi, d_normDiff, d_scratch, nppCtx));
+        (const Npp8u*)ctx.d_prev, width,
+        (const Npp8u*)ctx.d_curr, width,
+        roi, ctx.d_normDiff, ctx.d_scratch, nppCtx));
 
-    CUDA_CHECK(cudaMemcpyAsync(h_result, d_normDiff, sizeof(Npp64f),
-                    cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ctx.h_result, ctx.d_normDiff, sizeof(Npp64f),
+                    cudaMemcpyDeviceToHost, ctx.stream));
 
-    cudaError_t syncErr = cudaStreamSynchronize(stream);
+    cudaError_t syncErr = cudaStreamSynchronize(ctx.stream);
     if (syncErr != cudaSuccess) {
         fprintf(stderr, "[CUDA ERROR] cudaStreamSynchronize failed in %s: %s\n",
                 __FUNCTION__, cudaGetErrorString(syncErr));
         return 0.0f;
     }
 
-    return (float)(*h_result / (double)size);
+    return (float)(*ctx.h_result / (double)size);
 }
 
 /* ========================================================================
@@ -261,58 +312,52 @@ void preprocess_frame_for_yolo(const unsigned char* bgr_host,
 
     if (src_w <= 0 || src_h <= 0 || !bgr_host || !out_chw_host) return;
 
-    thread_local static cudaStream_t   stream          = nullptr;
-    thread_local static unsigned char* d_bgr_src       = nullptr;
-    thread_local static unsigned char* h_bgr_pin       = nullptr;
-    thread_local static size_t         cached_src_cap  = 0;
-    thread_local static float*         d_chw_f32       = nullptr;
-    thread_local static float*         h_chw_pin       = nullptr;
-    thread_local static bool           fixed_ready     = false;
+    thread_local YoloPreprocThreadContext ctx;
 
-    if (!stream) {
-        CUDA_CHECK(cudaStreamCreate(&stream));
-        if (!stream) return;
+    if (!ctx.stream) {
+        CUDA_CHECK(cudaStreamCreate(&ctx.stream));
+        if (!ctx.stream) return;
     }
 
-    if (!fixed_ready) {
-        CUDA_CHECK(cudaMalloc((void**)&d_chw_f32, OUT_BYTES));
-        CUDA_CHECK(cudaMallocHost((void**)&h_chw_pin, OUT_BYTES));
-        if (!d_chw_f32 || !h_chw_pin) {
+    if (!ctx.fixed_ready) {
+        CUDA_CHECK(cudaMalloc((void**)&ctx.d_chw_f32, OUT_BYTES));
+        CUDA_CHECK(cudaMallocHost((void**)&ctx.h_chw_pin, OUT_BYTES));
+        if (!ctx.d_chw_f32 || !ctx.h_chw_pin) {
             fprintf(stderr, "[CUDA ERROR] Failed to allocate fixed YOLO buffers\n");
             return;
         }
-        fixed_ready = true;
+        ctx.fixed_ready = true;
     }
 
     size_t row_bytes = (size_t)src_w * DST_C;
     size_t input_sz  = row_bytes * (size_t)src_h;
-    if (input_sz > cached_src_cap) {
-        if (d_bgr_src) { cudaFree(d_bgr_src);     d_bgr_src = nullptr; }
-        if (h_bgr_pin) { cudaFreeHost(h_bgr_pin); h_bgr_pin = nullptr; }
-        CUDA_CHECK(cudaMalloc((void**)&d_bgr_src, input_sz));
-        CUDA_CHECK(cudaMallocHost((void**)&h_bgr_pin, input_sz));
-        if (!d_bgr_src || !h_bgr_pin) {
-            cached_src_cap = 0;
+    if (input_sz > ctx.cached_src_cap) {
+        if (ctx.d_bgr_src) { cudaFree(ctx.d_bgr_src);     ctx.d_bgr_src = nullptr; }
+        if (ctx.h_bgr_pin) { cudaFreeHost(ctx.h_bgr_pin); ctx.h_bgr_pin = nullptr; }
+        CUDA_CHECK(cudaMalloc((void**)&ctx.d_bgr_src, input_sz));
+        CUDA_CHECK(cudaMallocHost((void**)&ctx.h_bgr_pin, input_sz));
+        if (!ctx.d_bgr_src || !ctx.h_bgr_pin) {
+            ctx.cached_src_cap = 0;
             fprintf(stderr, "[CUDA ERROR] Failed to allocate input buffer of size %zu\n", input_sz);
             return;
         }
-        cached_src_cap = input_sz;
+        ctx.cached_src_cap = input_sz;
     }
 
     /* 1. Pack rows into pinned host staging buffer (handles OpenCV row padding) */
     if ((size_t)src_step == row_bytes) {
-        memcpy(h_bgr_pin, bgr_host, input_sz);
+        memcpy(ctx.h_bgr_pin, bgr_host, input_sz);
     } else {
         for (int r = 0; r < src_h; r++) {
-            memcpy(h_bgr_pin + (size_t)r * row_bytes,
+            memcpy(ctx.h_bgr_pin + (size_t)r * row_bytes,
                    bgr_host + (size_t)r * (size_t)src_step,
                    row_bytes);
         }
     }
 
     /* 2. True DMA async H→D transfer */
-    CUDA_CHECK(cudaMemcpyAsync(d_bgr_src, h_bgr_pin, input_sz,
-                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ctx.d_bgr_src, ctx.h_bgr_pin, input_sz,
+                               cudaMemcpyHostToDevice, ctx.stream));
 
     /* 3. Compute exact aspect-preserving letterbox geometry (matches YoloPoseDetector.java) */
     float scale_x = (float)DST_W / (float)src_w;
@@ -329,24 +374,24 @@ void preprocess_frame_for_yolo(const unsigned char* bgr_host,
     /* 4. Single fused kernel: Bilinear Letterbox + BGR→RGB + /255 + HWC→CHW */
     dim3 block(16, 16);
     dim3 grid((DST_W + block.x - 1) / block.x, (DST_H + block.y - 1) / block.y);
-    bgr_letterbox_to_chw_kernel<<<grid, block, 0, stream>>>(
-        d_bgr_src, src_w, src_h,
-        d_chw_f32, DST_W, DST_H,
+    bgr_letterbox_to_chw_kernel<<<grid, block, 0, ctx.stream>>>(
+        ctx.d_bgr_src, src_w, src_h,
+        ctx.d_chw_f32, DST_W, DST_H,
         pad_x, pad_y, new_w, new_h, inv_scale);
     CUDA_CHECK(cudaGetLastError());
 
     /* 5. True DMA async D→H into pinned host buffer, then fast CPU copy to caller */
-    CUDA_CHECK(cudaMemcpyAsync(h_chw_pin, d_chw_f32, OUT_BYTES,
-                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ctx.h_chw_pin, ctx.d_chw_f32, OUT_BYTES,
+                               cudaMemcpyDeviceToHost, ctx.stream));
 
-    cudaError_t syncErr = cudaStreamSynchronize(stream);
+    cudaError_t syncErr = cudaStreamSynchronize(ctx.stream);
     if (syncErr != cudaSuccess) {
         fprintf(stderr, "[CUDA ERROR] cudaStreamSynchronize failed in %s: %s\n",
                 __FUNCTION__, cudaGetErrorString(syncErr));
         return;
     }
 
-    memcpy(out_chw_host, h_chw_pin, OUT_BYTES);
+    memcpy(out_chw_host, ctx.h_chw_pin, OUT_BYTES);
 }
 
 } /* extern "C" */

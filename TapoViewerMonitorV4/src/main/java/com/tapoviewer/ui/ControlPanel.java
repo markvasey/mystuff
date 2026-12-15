@@ -38,8 +38,10 @@ public class ControlPanel extends JPanel {
 
     private final JTextField userField = new JTextField("", 10);
     private final JPasswordField passField = new JPasswordField("", 10);
+    public static final boolean DEFAULT_GPU_DECODE = false;
+
     private final JCheckBox lowResCheck = new JCheckBox("Low Res (stream2)", false);
-    private final JCheckBox gpuDecodeCheck = new JCheckBox("GPU Decode (NVDEC)", false);
+    private final JCheckBox gpuDecodeCheck = new JCheckBox("GPU Decode (NVDEC)", DEFAULT_GPU_DECODE);
     private final JButton connectBtn = new JButton("Waiting for AI...");
 
     private final JButton upBtn = new JButton("▲");
@@ -91,10 +93,10 @@ public class ControlPanel extends JPanel {
         setupCombos();
 
         boolean gpuPresent = isNvidiaGpuPresent();
-        gpuDecodeCheck.setSelected(gpuPresent);
+        gpuDecodeCheck.setSelected(DEFAULT_GPU_DECODE);
         gpuDecodeCheck.setEnabled(gpuPresent);
         gpuDecodeCheck.setToolTipText(gpuPresent
-                ? "Hardware-accelerated video decoding via NVIDIA NVDEC (auto-falls back to CPU if unsupported)."
+                ? "Hardware H.264 decoding via NVIDIA NVDEC (off by default: CPU decode is faster and uses far less RAM/VRAM on PCIe x4 eGPUs)."
                 : "NVIDIA GPU not detected. Software CPU decoding will be used.");
 
         videoGridPanel.setSnapshotListener(historyPanel::addSnapshot);

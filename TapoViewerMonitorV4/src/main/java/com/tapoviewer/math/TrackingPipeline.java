@@ -18,7 +18,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import static org.bytedeco.opencv.global.opencv_core.absdiff;
 import static org.bytedeco.opencv.global.opencv_core.mean;
 import static org.bytedeco.opencv.global.opencv_imgproc.COLOR_BGR2GRAY;
-import static org.bytedeco.opencv.global.opencv_imgproc.INTER_AREA;
+import static org.bytedeco.opencv.global.opencv_imgproc.INTER_LINEAR;
 import static org.bytedeco.opencv.global.opencv_imgproc.cvtColor;
 import static org.bytedeco.opencv.global.opencv_imgproc.resize;
 
@@ -503,7 +503,7 @@ public class TrackingPipeline {
         Mat resized = new Mat();
         Mat gray = new Mat();
         try {
-            resize(fullMat, resized, new Size(DIFF_GRID_W, DIFF_GRID_H), 0, 0, INTER_AREA);
+            resize(fullMat, resized, new Size(DIFF_GRID_W, DIFF_GRID_H), 0, 0, INTER_LINEAR);
             if (resized.channels() > 1) {
                 cvtColor(resized, gray, COLOR_BGR2GRAY);
             } else {
