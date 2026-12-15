@@ -32,9 +32,10 @@ lib/
 # Training video datasets — large binary files, not for version control
 TestVideos/
 
-# Local runtime alert snapshots & per-camera ROI/dead-zone config (private)
+# Local runtime alert snapshots & per-camera ROI/dead-zone/app config (private)
 alerts/
 camera_zones.json
+app_config.json
 
 # ── IDE / OS ─────────────────────────────────────────────────────────────────
 .idea/

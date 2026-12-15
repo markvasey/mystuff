@@ -39,6 +39,8 @@ public class TrackingPipeline {
     private final boolean frameSkipping;
     private volatile boolean useCudaMotion = true;
     private volatile TrackedPerson.TransformerMode transformerMode = TrackedPerson.TransformerMode.CORROBORATE;
+    private volatile double warningDelaySec = TrackedPerson.DEFAULT_WARNING_DELAY_SEC;
+    private volatile double confirmAfterWarningSec = TrackedPerson.DEFAULT_CONFIRM_AFTER_WARNING_SEC;
     private final List<TrackedPerson> trackedPeople = new ArrayList<>();
     private final List<Rectangle2D.Double> exclusionZones = new CopyOnWriteArrayList<>();
     private volatile Rectangle2D.Double monitoringRoi = null;
@@ -66,6 +68,17 @@ public class TrackingPipeline {
     public TrackedPerson.TransformerMode getTransformerMode() {
         return transformerMode;
     }
+
+    public void setEscalationDelays(double warningDelaySec, double confirmAfterWarningSec) {
+        this.warningDelaySec = Math.max(0.0, warningDelaySec);
+        this.confirmAfterWarningSec = Math.max(0.0, confirmAfterWarningSec);
+        for (TrackedPerson p : trackedPeople) {
+            p.setEscalationDelays(this.warningDelaySec, this.confirmAfterWarningSec);
+        }
+    }
+
+    public double getWarningDelaySec() { return warningDelaySec; }
+    public double getConfirmAfterWarningSec() { return confirmAfterWarningSec; }
 
     public void setMonitoringRoi(Rectangle2D.Double roi) {
         this.monitoringRoi = roi;
@@ -99,10 +112,14 @@ public class TrackingPipeline {
         int frameH = fullMat.rows();
 
         double measuredFps = Double.NaN;
+        double frameDtSec = 1.0 / (frameSkipping ? 10.0 : 20.0);
         if (timestampNs > 0 && lastFrameTimestampNs > 0 && timestampNs > lastFrameTimestampNs) {
             double dtSec = (timestampNs - lastFrameTimestampNs) / 1_000_000_000.0;
             if (dtSec > 0.01 && dtSec < 1.0) {
                 measuredFps = 1.0 / dtSec;
+            }
+            if (dtSec > 0.005 && dtSec < 2.0) {
+                frameDtSec = Math.min(0.50, dtSec);
             }
         }
         if (timestampNs > 0) {
@@ -134,6 +151,8 @@ public class TrackingPipeline {
             } else {
                 bestMatch = new TrackedPerson(det.bounds, frameSkipping);
                 bestMatch.setTransformerMode(transformerMode);
+                bestMatch.setExternalEscalationClock(true);
+                bestMatch.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
                 matchedPeople.add(bestMatch);
             }
 
@@ -170,6 +189,8 @@ public class TrackingPipeline {
         try {
             for (TrackedPerson p : trackedPeople) {
                 p.setTransformerMode(transformerMode);
+                p.setExternalEscalationClock(true);
+                p.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
                 if (Double.isFinite(measuredFps)) {
                     p.updateEffectiveFps(measuredFps);
                 }
@@ -350,6 +371,9 @@ public class TrackingPipeline {
                 float rawProb = seizureDetector.predictProbability(window);
                 p.updateTransformerProbability(rawProb);
             }
+
+            // 3D. Advance FPS-independent leaky-bucket escalation timer (Green -> Yellow -> Red)
+            p.advanceEscalation(frameDtSec);
 
                 if (!p.isLikelyStaticObject()) {
                     visiblePeople.add(p);

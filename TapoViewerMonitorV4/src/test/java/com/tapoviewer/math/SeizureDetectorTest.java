@@ -328,6 +328,7 @@ public class SeizureDetectorTest {
     public void testTransformerTemporalSmoothingSuppressesSingleSpike() {
         TrackedPerson person = new TrackedPerson(new Rectangle(0, 0, 200, 100));
         person.setTransformerMode(TrackedPerson.TransformerMode.INDEPENDENT);
+        person.setEscalationDelays(0.0, 0.0); // Test EMA/hysteresis layer directly
         // Seed calm baseline
         person.updateTransformerProbability(0.10f);
         person.updateTransformerProbability(0.10f);
@@ -349,6 +350,7 @@ public class SeizureDetectorTest {
     @Test
     public void testCorroboratedDualEngineFusionElevatesWarningsToConfirmed() {
         TrackedPerson person = new TrackedPerson(new Rectangle(0, 0, 200, 100), true);
+        person.setEscalationDelays(0.0, 0.0); // Test dual-engine fusion layer directly
         // Prime Transformer into warning zone (~0.60, below standalone 0.72 confirm threshold)
         for (int i = 0; i < 5; i++) {
             person.updateTransformerProbability(0.60f);

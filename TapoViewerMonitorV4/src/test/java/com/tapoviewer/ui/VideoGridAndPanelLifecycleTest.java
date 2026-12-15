@@ -307,6 +307,7 @@ public class VideoGridAndPanelLifecycleTest {
             CopyOnWriteArrayList<TrackedPerson> people = (CopyOnWriteArrayList<TrackedPerson>) renderListField.get(panel);
             TrackedPerson confirmedPerson = new TrackedPerson(new Rectangle(40, 30, 100, 120), true);
             confirmedPerson.setTransformerMode(TrackedPerson.TransformerMode.INDEPENDENT);
+            confirmedPerson.setEscalationDelays(0.0, 0.0);
             for (int i = 0; i < 10; i++) {
                 confirmedPerson.updateTransformerProbability(0.95f);
             }

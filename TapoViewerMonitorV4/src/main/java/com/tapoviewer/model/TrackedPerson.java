@@ -69,6 +69,24 @@ public class TrackedPerson {
     private static final int TX_FAST_CONFIRM_CONSECUTIVE = 2;
     private static final int VIGOROUS_TORSO_CLEAR_CONSECUTIVE = 2;
 
+    // ── Time-Based Leaky-Bucket Escalation (Green → Yellow → Red) ─────────────
+    /** Default sustained duration (seconds) before escalating Green → Yellow Warning. */
+    public static final int DEFAULT_WARNING_DELAY_SEC = 5;
+    /** Default sustained duration (seconds) in Yellow Warning before escalating Yellow → Red Alarm. */
+    public static final int DEFAULT_CONFIRM_AFTER_WARNING_SEC = 20;
+    private static final double ESCALATION_DECAY_PER_SEC = 0.50;
+    private static final double ESCALATION_CALM_DECAY_PER_SEC = 1.50;
+    private static final double ESCALATION_OVERSHOOT_SEC = 3.0;
+    private static final double WARNING_HYSTERESIS_SEC = 1.5;
+    private static final double CONFIRM_HYSTERESIS_SEC = 3.0;
+
+    private double warningDelaySec = DEFAULT_WARNING_DELAY_SEC;
+    private double confirmAfterWarningSec = DEFAULT_CONFIRM_AFTER_WARNING_SEC;
+    private double escalationSeconds = 0.0;
+    private boolean escalatedWarning = false;
+    private boolean escalatedConfirmed = false;
+    private boolean externalEscalationClock = false;
+
     private TransformerMode transformerMode = TransformerMode.CORROBORATE;
     private boolean transformerSeizure = false;
     private boolean transformerWarning = false;
@@ -184,6 +202,38 @@ public class TrackedPerson {
 
     public TransformerMode getTransformerMode() {
         return transformerMode;
+    }
+
+    /** Configures Green→Yellow warning delay and Yellow→Red confirmation delay in seconds. */
+    public void setEscalationDelays(double warningDelaySec, double confirmAfterWarningSec) {
+        this.warningDelaySec = Math.max(0.0, Double.isFinite(warningDelaySec) ? warningDelaySec : DEFAULT_WARNING_DELAY_SEC);
+        this.confirmAfterWarningSec = Math.max(0.0, Double.isFinite(confirmAfterWarningSec) ? confirmAfterWarningSec : DEFAULT_CONFIRM_AFTER_WARNING_SEC);
+    }
+
+    public double getWarningDelaySec() { return warningDelaySec; }
+    public double getConfirmAfterWarningSec() { return confirmAfterWarningSec; }
+    public double getTotalConfirmDelaySec() { return warningDelaySec + confirmAfterWarningSec; }
+    public double getEscalationSeconds() { return escalationSeconds; }
+
+    /** Seconds spent in the Yellow Warning stage (0..confirmAfterWarningSec). */
+    public double getWarningElapsedSeconds() {
+        return Math.max(0.0, escalationSeconds - warningDelaySec);
+    }
+
+    /** Progress fraction (0.0..1.0) from Yellow Warning to Red Confirmed Alarm. */
+    public double getWarningProgressFraction() {
+        if (confirmAfterWarningSec <= 0.0) {
+            return escalatedConfirmed ? 1.0 : 0.0;
+        }
+        return Math.max(0.0, Math.min(1.0, getWarningElapsedSeconds() / confirmAfterWarningSec));
+    }
+
+    /**
+     * When {@code true}, {@link com.tapoviewer.math.TrackingPipeline} advances the escalation
+     * clock once per frame using real frame timestamps after both FFT and Transformer run.
+     */
+    public void setExternalEscalationClock(boolean external) {
+        this.externalEscalationClock = external;
     }
 
     public void setUprightSeatedCalm(boolean uprightSeatedCalm) {
@@ -479,6 +529,9 @@ public class TrackedPerson {
             int lastIdx = (sparklineHead - 1 + SPARKLINE_CAPACITY) % SPARKLINE_CAPACITY;
             txProbSparkline[lastIdx] = this.transformerSeizureProb;
         }
+        if (!externalEscalationClock && motionHistory.isEmpty()) {
+            advanceEscalation(1.0 / Math.max(1.0, effectiveFps));
+        }
     }
 
     /** Direct setter retained for unit-test compatibility. */
@@ -535,6 +588,9 @@ public class TrackedPerson {
         if (sparklineCount < SPARKLINE_CAPACITY) sparklineCount++;
 
         analyzeSeizure();
+        if (!externalEscalationClock) {
+            advanceEscalation(1.0 / Math.max(1.0, effectiveFps));
+        }
     }
 
     public double getLastMotionValue() {
@@ -751,29 +807,94 @@ public class TrackedPerson {
                 && peakAmplitude < SEATED_OVERRIDE_MIN_AMP;
     }
 
+    /**
+     * Advances the FPS-independent leaky-bucket escalation timer by {@code dtSec}.
+     * <ul>
+     *   <li>Climbs at {@code +1.0 s/s} while seizure evidence is active.</li>
+     *   <li>Decays slowly at {@code -0.5 s/s} during brief pauses/occlusions (so real tonic-clonic
+     *       pauses do not reset progress), or {@code -1.5 s/s} when calm/seated/stationary.</li>
+     *   <li>Escalates Green → Yellow at {@code warningDelaySec} (default 5 s) and
+     *       Yellow → Red at {@code warningDelaySec + confirmAfterWarningSec} (default 25 s total).</li>
+     * </ul>
+     */
+    public void advanceEscalation(double dtSec) {
+        if (!Double.isFinite(dtSec) || dtSec <= 0.0) return;
+        double dt = Math.max(0.005, Math.min(0.50, dtSec));
+
+        boolean calmSeatedSuppressed = isVisuallyStationary()
+                || (uprightSeatedCalm && !(peakAmplitude >= SEATED_OVERRIDE_MIN_AMP && activeLimbsCount >= 2));
+
+        boolean fftClonicEvidence = !calmSeatedSuppressed
+                && (consecutiveSeizureFrames >= 2 || seizureConfirmed)
+                && !isFftVetoedByTransformer();
+        boolean fftTonicOnlyEvidence = !calmSeatedSuppressed && tonicWarning && !fftClonicEvidence;
+        boolean txStrongEvidence = !calmSeatedSuppressed
+                && transformerMode != TransformerMode.OFF
+                && transformerSeizure;
+        boolean txCorroboratedEvidence = !calmSeatedSuppressed
+                && transformerMode != TransformerMode.OFF
+                && seizureWarning && transformerWarning;
+        boolean txModerateEvidence = !calmSeatedSuppressed
+                && transformerMode == TransformerMode.INDEPENDENT
+                && transformerWarning;
+
+        boolean confirmCapableEvidence = fftClonicEvidence || txStrongEvidence
+                || txCorroboratedEvidence || txModerateEvidence;
+        boolean anyWarningEvidence = confirmCapableEvidence || fftTonicOnlyEvidence;
+
+        double totalConfirmSec = warningDelaySec + confirmAfterWarningSec;
+        double maxCap = totalConfirmSec + ESCALATION_OVERSHOOT_SEC;
+
+        if (confirmCapableEvidence) {
+            escalationSeconds = Math.min(maxCap, escalationSeconds + dt);
+        } else if (fftTonicOnlyEvidence) {
+            // Tonic-only FFT can enter Yellow Warning after warningDelaySec, but does not escalate to Red alone
+            double tonicCap = (confirmAfterWarningSec > 0.0)
+                    ? Math.max(warningDelaySec + 0.5, totalConfirmSec - 1.0)
+                    : warningDelaySec;
+            if (escalationSeconds < tonicCap) {
+                escalationSeconds = Math.min(tonicCap, escalationSeconds + dt);
+            } else {
+                escalationSeconds = Math.max(tonicCap, escalationSeconds - ESCALATION_DECAY_PER_SEC * dt);
+            }
+        } else {
+            double decayRate = calmSeatedSuppressed ? ESCALATION_CALM_DECAY_PER_SEC : ESCALATION_DECAY_PER_SEC;
+            escalationSeconds = Math.max(0.0, escalationSeconds - decayRate * dt);
+        }
+
+        // Update Yellow Warning state with hysteresis
+        if (warningDelaySec <= 0.0) {
+            escalatedWarning = anyWarningEvidence;
+        } else if (!escalatedWarning) {
+            escalatedWarning = anyWarningEvidence && (escalationSeconds >= warningDelaySec);
+        } else {
+            double clearWarnAt = Math.max(0.0, warningDelaySec - WARNING_HYSTERESIS_SEC);
+            escalatedWarning = (escalationSeconds >= clearWarnAt) && !calmSeatedSuppressed;
+        }
+
+        // Update Red Confirmed Alarm state with hysteresis
+        if (totalConfirmSec <= 0.0) {
+            escalatedConfirmed = confirmCapableEvidence;
+        } else if (!escalatedConfirmed) {
+            escalatedConfirmed = confirmCapableEvidence && (escalationSeconds >= totalConfirmSec);
+        } else {
+            double clearConfAt = Math.max(warningDelaySec, totalConfirmSec - CONFIRM_HYSTERESIS_SEC);
+            escalatedConfirmed = (escalationSeconds >= clearConfAt) && !calmSeatedSuppressed;
+        }
+    }
+
     // ── Dual-Engine Fusion Predicates ─────────────────────────────────────────
 
     public boolean isSeizureConfirmed() {
         if (directTransformerOverride) return true;
-        if (seizureConfirmed && !isFftVetoedByTransformer()) return true;
-        if (transformerMode == TransformerMode.OFF) return false;
-        if (transformerMode == TransformerMode.INDEPENDENT) {
-            return transformerSeizure || (seizureWarning && transformerWarning);
-        }
-        // CORROBORATE mode (default): Transformer elevates FFT Warning to Confirmed faster,
-        // without firing standalone false alarms on calm seated/desk footage.
-        return seizureWarning && transformerWarning;
+        return escalatedConfirmed;
     }
 
     public boolean isSeizureDetected() { return isSeizureConfirmed(); }
 
     public boolean isSeizureWarning() {
-        if (seizureWarning) return true;
         if (directTransformerOverride) return true;
-        if (transformerMode == TransformerMode.INDEPENDENT) {
-            return transformerWarning || transformerSeizure;
-        }
-        return false;
+        return escalatedWarning || escalatedConfirmed;
     }
 
     public boolean isFftConfirmed() { return seizureConfirmed; }
@@ -782,8 +903,8 @@ public class TrackedPerson {
 
     public String getTriggerReason() {
         boolean fftConf = seizureConfirmed && !isFftVetoedByTransformer();
-        boolean txConf = isSeizureConfirmed() && !fftConf && (transformerSeizure || directTransformerOverride);
-        if (fftConf && transformerSeizure) {
+        boolean txConf = (transformerSeizure || directTransformerOverride) && transformerMode != TransformerMode.OFF;
+        if (fftConf && txConf) {
             return String.format("FFT %.1fHz + TX %.2f", peakFrequencyHz, transformerSeizureProb);
         } else if (seizureWarning && transformerWarning && transformerMode != TransformerMode.OFF) {
             return String.format("Corroborated FFT %.1fHz + TX %.2f", peakFrequencyHz, transformerSeizureProb);
@@ -797,6 +918,10 @@ public class TrackedPerson {
             return String.format("FFT Warning %.1fHz", peakFrequencyHz);
         } else if (transformerWarning && transformerMode != TransformerMode.OFF) {
             return String.format("TX Warning P=%.2f", transformerSeizureProb);
+        } else if (escalatedConfirmed) {
+            return String.format("Sustained Seizure (TX %.2f)", transformerSeizureProb);
+        } else if (escalatedWarning) {
+            return String.format("Sustained Warning (TX %.2f)", transformerSeizureProb);
         }
         return "Normal";
     }

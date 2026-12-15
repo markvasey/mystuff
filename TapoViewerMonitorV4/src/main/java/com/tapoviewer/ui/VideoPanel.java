@@ -598,6 +598,10 @@ public class VideoPanel extends JPanel {
         trackingPipeline.setTransformerMode(mode);
     }
 
+    public void setEscalationDelays(double warningDelaySec, double confirmAfterWarningSec) {
+        trackingPipeline.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
+    }
+
     public boolean isAiMonitoringEnabled() {
         return aiMonitoringEnabled;
     }
@@ -1268,10 +1272,20 @@ public class VideoPanel extends JPanel {
         if (confirmed) {
             primaryLabel = "SEIZURE ALARM: " + person.getTriggerReason();
         } else if (warning) {
-            primaryLabel = (person.isTonicWarning() ? "TONIC WARNING: " : "WARNING: ") + person.getTriggerReason();
+            int elapsed = (int) Math.floor(person.getWarningElapsedSeconds());
+            int target = Math.max(1, (int) Math.round(person.getConfirmAfterWarningSec()));
+            String prefix = person.isTonicWarning() ? "TONIC WARNING" : "WARNING";
+            primaryLabel = String.format("%s (%ds/%ds): %s",
+                    prefix, Math.min(elapsed, target), target, person.getTriggerReason());
         } else {
             String postureTag = person.isUprightSeatedCalm() ? "SEATED" : "OK";
-            primaryLabel = String.format("%s | TX P=%.2f", postureTag, person.getTransformerSeizureProb());
+            double esc = person.getEscalationSeconds();
+            if (esc >= 1.0 && person.getWarningDelaySec() > 0.0) {
+                primaryLabel = String.format("%s | TX P=%.2f (%.0f/%.0fs)",
+                        postureTag, person.getTransformerSeizureProb(), esc, person.getWarningDelaySec());
+            } else {
+                primaryLabel = String.format("%s | TX P=%.2f", postureTag, person.getTransformerSeizureProb());
+            }
         }
 
         String statsLine = String.format("FFT %.1fHz Amp:%.0f PAPR:%.1f (%.1ffps)",
@@ -1286,8 +1300,9 @@ public class VideoPanel extends JPanel {
             FontMetrics fmStats = g2.getFontMetrics();
             int line2W = showDebugStats ? fmStats.stringWidth(statsLine) : 0;
 
+            boolean drawWarnBar = warning && !confirmed && person.getConfirmAfterWarningSec() > 0.0;
             int boxW = Math.max(line1W, line2W) + 12;
-            int boxH = showDebugStats ? 32 : 18;
+            int boxH = (showDebugStats ? 32 : 18) + (drawWarnBar ? 5 : 0);
             int lx = Math.max(vx + 4, Math.min(rx, vx + vw - boxW - 4));
             int ly = (ry - boxH - 4 >= vy + 36) ? (ry - boxH - 4) : (ry + 4);
             ly = Math.max(vy + 36, Math.min(ly, vy + vh - boxH - 4));
@@ -1303,6 +1318,18 @@ public class VideoPanel extends JPanel {
                 g2.setFont(FONT_STATS);
                 g2.setColor(DarkTheme.TEXT_PRIMARY);
                 g2.drawString(statsLine, lx + 6, ly + 27);
+            }
+
+            if (drawWarnBar) {
+                int barY = ly + boxH - 4;
+                int barW = boxW - 12;
+                int fillW = (int) Math.round(barW * person.getWarningProgressFraction());
+                g2.setColor(new Color(255, 255, 255, 40));
+                g2.fillRoundRect(lx + 6, barY, barW, 3, 2, 2);
+                if (fillW > 0) {
+                    g2.setColor(DarkTheme.STATUS_WARN);
+                    g2.fillRoundRect(lx + 6, barY, fillW, 3, 2, 2);
+                }
             }
         }
 

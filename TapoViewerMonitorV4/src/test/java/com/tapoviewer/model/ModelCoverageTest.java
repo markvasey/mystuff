@@ -117,4 +117,39 @@ public class ModelCoverageTest {
         ZoneStore unwritable = new ZoneStore(tempDir.toFile()); // directory, not regular file
         assertDoesNotThrow(() -> unwritable.setAiMonitoringEnabled("Cam", false));
     }
+
+    // ── AppConfigStore ──────────────────────────────────────────────────────
+
+    @Test
+    public void testAppConfigStorePersistenceDefaultsAndClamping(@TempDir Path tempDir) throws Exception {
+        File cfgFile = tempDir.resolve("app_config.json").toFile();
+        AppConfigStore store = new AppConfigStore(cfgFile);
+
+        // Verify defaults match clinical 5s Green->Yellow and 20s Yellow->Red
+        assertEquals(5, store.getWarningDelaySeconds());
+        assertEquals(20, store.getConfirmDelaySeconds());
+        assertFalse(cfgFile.exists());
+
+        // Save custom timings and reload cleanly
+        store.setEscalationDelays(10, 30);
+        assertTrue(cfgFile.isFile());
+        AppConfigStore reloaded = new AppConfigStore(cfgFile);
+        assertEquals(10, reloaded.getWarningDelaySeconds());
+        assertEquals(30, reloaded.getConfirmDelaySeconds());
+
+        // Out-of-range values clamp safely
+        reloaded.setEscalationDelays(-5, 999);
+        assertEquals(0, reloaded.getWarningDelaySeconds());
+        assertEquals(300, reloaded.getConfirmDelaySeconds());
+
+        // Corrupt JSON falls back cleanly to defaults
+        Files.writeString(cfgFile.toPath(), "{ bad json");
+        AppConfigStore corrupt = new AppConfigStore(cfgFile);
+        assertEquals(5, corrupt.getWarningDelaySeconds());
+        assertEquals(20, corrupt.getConfirmDelaySeconds());
+
+        // Unwritable directory logs warning without throwing
+        AppConfigStore unwritable = new AppConfigStore(tempDir.toFile());
+        assertDoesNotThrow(() -> unwritable.setEscalationDelays(5, 20));
+    }
 }

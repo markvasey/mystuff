@@ -1,5 +1,6 @@
 package com.tapoviewer.ui;
 
+import com.tapoviewer.model.AppConfigStore;
 import com.tapoviewer.model.TrackedPerson;
 import io.github.hyeonmo.models.ptz.PtzType;
 
@@ -23,6 +24,7 @@ public class MainFrame extends JFrame {
     private final ControlPanel controlPanel;
     private final AlarmManager alarmManager = new AlarmManager();
     private final WhatsAppAlertService whatsAppAlertService = new WhatsAppAlertService();
+    private final AppConfigStore appConfigStore = new AppConfigStore();
     private final SystemTelemetryMonitor telemetryMonitor = new SystemTelemetryMonitor();
     private final JSplitPane splitPane;
 
@@ -41,10 +43,15 @@ public class MainFrame extends JFrame {
     private boolean sidebarVisible = true;
 
     // Grid layout & pagination strip
+    private record DelayOption(int seconds) {
+        @Override public String toString() { return seconds + "s"; }
+    }
     private final JComboBox<VideoGridPanel.GridMode> gridModeCombo =
             new JComboBox<>(VideoGridPanel.GridMode.values());
     private final JComboBox<TrackedPerson.TransformerMode> aiModeCombo =
             new JComboBox<>(TrackedPerson.TransformerMode.values());
+    private final JComboBox<DelayOption> warnDelayCombo = new JComboBox<>();
+    private final JComboBox<DelayOption> confirmDelayCombo = new JComboBox<>();
     private final JButton prevPageBtn = new JButton("◀ Prev");
     private final JLabel pageInfoLabel = new JLabel("Page 1 / 1");
     private final JButton nextPageBtn = new JButton("Next ▶");
@@ -72,6 +79,9 @@ public class MainFrame extends JFrame {
         videoGridPanel = new VideoGridPanel();
         videoGridPanel.setAlarmManager(alarmManager);
         videoGridPanel.setTelemetryMonitor(telemetryMonitor);
+        videoGridPanel.setEscalationDelays(
+                appConfigStore.getWarningDelaySeconds(),
+                appConfigStore.getConfirmDelaySeconds());
         controlPanel = new ControlPanel(videoGridPanel);
 
         telemetryMonitor.addListener(snap -> SwingUtilities.invokeLater(() -> {
@@ -408,6 +418,31 @@ public class MainFrame extends JFrame {
                 videoGridPanel.setTransformerMode(selected);
             }
         });
+
+        int savedWarnSec = appConfigStore.getWarningDelaySeconds();
+        populateDelayCombo(warnDelayCombo, AppConfigStore.WARNING_DELAY_OPTIONS_SEC, savedWarnSec);
+        warnDelayCombo.setToolTipText("Sustained motion duration before Green → Yellow Warning (saved to app_config.json)");
+
+        int savedConfirmSec = appConfigStore.getConfirmDelaySeconds();
+        populateDelayCombo(confirmDelayCombo, AppConfigStore.CONFIRM_DELAY_OPTIONS_SEC, savedConfirmSec);
+        confirmDelayCombo.setToolTipText("Sustained warning duration before Yellow → Red Seizure Alarm (saved to app_config.json)");
+
+        java.awt.event.ActionListener delayChanged = e -> {
+            DelayOption w = (DelayOption) warnDelayCombo.getSelectedItem();
+            DelayOption c = (DelayOption) confirmDelayCombo.getSelectedItem();
+            if (w != null && c != null) {
+                videoGridPanel.setEscalationDelays(w.seconds(), c.seconds());
+                appConfigStore.setEscalationDelays(w.seconds(), c.seconds());
+            }
+        };
+        warnDelayCombo.addActionListener(delayChanged);
+        confirmDelayCombo.addActionListener(delayChanged);
+
+        JLabel warnLbl = new JLabel("Warn:");
+        warnLbl.setForeground(DarkTheme.TEXT_MUTED);
+        JLabel confirmLbl = new JLabel("Alert:");
+        confirmLbl.setForeground(DarkTheme.TEXT_MUTED);
+
         showOfflineCheck.setOpaque(false);
         showOfflineCheck.setToolTipText("Include offline cameras as auto-reconnecting tiles in the grid");
         showOfflineCheck.addActionListener(e -> controlPanel.setShowOfflineTiles(showOfflineCheck.isSelected()));
@@ -416,6 +451,10 @@ public class MainFrame extends JFrame {
         quickScanBtn.addActionListener(e -> controlPanel.scanLanForUnlistedCameras(this));
         right.add(aiLbl);
         right.add(aiModeCombo);
+        right.add(warnLbl);
+        right.add(warnDelayCombo);
+        right.add(confirmLbl);
+        right.add(confirmDelayCombo);
         right.add(showOfflineCheck);
         right.add(quickScanBtn);
 
@@ -447,6 +486,24 @@ public class MainFrame extends JFrame {
         offlineBar.add(actions, BorderLayout.EAST);
         offlineBar.setVisible(false);
         return offlineBar;
+    }
+
+    private static void populateDelayCombo(JComboBox<DelayOption> combo, int[] presets, int selectedSec) {
+        combo.removeAllItems();
+        boolean found = false;
+        for (int sec : presets) {
+            DelayOption opt = new DelayOption(sec);
+            combo.addItem(opt);
+            if (sec == selectedSec) {
+                combo.setSelectedItem(opt);
+                found = true;
+            }
+        }
+        if (!found) {
+            DelayOption custom = new DelayOption(selectedSec);
+            combo.addItem(custom);
+            combo.setSelectedItem(custom);
+        }
     }
 
     private static String shortIp(String ip) {
