@@ -171,8 +171,8 @@ public class SystemTelemetryMonitor {
         return new long[]{total, idle};
     }
 
-    private record GpuMetrics(boolean available, String name, double utilPercent,
-                              double vramUsedMb, double vramTotalMb, double tempC, double powerW) {
+    record GpuMetrics(boolean available, String name, double utilPercent,
+                      double vramUsedMb, double vramTotalMb, double tempC, double powerW) {
         static GpuMetrics unavailable() {
             return new GpuMetrics(false, "No NVIDIA GPU Detected", 0, 0, 0, 0, 0);
         }

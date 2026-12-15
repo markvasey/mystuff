@@ -1,0 +1,120 @@
+package com.tapoviewer.model;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.awt.geom.Rectangle2D;
+import java.awt.image.BufferedImage;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Unit tests covering {@link PersonSnapshot}, {@link CameraSettings}, and {@link ZoneStore}
+ * including all conditional formatting, persistence, and error-recovery paths.
+ */
+public class ModelCoverageTest {
+
+    // ── PersonSnapshot ──────────────────────────────────────────────────────
+
+    @Test
+    public void testPersonSnapshotConstructorsAndFormatting() {
+        BufferedImage img = new BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB);
+        LocalDateTime ts = LocalDateTime.of(2026, 12, 15, 7, 30, 45);
+
+        PersonSnapshot withReason = new PersonSnapshot(img, ts, "Ollie's Room", "FFT 3.2Hz + TX 0.94");
+        assertEquals("Ollie's Room - 2026-12-15 07:30:45 [FFT 3.2Hz + TX 0.94]", withReason.toString());
+        assertSame(img, withReason.image());
+
+        PersonSnapshot noReason = new PersonSnapshot(img, ts, "Hallway");
+        assertEquals("Hallway - 2026-12-15 07:30:45", noReason.toString());
+
+        PersonSnapshot blankReason = new PersonSnapshot(img, ts, "Kitchen", "   ");
+        assertEquals("Kitchen - 2026-12-15 07:30:45", blankReason.toString());
+
+        PersonSnapshot nullCamAndReason = new PersonSnapshot(img, ts, null, null);
+        assertEquals("2026-12-15 07:30:45", nullCamAndReason.toString());
+    }
+
+    // ── CameraSettings ──────────────────────────────────────────────────────
+
+    @Test
+    public void testCameraSettingsAllAccessorsAndRtspUrlVariants() {
+        CameraSettings s = new CameraSettings();
+        s.setName("Ollie's Room");
+        s.setIp("192.168.1.41");
+        s.setRtspPort(8554);
+        s.setOnvifPort(2020);
+        s.setRtspUsername("admin");
+        s.setRtspPassword("secret");
+        s.setOnvifUsername("onvifUser");
+        s.setOnvifPassword("onvifPass");
+
+        assertEquals("Ollie's Room", s.getName());
+        assertEquals("192.168.1.41", s.getIp());
+        assertEquals(8554, s.getRtspPort());
+        assertEquals(2020, s.getOnvifPort());
+        assertEquals("admin", s.getRtspUsername());
+        assertEquals("secret", s.getRtspPassword());
+        assertEquals("onvifUser", s.getOnvifUsername());
+        assertEquals("onvifPass", s.getOnvifPassword());
+
+        assertEquals("rtsp://192.168.1.41:8554/stream1", s.getRtspUrl(true));
+        assertEquals("rtsp://192.168.1.41:8554/stream2", s.getRtspUrl(false));
+    }
+
+    // ── ZoneStore ───────────────────────────────────────────────────────────
+
+    @Test
+    public void testZoneStorePersistenceAndAllConditionalBranches(@TempDir Path tempDir) throws Exception {
+        File storeFile = tempDir.resolve("camera_zones.json").toFile();
+        ZoneStore store = new ZoneStore(storeFile);
+
+        // Non-existent camera defaults to AI enabled and null zones
+        assertNull(store.getZones("Unknown"));
+        assertTrue(store.isAiMonitoringEnabled("Unknown"));
+
+        // Clear on non-existent camera is a safe no-op (does not create file)
+        store.clearZones("Unknown");
+        assertFalse(storeFile.exists());
+
+        // Set Monitoring ROI + Exclusion Zones + AI Monitoring flag
+        store.setMonitoringRoi("Ollie's Room", new Rectangle2D.Double(0.1, 0.2, 0.5, 0.6));
+        store.addExclusionZone("Ollie's Room", null); // ignored
+        store.addExclusionZone("Ollie's Room", new Rectangle2D.Double(0.7, 0.1, 0.2, 0.2));
+        store.setAiMonitoringEnabled("Front Garden", false);
+
+        assertTrue(storeFile.isFile());
+        assertFalse(store.isAiMonitoringEnabled("Front Garden"));
+        assertTrue(store.isAiMonitoringEnabled("Ollie's Room"));
+
+        // Reload into fresh ZoneStore instance and verify full round-trip
+        ZoneStore reloaded = new ZoneStore(storeFile);
+        ZoneStore.CameraZones ollie = reloaded.getZones("Ollie's Room");
+        assertNotNull(ollie);
+        assertNotNull(ollie.monitoringRoi);
+        Rectangle2D.Double roiRect = ollie.monitoringRoi.toRect2D();
+        assertEquals(0.1, roiRect.x, 1e-6);
+        assertEquals(0.6, roiRect.height, 1e-6);
+        assertEquals(1, ollie.exclusionZones.size());
+        assertFalse(reloaded.isAiMonitoringEnabled("Front Garden"));
+
+        // Clear ROI via null and clear all zones
+        reloaded.setMonitoringRoi("Ollie's Room", null);
+        assertNull(reloaded.getZones("Ollie's Room").monitoringRoi);
+        reloaded.clearZones("Ollie's Room");
+        assertTrue(reloaded.getZones("Ollie's Room").exclusionZones.isEmpty());
+
+        // Corrupt JSON file loads gracefully without throwing
+        Files.writeString(storeFile.toPath(), "{ not valid json !!!");
+        ZoneStore corruptReload = new ZoneStore(storeFile);
+        assertNull(corruptReload.getZones("Ollie's Room"));
+
+        // Unwritable path on save logs warning without throwing
+        ZoneStore unwritable = new ZoneStore(tempDir.toFile()); // directory, not regular file
+        assertDoesNotThrow(() -> unwritable.setAiMonitoringEnabled("Cam", false));
+    }
+}

@@ -251,6 +251,174 @@ public class WhatsAppAlertServiceTest {
         }
     }
 
+    @Test
+    public void testConcurrentSubmitAlertEnforcesStrictOnePerMinuteUnderRace(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        AtomicInteger sentRequests = new AtomicInteger();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/send/message", ex -> {
+            sentRequests.incrementAndGet();
+            sendJson(ex, 200, "{\"code\":\"SUCCESS\",\"message\":\"Sent\"}");
+        });
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, "dev-1", null, 60_000L, accountsFile, null);
+        try {
+            svc.setEnabled(true);
+            int threads = 8;
+            java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch doneGate = new java.util.concurrent.CountDownLatch(threads);
+            AtomicInteger accepted = new AtomicInteger();
+            long sharedNowMs = 500_000L;
+
+            for (int i = 0; i < threads; i++) {
+                final int camIdx = i;
+                new Thread(() -> {
+                    try {
+                        startGate.await();
+                        if (svc.submitAlert("Cam-" + camIdx, "FFT 3.2Hz", null, sharedNowMs)) {
+                            accepted.incrementAndGet();
+                        }
+                    } catch (InterruptedException ignored) {
+                    } finally {
+                        doneGate.countDown();
+                    }
+                }).start();
+            }
+            startGate.countDown();
+            assertTrue(doneGate.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(1, accepted.get(), "Exactly ONE alert must pass the atomic 1/min gate under 8-thread contention.");
+
+            // Wait for async worker to deliver to both recipients
+            long deadline = System.currentTimeMillis() + 3000;
+            while (sentRequests.get() < 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25);
+            }
+            assertEquals(2, sentRequests.get());
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testDeliveryFailureResetsCooldownForFastRetryAndAuthFailureHandled(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        AtomicReference<String> seenAuth = new AtomicReference<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/app/status", ex -> {
+            seenAuth.set(ex.getRequestHeaders().getFirst("Authorization"));
+            sendJson(ex, 401, "{\"error\":\"unauthorized\"}");
+        });
+        server.createContext("/send/message", ex -> sendJson(ex, 503, "{\"code\":\"ERROR\",\"message\":\"down\"}"));
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, "dev-1", "admin:secret123", 60_000L, accountsFile, null);
+        try {
+            WhatsAppAlertService.GowaStatus authFail = svc.checkStatus();
+            assertTrue(authFail.reachable());
+            assertFalse(authFail.ready());
+            assertTrue(authFail.detail().contains("401"));
+            assertNotNull(seenAuth.get());
+            assertTrue(seenAuth.get().startsWith("Basic "));
+
+            svc.setEnabled(true);
+            // Total delivery failure triggers short FAILURE_RETRY_BACKOFF_MS (15s) instead of full 60s lockout
+            assertTrue(svc.submitAlert("Hallway", "Test", null, 1_000_000L));
+            assertFalse(svc.deliverAlertBlocking("Hallway", "Test", null, 1_000_000L));
+            assertFalse(svc.canSendNow(1_010_000L), "Still within 15s failure retry backoff.");
+            assertTrue(svc.canSendNow(1_016_000L), "Should allow retry after 15s failure backoff instead of 60s.");
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testEnsureGowaRunningHandlesMissingAndCrashingStartScriptAndAsyncToggle(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+
+        // 1. Missing start script -> graceful offline status
+        WhatsAppAlertService missingScript = new WhatsAppAlertService(
+                "http://127.0.0.1:1", null, null, 60_000L, accountsFile, tempDir.resolve("does-not-exist.sh"));
+        try {
+            WhatsAppAlertService.GowaStatus st = missingScript.ensureGowaRunning();
+            assertFalse(st.reachable());
+            assertTrue(st.detail().contains("not found"));
+        } finally {
+            missingScript.shutdown();
+        }
+
+        // 2. Start script that exits immediately with non-zero code -> detected on first poll
+        Path failingScript = tempDir.resolve("fail-gowa.sh");
+        Files.writeString(failingScript, "#!/bin/bash\nexit 42\n", StandardCharsets.UTF_8);
+        failingScript.toFile().setExecutable(true);
+
+        WhatsAppAlertService crashSvc = new WhatsAppAlertService(
+                "http://127.0.0.1:1", null, null, 60_000L, accountsFile, failingScript);
+        try {
+            java.util.concurrent.CountDownLatch cbLatch = new java.util.concurrent.CountDownLatch(1);
+            AtomicReference<WhatsAppAlertService.GowaStatus> asyncResult = new AtomicReference<>();
+            crashSvc.setEnabledAsync(true, st -> {
+                asyncResult.set(st);
+                cbLatch.countDown();
+            });
+            assertTrue(cbLatch.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertNotNull(asyncResult.get());
+            assertFalse(asyncResult.get().reachable());
+            assertTrue(asyncResult.get().detail().contains("42"));
+
+            // Disabling asynchronously invokes callback immediately with Disabled
+            AtomicReference<WhatsAppAlertService.GowaStatus> disableResult = new AtomicReference<>();
+            crashSvc.setEnabledAsync(false, disableResult::set);
+            assertNotNull(disableResult.get());
+            assertEquals("Disabled", disableResult.get().detail());
+            assertFalse(crashSvc.isEnabled());
+        } finally {
+            crashSvc.shutdown();
+        }
+    }
+
+    @Test
+    public void testFormattingAndStaleDeviceAndEmptyDevicesEdgeCases(@TempDir Path tempDir) throws Exception {
+        assertEquals("447000000001@s.whatsapp.net", WhatsAppAlertService.formatRecipientJid("+44 7000-000001"));
+        assertEquals("already@s.whatsapp.net", WhatsAppAlertService.formatRecipientJid(" already@s.whatsapp.net "));
+        assertThrows(IllegalArgumentException.class, () -> WhatsAppAlertService.formatRecipientJid("abc"));
+
+        String fallbackMsg = WhatsAppAlertService.formatAlertText(null, "  ");
+        assertTrue(fallbackMsg.contains("SEIZURE ALERT - Camera"));
+        assertTrue(fallbackMsg.contains("Confirmed seizure activity detected"));
+
+        // Corrupt accounts.json handled gracefully
+        Path badAccounts = tempDir.resolve("bad_accounts.json");
+        Files.writeString(badAccounts, "{ invalid json", StandardCharsets.UTF_8);
+
+        // Empty /devices list reports "No WhatsApp device linked yet"
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/app/status", ex -> sendJson(ex, 404, "{}"));
+        server.createContext("/devices", ex -> sendJson(ex, 200, "{\"code\":\"SUCCESS\",\"results\":{\"data\":[]}}"));
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, "stale-id", null, 60_000L, badAccounts, null);
+        try {
+            assertTrue(svc.getRecipients().isEmpty());
+            WhatsAppAlertService.GowaStatus status = svc.checkStatus();
+            assertTrue(status.reachable());
+            assertFalse(status.ready());
+            assertTrue(status.detail().contains("No WhatsApp device linked"));
+            assertFalse(svc.deliverAlertBlocking("Cam", "Reason", null, 100_000L),
+                    "Delivery with zero recipients must return false cleanly.");
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
     private static Path writeSampleAccounts(Path dir) throws IOException {
         Path file = dir.resolve("accounts.json");
         Files.writeString(file, """
