@@ -38,10 +38,16 @@ public class TrackedPerson {
     private Rectangle bounds;
     private Mat lastGrayRegion;
 
-    // Static-object spatial anchor tracking
+    // Static-object spatial anchor tracking (lifetime + rolling post-walkby motionless streak)
     private final double anchorCenterX;
     private final double anchorCenterY;
     private double maxCenterExcursionPx = 0.0;
+    private double recentAnchorX;
+    private double recentAnchorY;
+    private int consecutiveStationaryFrames = 0;
+    private static final double ROLLING_STATIC_MAX_VIS_DIFF = 0.55;
+    private static final double ROLLING_STATIC_MAX_EXCURSION_PX = 10.0;
+    private static final int ROLLING_STATIC_CONFIRM_FRAMES = 40;
 
     // Joint coordinate history
     private float[][] prevKeypoints;
@@ -172,6 +178,8 @@ public class TrackedPerson {
         this.bounds = bounds;
         this.anchorCenterX = (bounds != null) ? bounds.getCenterX() : 0.0;
         this.anchorCenterY = (bounds != null) ? bounds.getCenterY() : 0.0;
+        this.recentAnchorX = this.anchorCenterX;
+        this.recentAnchorY = this.anchorCenterY;
         this.frameSkipping = frameSkipping;
         if (frameSkipping) {
             this.historySize = 32;
@@ -967,7 +975,8 @@ public class TrackedPerson {
         int frames = Math.max(totalTrackedFrames, lastSeenFrames);
         double avgMotion = cumulativeMotion / (frames + 1);
         boolean nowStatic = (frames > 50 && avgMotion < 0.2)
-                || (frames >= 35 && maxCenterExcursionPx < 8.0 && avgMotion < 0.5);
+                || (frames >= 35 && maxCenterExcursionPx < 8.0 && avgMotion < 0.5)
+                || (consecutiveStationaryFrames >= ROLLING_STATIC_CONFIRM_FRAMES);
         if (nowStatic) {
             confirmedStaticObject = true;
         }
@@ -975,21 +984,59 @@ public class TrackedPerson {
     }
 
     /**
-     * Updates the static-object wake state from the current frame's aligned raw pixel diff.
-     * Once a track is confirmed static, requires 2 consecutive frames of real physical pixel
-     * movement (&ge; 1.5 mean grayscale absdiff) to un-hide it — preventing single-frame
-     * compression/lighting flickers or occluded-frame fallback drift from reviving coats/furniture.
+     * Updates both the static-object wake state and the rolling motionless re-suppression streak
+     * from the current frame's aligned raw pixel diff.
+     * <ul>
+     *   <li>Once confirmed static, requires 2 consecutive frames of real physical pixel motion
+     *       (&ge; 1.5 mean grayscale absdiff) to wake up.</li>
+     *   <li>If a dog/person walks past a static coat and temporarily wakes it up (poisoning lifetime
+     *       {@code cumulativeMotion}/{@code maxCenterExcursionPx}), once the box returns to
+     *       dead-still pixels ({@code visDiff < 0.55}) and motionless skeleton ({@code rMot < 0.5})
+     *       for 40 consecutive frames (~5–6 s), it automatically re-suppresses.</li>
+     * </ul>
      */
     public void updateStaticWakeState(double frameVisualDiff) {
-        if (!confirmedStaticObject) return;
-        if (Double.isFinite(frameVisualDiff) && frameVisualDiff >= 1.50) {
-            staticWakeFrames++;
-            if (staticWakeFrames >= 2) {
-                confirmedStaticObject = false;
+        if (confirmedStaticObject) {
+            if (Double.isFinite(frameVisualDiff) && frameVisualDiff >= 1.50) {
+                staticWakeFrames++;
+                if (staticWakeFrames >= 2) {
+                    confirmedStaticObject = false;
+                    staticWakeFrames = 0;
+                    consecutiveStationaryFrames = 0;
+                    resetRecentAnchor();
+                }
+            } else {
                 staticWakeFrames = 0;
             }
+            return;
+        }
+
+        // Rolling re-suppression for static objects temporarily woken by a walk-by or lighting change
+        double recentDist = (bounds != null)
+                ? Math.hypot(bounds.getCenterX() - recentAnchorX, bounds.getCenterY() - recentAnchorY)
+                : 0.0;
+        boolean deadStill = Double.isFinite(recentMeanVisualDiff)
+                && recentMeanVisualDiff < ROLLING_STATIC_MAX_VIS_DIFF
+                && recentMeanMotion < 0.5
+                && recentDist <= ROLLING_STATIC_MAX_EXCURSION_PX;
+        if (deadStill) {
+            consecutiveStationaryFrames++;
+            if (consecutiveStationaryFrames >= ROLLING_STATIC_CONFIRM_FRAMES) {
+                confirmedStaticObject = true;
+            }
         } else {
-            staticWakeFrames = 0;
+            consecutiveStationaryFrames = 0;
+            if (recentDist > ROLLING_STATIC_MAX_EXCURSION_PX
+                    || (Double.isFinite(frameVisualDiff) && frameVisualDiff >= 1.50)) {
+                resetRecentAnchor();
+            }
+        }
+    }
+
+    private void resetRecentAnchor() {
+        if (bounds != null) {
+            this.recentAnchorX = bounds.getCenterX();
+            this.recentAnchorY = bounds.getCenterY();
         }
     }
 

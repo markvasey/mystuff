@@ -545,6 +545,17 @@ public class TrackingPipelineTest {
             visible = pipeline.processFrame(movingFrameB, List.of(coatDet), null, ts);
             assertEquals(1, visible.size(), "Real physical motion in previously static region must immediately resume tracking.");
             assertEquals(0, pipeline.getSuppressedStaticRegionCount());
+
+            // Phase 5: Dog/person walks past and leaves (bbox shifts >8px and cumulative motion spikes,
+            // then room returns completely dead-still): coat MUST automatically re-suppress within ~40-50 frames
+            // instead of staying visible forever due to lifetime cumulativeMotion / maxCenterExcursionPx!
+            var shiftedCoatDet = new YoloPoseDetector.PoseDetection(new Rectangle(762, 134, 185, 255), 0.72f, coatKpts);
+            for (int f = 0; f < 65; f++) {
+                ts += 135_000_000L;
+                visible = pipeline.processFrame(staticFrame, List.of(shiftedCoatDet), null, ts);
+            }
+            assertTrue(visible.isEmpty(),
+                    "Static coat woken by a walk-by must automatically re-suppress once pixels stay dead-still again.");
         } finally {
             pipeline.reset();
             staticFrame.release();
