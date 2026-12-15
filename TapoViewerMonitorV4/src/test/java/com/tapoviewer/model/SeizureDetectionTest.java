@@ -223,4 +223,71 @@ public class SeizureDetectionTest {
         assertEquals(TrackedPerson.SPARKLINE_CAPACITY, person.getMotionSparkline().length);
         assertEquals(TrackedPerson.SPARKLINE_CAPACITY, person.getTxProbSparkline().length);
     }
+
+    @Test
+    public void testNyquistAlternatingJitterExcludedFromClonicBand() {
+        // Reproduces Hallway 11.66 fps camera (5.83 Hz AI rate -> Nyquist = 2.915 Hz):
+        // alternating +15/-15 single-frame wrist jitter aliases directly onto Nyquist bin 16
+        // and must NOT confirm a clonic seizure.
+        TrackedPerson person = new TrackedPerson(new Rectangle(0, 0, 180, 250), true);
+        for (int i = 0; i < 30; i++) {
+            person.updateEffectiveFps(5.83);
+        }
+        for (int t = 0; t < 80; t++) {
+            double alt = (t % 2 == 0) ? 15.0 : -15.0;
+            person.addSignedMotion(alt, 0.0, Math.abs(alt), 2);
+        }
+        assertFalse(person.isSeizureConfirmed(),
+                "Alternating +/- Nyquist-bin jitter at 5.83 Hz AI rate must not trigger a clonic seizure alarm.");
+    }
+
+    @Test
+    public void testFftConfirmationClearsWhenMotionStopsInsteadOfLatching15Seconds() {
+        TrackedPerson person = new TrackedPerson(new Rectangle(0, 0, 200, 100), true);
+        double fs = 10.0;
+        // Brief clonic burst confirms FFT
+        for (int t = 0; t < 50; t++) {
+            double v = 25.0 * Math.sin(2.0 * Math.PI * 2.5 * (t / fs));
+            person.addSignedMotion(v, 0.0, Math.abs(v), 2);
+        }
+        assertTrue(person.isSeizureConfirmed(), "Active 2.5 Hz clonic shaking must confirm.");
+
+        // Person becomes completely still for 45 frames (~4.5s, allowing the 32-frame FFT window
+        // and 15-frame hold to drain): confirmation must clear rather than staying latched for 15s (150 frames)
+        for (int t = 0; t < 45; t++) {
+            person.addSignedMotion(0.0, 0.0, 0.0, 0);
+        }
+        assertFalse(person.isSeizureConfirmed(),
+                "FFT confirmation must clear once clonic activity stops instead of staying latched for 15s.");
+    }
+
+    @Test
+    public void testStrongTransformerVetoSuppressesModerateStandaloneFftOnlyWhenSkeletonWellObserved() {
+        // 1. Well-observed skeleton (10 confident joints) + Transformer near-zero (P=0.003)
+        //    vetoes moderate standalone FFT in CORROBORATE mode.
+        TrackedPerson person = new TrackedPerson(new Rectangle(0, 0, 180, 250), true);
+        float[][] fullSkeleton = new float[17][3];
+        for (int j = 0; j < 10; j++) {
+            fullSkeleton[j] = new float[]{100 + j * 5, 100 + j * 5, 0.85f};
+        }
+        person.setLastKeypoints(fullSkeleton);
+
+        double fs = 10.0;
+        for (int t = 0; t < 55; t++) {
+            double v = 10.0 * Math.sin(2.0 * Math.PI * 2.5 * (t / fs));
+            person.addSignedMotion(v, 0.0, Math.abs(v), 2);
+            person.updateTransformerProbability(0.003f);
+        }
+        assertTrue(person.isFftConfirmed(), "Precondition: moderate FFT signal should reach FFT confirmed.");
+        assertFalse(person.isSeizureConfirmed(),
+                "Near-zero Transformer (P=0.003) on well-observed skeleton must veto moderate standalone FFT.");
+
+        // 2. Heavily occluded skeleton under bedding (< 8 confident joints): FFT must NOT be vetoed
+        float[][] sparseSkeleton = new float[17][3];
+        sparseSkeleton[5] = new float[]{100, 100, 0.80f};
+        sparseSkeleton[6] = new float[]{140, 100, 0.80f};
+        person.setLastKeypoints(sparseSkeleton);
+        assertTrue(person.isSeizureConfirmed(),
+                "Heavily occluded skeleton (<8 confident joints) must retain FFT fallback detection.");
+    }
 }

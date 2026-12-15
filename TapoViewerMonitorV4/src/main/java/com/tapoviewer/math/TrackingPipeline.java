@@ -186,16 +186,16 @@ public class TrackingPipeline {
                     p.recordVisualPixelDiff(visualDiff);
                 }
 
-            // Evaluate upright seated/desk posture (supports frontal, 3/4, and side-profile views)
+            // Evaluate upright seated/desk posture (supports frontal, 3/4, and side-profile views).
+            // Preserve the last known seated state across brief occluded carry-forward frames so
+            // doorway/lighting detection dropouts cannot disable the desk guard.
             if (p.isDetectedInCurrentFrame() && p.getLastKeypoints() != null) {
                 if (hasVigorousTorsoMotion(p.getLastKeypoints(), p.getPrevKeypoints())) {
-                    p.clearUprightSeatedHold();
+                    p.recordVigorousTorsoMotion();
                 } else {
                     boolean seatedCalm = isUprightSeatedCalm(p.getLastKeypoints(), p.getPrevKeypoints(), p.getBounds());
                     p.setUprightSeatedCalm(seatedCalm);
                 }
-            } else {
-                p.setUprightSeatedCalm(false);
             }
 
             // 3A. Raw-pixel-gated, bounded-scale-normalized signed joint velocity
@@ -339,8 +339,10 @@ public class TrackingPipeline {
                 p.addMotion(motion);
             }
 
-            // 3C. Spatio-Temporal Transformer inference
+            // 3C. Spatio-Temporal Transformer inference (only on real detected frames, not decayed
+            //     occluded carry-forward frames whose zeroed joints can trigger false probability spikes)
             if (seizureDetector != null && transformerMode != TrackedPerson.TransformerMode.OFF
+                    && p.isDetectedInCurrentFrame()
                     && p.isSkeletalBufferReady()) {
                 float[][] window = (seizureDetector.getExpectedFeatureDim() == SeizureDetector.BODY_VELOCITY_FEATURE_DIM)
                         ? p.getBodyVelocityWindow()
@@ -368,13 +370,24 @@ public class TrackingPipeline {
 
     public static boolean hasVigorousTorsoMotion(float[][] currKpts, float[][] prevKpts) {
         if (currKpts == null || prevKpts == null || currKpts.length < 17 || prevKpts.length < 17) return false;
+        int trackedCount = 0;
+        int vigorousCount = 0;
+        double maxDisp = 0.0;
         for (int j : TORSO_HEAD_JOINTS) {
             if (currKpts[j][2] >= 0.45f && prevKpts[j][2] >= 0.45f) {
+                trackedCount++;
                 double d = Math.hypot(currKpts[j][0] - prevKpts[j][0], currKpts[j][1] - prevKpts[j][1]);
-                if (d >= 7.0) return true;
+                if (d >= 7.0) {
+                    vigorousCount++;
+                }
+                if (d > maxDisp) {
+                    maxDisp = d;
+                }
             }
         }
-        return false;
+        // Require coherent movement across >= 2 head/shoulder joints (immune to single-joint
+        // side-profile nose/far-shoulder YOLO jitter), or a large shift when only 1 joint is visible.
+        return vigorousCount >= 2 || (trackedCount == 1 && maxDisp >= 12.0);
     }
 
     /** Backwards-compatible overload delegating with null bounds. */

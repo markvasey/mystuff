@@ -176,11 +176,74 @@ public class TrackingPipelineTest {
 
     @Test
     public void testSeatedViolentUpperBodyThrashingNotSuppressed() {
-        // If head/shoulders themselves thrash >= 7px/frame, seated guard must stand down!
+        // If head/shoulders themselves thrash >= 7px/frame coherently, seated guard must stand down!
         float[][] prev = buildSeatedKeypoints(500, 300, 0.0f);
-        float[][] curr = buildSeatedKeypoints(512, 305, 15.0f); // 13px torso/head displacement
+        float[][] curr = buildSeatedKeypoints(512, 305, 15.0f); // 13px torso/head displacement across nose + shoulders
         assertFalse(TrackingPipeline.isUprightSeatedCalm(curr, prev),
                 "Violent upper-body thrashing while seated must NOT be suppressed.");
+    }
+
+    @Test
+    public void testSingleJointSideProfileNoseJitterDoesNotBreakSeatedGuard() {
+        // Reproduces Hallway side-profile desk pose: nose (j0) hops 18px between cheek and temple
+        // while both shoulders (j5, j6) stay steady -> must NOT break seated-desk guard.
+        float[][] prev = buildSeatedKeypoints(500, 300, 0.0f);
+        float[][] curr = buildSeatedKeypoints(500, 300, 0.0f);
+        curr[0] = new float[]{518, 245, 0.85f}; // 18px single-joint nose jump only
+        assertFalse(TrackingPipeline.hasVigorousTorsoMotion(curr, prev),
+                "Single-joint side-profile nose jump with steady shoulders must not count as vigorous torso motion.");
+        assertTrue(TrackingPipeline.isUprightSeatedCalm(curr, prev),
+                "Calm seated posture must survive single-joint nose jitter.");
+    }
+
+    @Test
+    public void testIsolatedSingleFrameTorsoSpikePreservesStickySeatedHold() {
+        TrackedPerson person = new TrackedPerson(new Rectangle(400, 200, 180, 250), true);
+        person.setUprightSeatedCalm(true);
+        assertTrue(person.isUprightSeatedCalm());
+
+        // Single isolated torso-shift frame must NOT wipe the sticky seated hold
+        person.recordVigorousTorsoMotion();
+        assertTrue(person.isUprightSeatedCalm(),
+                "Isolated 1-frame torso glitch must not immediately clear sticky seated hold.");
+
+        // 2nd consecutive vigorous torso frame DOES clear the hold immediately
+        person.recordVigorousTorsoMotion();
+        assertFalse(person.isUprightSeatedCalm(),
+                "2 consecutive frames of vigorous torso motion must clear seated hold for real convulsions.");
+    }
+
+    @Test
+    public void testOccludedFramesPreserveSeatedState() {
+        TrackingPipeline pipeline = new TrackingPipeline(true);
+        pipeline.setUseCudaMotion(false);
+        Mat frame = Mat.zeros(720, 1280, CV_8UC3).asMat();
+        try {
+            float[][] kpts = buildSeatedKeypoints(500, 300, 0.0f);
+            var det = new YoloPoseDetector.PoseDetection(new Rectangle(400, 200, 180, 250), 0.80f, kpts);
+
+            // Establish calm seated person over 3 detected frames
+            long ts = 100_000_000L;
+            List<TrackedPerson> people = List.of();
+            for (int f = 0; f < 3; f++) {
+                people = pipeline.processFrame(frame, List.of(det), null, ts);
+                ts += 140_000_000L;
+            }
+            assertEquals(1, people.size());
+            assertTrue(people.get(0).isUprightSeatedCalm());
+
+            // 5 occluded frames (YOLO drops detection behind doorway) must preserve seated state
+            for (int f = 0; f < 5; f++) {
+                people = pipeline.processFrame(frame, List.of(), null, ts);
+                ts += 140_000_000L;
+                assertEquals(1, people.size());
+                assertTrue(people.get(0).isUprightSeatedCalm(),
+                        "Occluded carry-forward frame " + f + " must preserve calm seated guard.");
+            }
+        } finally {
+            pipeline.reset();
+            frame.release();
+        }
     }
 
     @Test

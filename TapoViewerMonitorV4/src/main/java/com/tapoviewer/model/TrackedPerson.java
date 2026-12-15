@@ -63,8 +63,11 @@ public class TrackedPerson {
     private static final float TX_WARNING_THRESHOLD = 0.52f;
     private static final float TX_CONFIRM_THRESHOLD = 0.72f;
     private static final float TX_FAST_CONFIRM_THRESHOLD = 0.85f;
+    private static final float TX_VETO_THRESHOLD = 0.08f;
+    private static final int MIN_KEYPOINTS_FOR_TX_VETO = 8;
     private static final int TX_CONFIRM_CONSECUTIVE = 3;
     private static final int TX_FAST_CONFIRM_CONSECUTIVE = 2;
+    private static final int VIGOROUS_TORSO_CLEAR_CONSECUTIVE = 2;
 
     private TransformerMode transformerMode = TransformerMode.CORROBORATE;
     private boolean transformerSeizure = false;
@@ -78,6 +81,8 @@ public class TrackedPerson {
     // ── Posture Guard State (sitting at desk / dining table vs lying/thrashing)
     private boolean uprightSeatedCalm = false;
     private int seatedHoldFrames = 0;
+    private int consecutiveVigorousTorsoFrames = 0;
+    private int lastConfidentKeypointsCount = 0;
 
     // ── Motion & Directional Velocity History for FFT ─────────────────────────
     private final LinkedList<Double> motionHistory = new LinkedList<>();
@@ -111,7 +116,9 @@ public class TrackedPerson {
     private final java.util.Queue<Boolean> warningHistory = new LinkedList<>();
     private final int densityWindowSize;
     private final int confirmationThresholdFrames;
+    private final int clonicConfirmHoldFrames;
     private int warningFrameCount = 0;
+    private int framesSinceLastClonicWarning = Integer.MAX_VALUE;
 
     private boolean seizureWarning = false;
     private boolean seizureConfirmed = false;
@@ -151,11 +158,13 @@ public class TrackedPerson {
             this.effectiveFps = 10.0;
             this.densityWindowSize = 150; // 15 seconds @ 10 fps
             this.confirmationThresholdFrames = 5; // 0.5 seconds
+            this.clonicConfirmHoldFrames = 15; // ~1.5-2s hold after last active clonic warning
         } else {
             this.historySize = 64;
             this.effectiveFps = 20.0;
             this.densityWindowSize = 300; // 15 seconds @ 20 fps
             this.confirmationThresholdFrames = 10; // 0.5 seconds
+            this.clonicConfirmHoldFrames = 30; // ~1.5s hold after last active clonic warning
         }
         recomputeFrequencyBins();
         this.fft = new DoubleFFT_1D(historySize);
@@ -181,6 +190,7 @@ public class TrackedPerson {
         if (uprightSeatedCalm) {
             this.uprightSeatedCalm = true;
             this.seatedHoldFrames = 15; // Sticky ~1.5s hold prevents brief head-nod/keyboard-look dropouts
+            this.consecutiveVigorousTorsoFrames = 0;
         } else if (seatedHoldFrames > 0) {
             seatedHoldFrames--;
             this.uprightSeatedCalm = true;
@@ -189,10 +199,25 @@ public class TrackedPerson {
         }
     }
 
+    /**
+     * Records a frame of coherent vigorous torso/head motion. Requires 2 consecutive
+     * frames before clearing the sticky seated hold so isolated single-frame side-profile
+     * YOLO keypoint jumps cannot disable the seated-desk guard.
+     */
+    public void recordVigorousTorsoMotion() {
+        consecutiveVigorousTorsoFrames++;
+        if (consecutiveVigorousTorsoFrames >= VIGOROUS_TORSO_CLEAR_CONSECUTIVE) {
+            clearUprightSeatedHold();
+        } else {
+            setUprightSeatedCalm(false);
+        }
+    }
+
     /** Immediately clears sticky seated hold when violent upper-body/torso motion occurs. */
     public void clearUprightSeatedHold() {
         this.seatedHoldFrames = 0;
         this.uprightSeatedCalm = false;
+        this.consecutiveVigorousTorsoFrames = 0;
     }
 
     public boolean isUprightSeatedCalm() {
@@ -203,7 +228,8 @@ public class TrackedPerson {
         this.resolutionHz = effectiveFps / historySize;
         int nyquistBin = historySize / 2;
         this.minBin = Math.max(1, (int) Math.round(2.0 / resolutionHz));
-        this.maxBin = Math.min(nyquistBin, (int) Math.round(4.5 / resolutionHz));
+        // Exclude nyquistBin itself: alternating frame-to-frame YOLO jitter aliases onto Nyquist
+        this.maxBin = Math.min(Math.max(1, nyquistBin - 1), (int) Math.round(4.5 / resolutionHz));
         if (this.maxBin < this.minBin) {
             this.maxBin = this.minBin;
         }
@@ -243,6 +269,15 @@ public class TrackedPerson {
     public void setLastKeypoints(float[][] keypoints) {
         this.prevKeypoints = this.lastKeypoints;
         this.lastKeypoints = keypoints;
+        int confident = 0;
+        if (keypoints != null) {
+            for (int j = 0; j < Math.min(17, keypoints.length); j++) {
+                if (keypoints[j] != null && keypoints[j].length >= 3 && keypoints[j][2] >= 0.45f) {
+                    confident++;
+                }
+            }
+        }
+        this.lastConfidentKeypointsCount = confident;
     }
 
     // ── Skeletal Feature Buffer API ───────────────────────────────────────────
@@ -662,7 +697,7 @@ public class TrackedPerson {
                 this.tonicWarning = tonicActive;
 
                 pushWarningHistory(clonicActive);
-                this.seizureConfirmed = (warningFrameCount >= confirmationThresholdFrames);
+                this.seizureConfirmed = computeFftConfirmed();
                 this.seizureDetected = this.seizureConfirmed;
             } else {
                 consecutiveSeizureFrames = 0;
@@ -671,7 +706,7 @@ public class TrackedPerson {
                 tonicWarning = false;
 
                 pushWarningHistory(false);
-                this.seizureConfirmed = (warningFrameCount >= confirmationThresholdFrames);
+                this.seizureConfirmed = computeFftConfirmed();
                 this.seizureDetected = this.seizureConfirmed;
             }
         } catch (Exception e) {
@@ -683,10 +718,22 @@ public class TrackedPerson {
         }
     }
 
+    private boolean computeFftConfirmed() {
+        if (warningFrameCount < confirmationThresholdFrames) return false;
+        if (framesSinceLastClonicWarning > clonicConfirmHoldFrames) return false;
+        if (uprightSeatedCalm && !(peakAmplitude >= SEATED_OVERRIDE_MIN_AMP && activeLimbsCount >= 2)) {
+            return false;
+        }
+        return true;
+    }
+
     private void pushWarningHistory(boolean clonicActive) {
         warningHistory.add(clonicActive);
         if (clonicActive) {
             warningFrameCount++;
+            framesSinceLastClonicWarning = 0;
+        } else if (framesSinceLastClonicWarning < Integer.MAX_VALUE) {
+            framesSinceLastClonicWarning++;
         }
         if (warningHistory.size() > densityWindowSize) {
             boolean removed = warningHistory.poll();
@@ -696,11 +743,19 @@ public class TrackedPerson {
         }
     }
 
+    private boolean isFftVetoedByTransformer() {
+        return transformerMode != TransformerMode.OFF
+                && hasTransformerSample
+                && lastConfidentKeypointsCount >= MIN_KEYPOINTS_FOR_TX_VETO
+                && transformerSeizureProb < TX_VETO_THRESHOLD
+                && peakAmplitude < SEATED_OVERRIDE_MIN_AMP;
+    }
+
     // ── Dual-Engine Fusion Predicates ─────────────────────────────────────────
 
     public boolean isSeizureConfirmed() {
-        if (seizureConfirmed) return true;
         if (directTransformerOverride) return true;
+        if (seizureConfirmed && !isFftVetoedByTransformer()) return true;
         if (transformerMode == TransformerMode.OFF) return false;
         if (transformerMode == TransformerMode.INDEPENDENT) {
             return transformerSeizure || (seizureWarning && transformerWarning);
@@ -726,7 +781,7 @@ public class TrackedPerson {
     public boolean isTonicWarning() { return tonicWarning; }
 
     public String getTriggerReason() {
-        boolean fftConf = seizureConfirmed;
+        boolean fftConf = seizureConfirmed && !isFftVetoedByTransformer();
         boolean txConf = isSeizureConfirmed() && !fftConf && (transformerSeizure || directTransformerOverride);
         if (fftConf && transformerSeizure) {
             return String.format("FFT %.1fHz + TX %.2f", peakFrequencyHz, transformerSeizureProb);
