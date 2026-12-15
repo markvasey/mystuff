@@ -17,8 +17,11 @@ import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.io.InputStream;
+import java.net.ConnectException;
 import java.net.InetSocketAddress;
+import java.net.NoRouteToHostException;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.*;
 import java.util.List;
 import java.util.concurrent.*;
@@ -39,6 +42,11 @@ public class ControlPanel extends JPanel {
     private final JTextField userField = new JTextField("", 10);
     private final JPasswordField passField = new JPasswordField("", 10);
     public static final boolean DEFAULT_GPU_DECODE = false;
+    public static final int STARTUP_PROBE_TIMEOUT_MS = 3_000;
+    public static final int BACKGROUND_PROBE_TIMEOUT_MS = 2_500;
+
+    /** Result of probing a camera's RTSP (and fallback Tapo control) port. */
+    public record ProbeOutcome(boolean reachable, String reason) {}
 
     private final JCheckBox lowResCheck = new JCheckBox("Low Res (stream2)", false);
     private final JCheckBox gpuDecodeCheck = new JCheckBox("GPU Decode (NVDEC)", DEFAULT_GPU_DECODE);
@@ -67,6 +75,7 @@ public class ControlPanel extends JPanel {
 
     private final Map<String, Map<String, String>> houseData = new LinkedHashMap<>();
     private final Map<String, String> offlineCameras = new ConcurrentHashMap<>();
+    private final Map<String, String> offlineReasons = new ConcurrentHashMap<>();
     private final Set<String> activeCameraIps = ConcurrentHashMap.newKeySet();
     private volatile boolean showOfflineTiles = false;
     private volatile boolean connectedSessionActive = false;
@@ -340,12 +349,34 @@ public class ControlPanel extends JPanel {
 
     private void probeOfflineCamerasBackground() {
         if (!connectedSessionActive || offlineCameras.isEmpty()) return;
+        List<Map.Entry<String, String>> snapshot = new ArrayList<>(offlineCameras.entrySet());
+        List<CompletableFuture<Map.Entry<Map.Entry<String, String>, ProbeOutcome>>> futures = new ArrayList<>(snapshot.size());
+        for (Map.Entry<String, String> entry : snapshot) {
+            futures.add(CompletableFuture.supplyAsync(
+                    () -> Map.entry(entry, probeCamera(entry.getValue(), BACKGROUND_PROBE_TIMEOUT_MS))));
+        }
+
         List<Map.Entry<String, String>> newlyOnline = new ArrayList<>();
-        for (Map.Entry<String, String> entry : offlineCameras.entrySet()) {
-            if (isPortReachable(entry.getValue(), 554, 1000)) {
-                newlyOnline.add(entry);
+        boolean reasonChanged = false;
+        for (var f : futures) {
+            try {
+                var res = f.get();
+                Map.Entry<String, String> entry = res.getKey();
+                ProbeOutcome outcome = res.getValue();
+                if (outcome.reachable()) {
+                    newlyOnline.add(entry);
+                } else {
+                    String prev = offlineReasons.put(entry.getKey(), outcome.reason());
+                    if (!outcome.reason().equals(prev)) {
+                        reasonChanged = true;
+                        logger.info("Offline camera status update: {} ({}) — {}",
+                                entry.getKey(), entry.getValue(), outcome.reason());
+                    }
+                }
+            } catch (Exception ignored) {
             }
         }
+
         if (!newlyOnline.isEmpty()) {
             SwingUtilities.invokeLater(() -> {
                 String stream = lowResCheck.isSelected() ? "stream2" : "stream1";
@@ -354,13 +385,20 @@ public class ControlPanel extends JPanel {
                 String password = new String(passField.getPassword()).trim();
                 for (Map.Entry<String, String> entry : newlyOnline) {
                     offlineCameras.remove(entry.getKey());
+                    offlineReasons.remove(entry.getKey());
                     activeCameraIps.add(entry.getValue());
                     logger.info("Offline camera came online: {} ({})", entry.getKey(), entry.getValue());
                     videoGridPanel.addLiveCamera(entry.getKey(), entry.getValue(), stream, username, password, useGpu);
                 }
                 notifyCameraStatus();
             });
+        } else if (reasonChanged) {
+            SwingUtilities.invokeLater(this::notifyCameraStatus);
         }
+    }
+
+    public String getOfflineReason(String cameraName) {
+        return cameraName != null ? offlineReasons.get(cameraName) : null;
     }
 
     private void notifyCameraStatus() {
@@ -556,6 +594,57 @@ public class ControlPanel extends JPanel {
         }
     }
 
+    /**
+     * Probes a Tapo camera on RTSP port 554 and, on failure, checks Tapo control port 443
+     * to distinguish Layer-2 LAN/ARP unreachability from RTSP being closed/timed out.
+     */
+    public static ProbeOutcome probeCamera(String ip, int timeoutMs) {
+        return probeCamera(ip, 554, 443, timeoutMs);
+    }
+
+    public static ProbeOutcome probeCamera(String ip, int rtspPort, int controlPort, int timeoutMs) {
+        if (ip == null || ip.isBlank()) {
+            return new ProbeOutcome(false, "Invalid IP");
+        }
+        int clampedTimeout = Math.max(200, timeoutMs);
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(ip.trim(), rtspPort), clampedTimeout);
+            return new ProbeOutcome(true, "Online");
+        } catch (NoRouteToHostException e) {
+            return new ProbeOutcome(false, "LAN/ARP unreachable");
+        } catch (ConnectException e) {
+            int secondaryTimeout = Math.min(clampedTimeout, 1000);
+            if (controlPort > 0 && isHostPortOpen(ip.trim(), controlPort, secondaryTimeout)) {
+                return new ProbeOutcome(false, "RTSP closed (Tapo alive on " + controlPort + ")");
+            }
+            return new ProbeOutcome(false, "RTSP refused");
+        } catch (SocketTimeoutException e) {
+            if (controlPort > 0) {
+                int secondaryTimeout = Math.min(clampedTimeout, 1000);
+                try (Socket ctrl = new Socket()) {
+                    ctrl.connect(new InetSocketAddress(ip.trim(), controlPort), secondaryTimeout);
+                    return new ProbeOutcome(false, "RTSP timeout (Tapo alive on " + controlPort + ")");
+                } catch (NoRouteToHostException nrth) {
+                    return new ProbeOutcome(false, "LAN/ARP unreachable");
+                } catch (Exception ignored) {
+                }
+            }
+            return new ProbeOutcome(false, "LAN/Wi-Fi timeout");
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            return new ProbeOutcome(false, (msg != null && !msg.isBlank()) ? msg : e.getClass().getSimpleName());
+        }
+    }
+
+    private static boolean isHostPortOpen(String ip, int port, int timeoutMs) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(ip, port), timeoutMs);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private void connectPtz(String cameraName, String ip) {
         if (client != null) {
             client.release();
@@ -588,7 +677,8 @@ public class ControlPanel extends JPanel {
         });
     }
 
-    private record DiscoveryResult(Map<String, String> online, Map<String, String> offline) {}
+    private record DiscoveryResult(Map<String, String> online, Map<String, String> offline,
+                                   Map<String, String> reasons) {}
 
     private void connect() {
         if (!videoGridPanel.isModelsReady()) {
@@ -601,6 +691,7 @@ public class ControlPanel extends JPanel {
         videoGridPanel.stop();
         setPtzEnabled(false, false);
         offlineCameras.clear();
+        offlineReasons.clear();
         activeCameraIps.clear();
 
         String selectedHouse = (String) houseCombo.getSelectedItem();
@@ -618,28 +709,34 @@ public class ControlPanel extends JPanel {
         CompletableFuture.supplyAsync(() -> {
             Map<String, String> online = new LinkedHashMap<>();
             Map<String, String> offline = new LinkedHashMap<>();
-            List<CompletableFuture<Map.Entry<Map.Entry<String, String>, Boolean>>> futures = new ArrayList<>();
+            Map<String, String> reasons = new LinkedHashMap<>();
+            List<CompletableFuture<Map.Entry<Map.Entry<String, String>, ProbeOutcome>>> futures = new ArrayList<>();
             for (Map.Entry<String, String> entry : houseCameras.entrySet()) {
-                futures.add(CompletableFuture.supplyAsync(() -> {
-                    boolean ok = isPortReachable(entry.getValue(), 554, 3000);
-                    return Map.entry(entry, ok);
-                }));
+                futures.add(CompletableFuture.supplyAsync(() ->
+                        Map.entry(entry, probeCamera(entry.getValue(), STARTUP_PROBE_TIMEOUT_MS))));
             }
             for (var f : futures) {
                 try {
                     var res = f.get();
-                    if (res.getValue()) {
-                        online.put(res.getKey().getKey(), res.getKey().getValue());
+                    String camName = res.getKey().getKey();
+                    String ip = res.getKey().getValue();
+                    ProbeOutcome outcome = res.getValue();
+                    if (outcome.reachable()) {
+                        online.put(camName, ip);
                     } else {
-                        offline.put(res.getKey().getKey(), res.getKey().getValue());
+                        offline.put(camName, ip);
+                        reasons.put(camName, outcome.reason());
+                        logger.warn("Camera offline during discovery: {} ({}) — {}", camName, ip, outcome.reason());
                     }
                 } catch (Exception ignored) {
                 }
             }
-            return new DiscoveryResult(online, offline);
+            return new DiscoveryResult(online, offline, reasons);
         }).thenAccept(result -> SwingUtilities.invokeLater(() -> {
             offlineCameras.clear();
             offlineCameras.putAll(result.offline());
+            offlineReasons.clear();
+            offlineReasons.putAll(result.reasons());
             activeCameraIps.clear();
             activeCameraIps.addAll(result.online().values());
 
@@ -700,6 +797,7 @@ public class ControlPanel extends JPanel {
     private void disconnect() {
         connectedSessionActive = false;
         offlineCameras.clear();
+        offlineReasons.clear();
         activeCameraIps.clear();
         if (client != null) {
             client.release();

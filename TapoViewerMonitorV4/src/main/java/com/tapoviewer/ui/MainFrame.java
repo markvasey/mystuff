@@ -138,9 +138,16 @@ public class MainFrame extends JFrame {
                 offlineBar.setVisible(false);
             } else {
                 String summary = offlineMap.entrySet().stream()
-                        .map(e -> e.getKey() + " (" + shortIp(e.getValue()) + ")")
+                        .map(e -> {
+                            String reason = controlPanel.getOfflineReason(e.getKey());
+                            String detail = (reason != null && !reason.isBlank())
+                                    ? shortIp(e.getValue()) + ": " + reason
+                                    : shortIp(e.getValue());
+                            return e.getKey() + " (" + detail + ")";
+                        })
                         .collect(Collectors.joining(", "));
                 offlineLabel.setText("  Offline (" + offlineMap.size() + "): " + summary);
+                offlineLabel.setToolTipText("LAN/ARP unreachable = camera not answering on local LAN (try rebooting camera in Tapo app or checking Wi-Fi booster); RTSP closed = check Privacy Mode or Third-Party Compatibility.");
                 offlineBar.setVisible(true);
             }
         }));
@@ -428,7 +435,7 @@ public class MainFrame extends JFrame {
 
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
         actions.setOpaque(false);
-        retryOfflineBtn.setToolTipText("Immediately probe offline cameras (also retries automatically every 30s)");
+        retryOfflineBtn.setToolTipText("Immediately probe offline cameras in parallel (also retries automatically every 15s)");
         retryOfflineBtn.addActionListener(e -> controlPanel.retryOfflineCamerasNow());
         scanLanBtn.setToolTipText("Scan LAN for Tapo cameras that received a new DHCP IP");
         scanLanBtn.addActionListener(e -> controlPanel.scanLanForUnlistedCameras(this));
