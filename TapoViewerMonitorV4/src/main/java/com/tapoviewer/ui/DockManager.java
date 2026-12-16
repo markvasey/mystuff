@@ -112,6 +112,18 @@ public class DockManager {
         public String toString() { return label; }
     }
 
+    /** Formats the action-oriented dock-edge cycle button label (shows the destination edge). */
+    public static String formatMoveEdgeLabel(DockEdge current, boolean horizontal) {
+        DockEdge next = (current != null ? current : DockEdge.OFF).nextDockedEdge();
+        return horizontal ? ("Move → " + next) : ("→" + next.getShortLabel());
+    }
+
+    /** Formats the action-oriented strip-size cycle button label (shows the next size). */
+    public static String formatNextSizeLabel(StripSize current, boolean horizontal) {
+        StripSize next = (current != null ? current : StripSize.MEDIUM).next();
+        return horizontal ? ("Size → " + next) : ("→" + next.getShortLabel());
+    }
+
     private final ExecutorService x11Executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "x11-dock-strut");
         t.setDaemon(true);

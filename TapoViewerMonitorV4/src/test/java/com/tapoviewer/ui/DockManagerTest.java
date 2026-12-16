@@ -52,6 +52,15 @@ public class DockManagerTest {
         assertEquals(StripSize.MEDIUM, StripSize.COMPACT.next());
         assertEquals(StripSize.LARGE, StripSize.MEDIUM.next());
         assertEquals(StripSize.COMPACT, StripSize.LARGE.next());
+
+        // Action-oriented dock header labels show the destination edge / next size
+        assertEquals("→R", DockManager.formatMoveEdgeLabel(DockEdge.LEFT, false));
+        assertEquals("→T", DockManager.formatMoveEdgeLabel(DockEdge.RIGHT, false));
+        assertEquals("Move → Bottom", DockManager.formatMoveEdgeLabel(DockEdge.TOP, true));
+        assertEquals("Move → Left", DockManager.formatMoveEdgeLabel(DockEdge.BOTTOM, true));
+        assertEquals("→M", DockManager.formatNextSizeLabel(StripSize.COMPACT, false));
+        assertEquals("→L", DockManager.formatNextSizeLabel(StripSize.MEDIUM, false));
+        assertEquals("Size → Compact", DockManager.formatNextSizeLabel(StripSize.LARGE, true));
     }
 
     @Test

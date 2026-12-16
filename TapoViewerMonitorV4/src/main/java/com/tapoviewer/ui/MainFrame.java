@@ -731,9 +731,13 @@ public class MainFrame extends JFrame {
 
     private void updateDockHeaderState() {
         boolean horizontal = activeDockEdge.isHorizontal();
+        DockManager.DockEdge nextEdge = activeDockEdge.nextDockedEdge();
+        DockManager.StripSize nextSize = activeDockSize.next();
         dockUndockBtn.setText(horizontal ? "⤢ Undock" : "⤢");
-        dockEdgeCycleBtn.setText(horizontal ? ("Edge: " + activeDockEdge) : activeDockEdge.getShortLabel());
-        dockSizeCycleBtn.setText(horizontal ? ("Size: " + activeDockSize) : activeDockSize.getShortLabel());
+        dockEdgeCycleBtn.setText(DockManager.formatMoveEdgeLabel(activeDockEdge, horizontal));
+        dockEdgeCycleBtn.setToolTipText("Move dock to " + nextEdge + " edge (currently " + activeDockEdge + ")");
+        dockSizeCycleBtn.setText(DockManager.formatNextSizeLabel(activeDockSize, horizontal));
+        dockSizeCycleBtn.setToolTipText("Switch strip size to " + nextSize + " (currently " + activeDockSize + ")");
         dockReserveToggleBtn.setSelected(dockReserveSpace);
         dockReserveToggleBtn.setText(horizontal ? (dockReserveSpace ? "Reserve: ON" : "Float") : (dockReserveSpace ? "Pin" : "Flt"));
         dockReserveToggleBtn.setForeground(dockReserveSpace ? DarkTheme.ACCENT_SKY : DarkTheme.TEXT_MUTED);
