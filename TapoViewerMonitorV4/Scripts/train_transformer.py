@@ -392,7 +392,16 @@ def compute_metrics(eval_pred):
     sens = tp / max(1, tp + fn)
     spec = tn / max(1, tn + fp)
     f1 = (2 * tp) / max(1, 2 * tp + fp + fn)
-    return {"sensitivity": sens, "specificity": spec, "f1": f1, "fp": fp, "fn": fn}
+    # Balance F1 with high specificity so 24/7 multi-camera monitoring avoids low-specificity checkpoints
+    selection_score = 0.5 * f1 + 0.5 * spec
+    return {
+        "sensitivity": sens,
+        "specificity": spec,
+        "f1": f1,
+        "selection_score": selection_score,
+        "fp": fp,
+        "fn": fn,
+    }
 
 
 class CustomLoggingCallback(TrainerCallback):
@@ -406,8 +415,9 @@ class CustomLoggingCallback(TrainerCallback):
             )
         elif "eval_loss" in logs:
             print(
-                f"  [EVAL] Loss: {logs['eval_loss']:.4f} | F1: {logs.get('eval_f1', 0):.3f} | "
-                f"Sens: {logs.get('eval_sensitivity', 0):.3f} | Spec: {logs.get('eval_specificity', 0):.3f}"
+                f"  [EVAL] Loss: {logs['eval_loss']:.4f} | Score: {logs.get('eval_selection_score', 0):.3f} | "
+                f"F1: {logs.get('eval_f1', 0):.3f} | Sens: {logs.get('eval_sensitivity', 0):.3f} | "
+                f"Spec: {logs.get('eval_specificity', 0):.3f}"
             )
 
 
@@ -490,7 +500,7 @@ def main():
         dataloader_num_workers=0,
         report_to="none",
         load_best_model_at_end=True,
-        metric_for_best_model="f1",
+        metric_for_best_model="selection_score",
         greater_is_better=True,
         remove_unused_columns=False,
         label_names=["labels"],
