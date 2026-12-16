@@ -29,7 +29,7 @@ Two complementary detection engines run on every processed frame inside a unifie
 ## 🚀 Key Features (V4)
 
 ### AI, GPU & Streaming Pipeline
-- **GPU Pose Estimation (YOLOv8-Pose):** Shared thread-safe ONNX Runtime GPU session (`CUDAExecutionProvider`) with automatic CPU fallback and zero-copy NPP GPU preprocessing (`cudaMemcpy2DAsync` + thread-local `NppStreamContext` + `hwc_to_chw_kernel`).
+- **GPU Pose Estimation (YOLO11s-Pose):** Shared thread-safe ONNX Runtime GPU session (`CUDAExecutionProvider`) with automatic CPU fallback and reusable-buffer CPU / NPP GPU letterbox preprocessing (17 COCO keypoints, `[1, 56, 8400]`, IR v9 / opset 19).
 - **v2 85-D Spatio-Temporal Seizure Transformer:** Upgraded from v1 51-D raw frame coordinates to **85-D body-centric + velocity features** (camera-position & resolution invariant, auto-detected by `SeizureDetector` at runtime). Exported as a single self-contained ONNX file (`IR v8`, `opset 17`, 526 KB).
 - **Decoupled RTSP Decode & AI Worker:** Each `VideoPanel` separates RTSP decoding (`rtsp-grabber-*`) from AI inference (`ai-worker-*`) via a drop-oldest frame slot, eliminating frame-rate stutter and exponential-backoff auto-reconnecting on stream drops.
 - **NVDEC Hardware Decode with Network-Error Resilience:** Uses `h264_cuvid` GPU decoding when available. Transient Wi-Fi/TCP errors (`-110`, `-111`, `-113`, `avformat_open_input`) keep NVDEC enabled on reconnect instead of permanently downgrading to CPU; true codec failures gracefully fall back to CPU decode. RTSP credentials are redacted (`****`) in all error logs and UI messages.
@@ -140,7 +140,7 @@ cp seizure_transformer_v2.onnx src/main/resources/seizure_transformer.onnx
 | Class | Package | Responsibility |
 | :--- | :--- | :--- |
 | `CudaBridge` | `math` | Panama FFM bindings to `libseizure_cuda.so` (NPP GPU preprocessing & occlusion L1 pixel motion). |
-| `YoloPoseDetector` | `math` | Shared synchronized ONNX Runtime YOLOv8-Pose session (CUDA EP with CPU fallback). |
+| `YoloPoseDetector` | `math` | Shared synchronized ONNX Runtime YOLO11s-Pose session (CUDA EP with CPU fallback). |
 | `SeizureDetector` | `math` | Shared thread-safe ONNX Runtime Seizure Transformer session; auto-detects 51-D vs 85-D models. |
 | `TrackingPipeline` | `math` | IoU tracking, aligned `320×180` Visual Pixel-Change Gate, raw-pixel-gated joint velocity, seated posture guard, ROI/Dead-Zone filtering, and Transformer fusion. |
 | `TrackedPerson` | `model` | Per-person FFT & Transformer state machine, 32-frame 85-D circular buffer, EMA/hysteresis, static-object filter, and sparkline telemetry. |

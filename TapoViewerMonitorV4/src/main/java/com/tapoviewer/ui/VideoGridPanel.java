@@ -242,7 +242,7 @@ public class VideoGridPanel extends JPanel {
                 long elapsedMs = System.currentTimeMillis() - t0;
                 String yoloEp = yolo.isCudaEnabled() ? "CUDA" : "CPU";
                 String txEp = tx.isCudaEnabled() ? "CUDA" : "CPU";
-                String summary = String.format("AI Ready (%dms) | YOLO: %s | TX: %s (%d-D)",
+                String summary = String.format("AI Ready (%dms) | YOLO11s: %s | TX: %s (%d-D)",
                         elapsedMs, yoloEp, txEp, tx.getExpectedFeatureDim());
                 logger.info(summary);
                 return summary;
@@ -274,7 +274,7 @@ public class VideoGridPanel extends JPanel {
     public void setOnModelsReadyListener(Consumer<String> listener) {
         this.onModelsReadyListener = listener;
         if (modelsReady && listener != null && sharedDetector != null && sharedSeizureDetector != null) {
-            String summary = String.format("AI Ready | YOLO: %s | TX: %s (%d-D)",
+            String summary = String.format("AI Ready | YOLO11s: %s | TX: %s (%d-D)",
                     sharedDetector.isCudaEnabled() ? "CUDA" : "CPU",
                     sharedSeizureDetector.isCudaEnabled() ? "CUDA" : "CPU",
                     sharedSeizureDetector.getExpectedFeatureDim());

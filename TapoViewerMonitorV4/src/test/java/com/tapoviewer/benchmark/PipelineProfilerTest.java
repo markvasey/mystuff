@@ -366,7 +366,7 @@ public class PipelineProfilerTest {
         System.out.println("\n--- YOLO Internal Sub-Stage Breakdown (150 frames, CUDA=" + useCuda + ") ---");
         OrtEnvironment env = OrtEnvironment.getEnvironment();
         byte[] modelBytes;
-        try (InputStream is = YoloPoseDetector.class.getResourceAsStream("/yolov8n-pose.onnx")) {
+        try (InputStream is = YoloPoseDetector.class.getResourceAsStream(YoloPoseDetector.MODEL_RESOURCE)) {
             assertNotNull(is);
             modelBytes = is.readAllBytes();
         }

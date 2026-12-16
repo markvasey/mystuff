@@ -147,4 +147,27 @@ public class PersonDetectionVerifierTest {
         assertEquals(0, tiny.y());
         assertTrue(tiny.width() >= 32);
     }
+
+    @Test
+    public void testYolo11sPoseModelLoadedAndSmokeDetect() throws Exception {
+        assertEquals("yolo11s-pose", YoloPoseDetector.MODEL_NAME);
+        assertEquals("/yolo11s-pose.onnx", YoloPoseDetector.MODEL_RESOURCE);
+        try (java.io.InputStream is = YoloPoseDetector.class.getResourceAsStream(YoloPoseDetector.MODEL_RESOURCE)) {
+            assertNotNull(is, "yolo11s-pose.onnx must be bundled on classpath");
+            byte[] bytes = is.readAllBytes();
+            assertTrue(bytes.length > 30_000_000, "Expected full yolo11s-pose.onnx (>30 MB), got " + bytes.length);
+        }
+
+        try (YoloPoseDetector detector = new YoloPoseDetector()) {
+            assertEquals("yolo11s-pose", detector.getModelName());
+            Mat blank = new Mat(360, 640, CV_8UC3, new Scalar(20, 20, 20, 0));
+            try {
+                List<PoseDetection> dets = detector.detect(blank, 0.45f, 0.45f);
+                assertNotNull(dets);
+                assertTrue(dets.isEmpty(), "Blank dark frame should produce 0 detections on yolo11s-pose");
+            } finally {
+                blank.release();
+            }
+        }
+    }
 }

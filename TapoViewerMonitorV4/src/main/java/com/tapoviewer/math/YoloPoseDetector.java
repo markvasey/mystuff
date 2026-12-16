@@ -18,7 +18,7 @@ import static org.bytedeco.opencv.global.opencv_imgproc.INTER_LINEAR;
 import static org.bytedeco.opencv.global.opencv_imgproc.resize;
 
 /**
- * YOLOv8-pose detector running via ONNX Runtime (CUDA EP with automatic CPU fallback).
+ * YOLO11s-pose detector running via ONNX Runtime (CUDA EP with automatic CPU fallback).
  *
  * <p>When an NVIDIA CUDA device is active, preprocessing runs on the GPU via
  * {@link CudaBridge#preprocessFrameForYolo} (single fused letterbox + BGR→RGB + /255 + CHW kernel).
@@ -27,6 +27,8 @@ import static org.bytedeco.opencv.global.opencv_imgproc.resize;
  */
 public class YoloPoseDetector implements AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(YoloPoseDetector.class);
+    public static final String MODEL_NAME = "yolo11s-pose";
+    public static final String MODEL_RESOURCE = "/yolo11s-pose.onnx";
     private static final int INPUT_SIZE = 640;
     private static final float LETTERBOX_PAD_VAL = 114.0f / 255.0f;
 
@@ -81,7 +83,7 @@ public class YoloPoseDetector implements AutoCloseable {
     }
 
     /**
-     * Creates a YOLOv8-pose detector. Inference uses CUDA EP when available (with CPU fallback).
+     * Creates a YOLO11s-pose detector. Inference uses CUDA EP when available (with CPU fallback).
      *
      * @param preferCudaPreprocess if {@code true}, runs frame letterboxing via {@code CudaBridge}
      *                             (adds a D→H→H→D PCIe round-trip unless IO-bound); {@code false}
@@ -92,9 +94,9 @@ public class YoloPoseDetector implements AutoCloseable {
         try {
             this.env = OrtEnvironment.getEnvironment();
             byte[] modelBytes;
-            try (InputStream is = YoloPoseDetector.class.getResourceAsStream("/yolov8n-pose.onnx")) {
+            try (InputStream is = YoloPoseDetector.class.getResourceAsStream(MODEL_RESOURCE)) {
                 if (is == null) {
-                    throw new RuntimeException("Could not find yolov8n-pose.onnx in resources.");
+                    throw new RuntimeException("Could not find " + MODEL_RESOURCE + " in resources.");
                 }
                 modelBytes = is.readAllBytes();
             }
@@ -108,11 +110,11 @@ public class YoloPoseDetector implements AutoCloseable {
                 cudaOpts.addCUDA(0);
                 createdSession = env.createSession(modelBytes, cudaOpts);
                 cudaOk = true;
-                logger.info("YoloPoseDetector: CUDA Execution Provider initialized successfully (preprocess={}).",
-                        preferCudaPreprocess ? "CUDA" : "CPU");
+                logger.info("YoloPoseDetector [{}]: CUDA Execution Provider initialized successfully (preprocess={}).",
+                        MODEL_NAME, preferCudaPreprocess ? "CUDA" : "CPU");
             } catch (Exception cudaEx) {
-                logger.warn("YoloPoseDetector: CUDA EP unavailable ({}), falling back to CPU.",
-                        compactError(cudaEx));
+                logger.warn("YoloPoseDetector [{}]: CUDA EP unavailable ({}), falling back to CPU.",
+                        MODEL_NAME, compactError(cudaEx));
             }
 
             // Attempt 2: Clean CPU Execution Provider fallback (e.g., eGPU unplugged)
@@ -120,7 +122,7 @@ public class YoloPoseDetector implements AutoCloseable {
                 try (OrtSession.SessionOptions cpuOpts = new OrtSession.SessionOptions()) {
                     cpuOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
                     createdSession = env.createSession(modelBytes, cpuOpts);
-                    logger.info("YoloPoseDetector: CPU Execution Provider initialized successfully.");
+                    logger.info("YoloPoseDetector [{}]: CPU Execution Provider initialized successfully.", MODEL_NAME);
                 }
             }
 
@@ -142,6 +144,10 @@ public class YoloPoseDetector implements AutoCloseable {
             return (end > idx) ? msg.substring(idx, end).trim() : msg.substring(idx).trim();
         }
         return msg.length() > 140 ? msg.substring(0, 140) + "..." : msg;
+    }
+
+    public String getModelName() {
+        return MODEL_NAME;
     }
 
     public boolean isCudaEnabled() {
@@ -173,7 +179,7 @@ public class YoloPoseDetector implements AutoCloseable {
                 mat, raw, crop -> detectRaw(crop, PersonDetectionVerifier.CROP_VERIFY_MIN_CONF, iouThreshold));
     }
 
-    /** Raw single-pass YOLOv8-pose inference + NMS without Layer 1/2 artifact verification. */
+    /** Raw single-pass YOLO11s-pose inference + NMS without Layer 1/2 artifact verification. */
     public List<PoseDetection> detectRaw(Mat mat, float confThreshold, float iouThreshold) {
         int origW = mat.cols();
         int origH = mat.rows();
