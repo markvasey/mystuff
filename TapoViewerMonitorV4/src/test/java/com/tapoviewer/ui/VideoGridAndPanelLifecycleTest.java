@@ -237,10 +237,84 @@ public class VideoGridAndPanelLifecycleTest {
             panel.setAiMonitoringEnabled(false);
             assertFalse(panel.isAiMonitoringEnabled());
             assertFalse(panel.hasActivePerson());
+
+            // Test screen-lock rendering pause flag
+            assertFalse(panel.isScreenLocked());
+            panel.setScreenLocked(true);
+            assertTrue(panel.isScreenLocked());
+            panel.setScreenLocked(false);
+            assertFalse(panel.isScreenLocked());
+
             panel.clearZones();
         } finally {
             g2.dispose();
             panel.release();
+        }
+    }
+
+    @Test
+    public void testScreenLockMonitorParsingAndTransitions() {
+        assertTrue(ScreenLockMonitor.parseScreenSaverOutput("(true,)"));
+        assertTrue(ScreenLockMonitor.parseScreenSaverOutput("  (TRUE,) \n"));
+        assertTrue(ScreenLockMonitor.parseScreenSaverOutput("true"));
+        assertFalse(ScreenLockMonitor.parseScreenSaverOutput("(false,)"));
+        assertFalse(ScreenLockMonitor.parseScreenSaverOutput("false"));
+        assertFalse(ScreenLockMonitor.parseScreenSaverOutput(""));
+        assertFalse(ScreenLockMonitor.parseScreenSaverOutput(null));
+
+        ScreenLockMonitor monitor = new ScreenLockMonitor();
+        List<Boolean> events = new ArrayList<>();
+        monitor.addListener(events::add);
+
+        assertFalse(monitor.isScreenLocked());
+        monitor.updateLockedState(false); // no change -> no event
+        assertTrue(events.isEmpty());
+
+        monitor.updateLockedState(true);
+        assertTrue(monitor.isScreenLocked());
+        assertEquals(List.of(true), events);
+
+        monitor.updateLockedState(true); // duplicate -> ignored
+        assertEquals(List.of(true), events);
+
+        monitor.updateLockedState(false);
+        assertFalse(monitor.isScreenLocked());
+        assertEquals(List.of(true, false), events);
+
+        // stop() is safe even when never started
+        monitor.stop();
+        assertFalse(monitor.isScreenLocked());
+    }
+
+    @Test
+    public void testRtspEndpointReachabilityPreProbe() throws Exception {
+        int port;
+        try (java.net.ServerSocket server = new java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))) {
+            port = server.getLocalPort();
+            String liveMrl = "rtsp://admin:secret@127.0.0.1:" + port + "/stream1";
+            assertTrue(VideoPanel.isRtspEndpointReachable(liveMrl, 500),
+                    "Listening local TCP port should be reported reachable");
+        }
+        // After closing the ServerSocket, the same port should fail quickly
+        String closedMrl = "rtsp://admin:secret@127.0.0.1:" + port + "/stream1";
+        assertFalse(VideoPanel.isRtspEndpointReachable(closedMrl, 500),
+                "Closed local TCP port should be reported unreachable");
+
+        // Non-RTSP paths pass through untouched so local file playback still works
+        assertTrue(VideoPanel.isRtspEndpointReachable("/tmp/sample.mp4", 500));
+        assertTrue(VideoPanel.isRtspEndpointReachable(null, 500));
+    }
+
+    @Test
+    public void testVideoGridScreenLockPropagation() throws Exception {
+        VideoGridPanel grid = new VideoGridPanel();
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                grid.setScreenLocked(true);
+                grid.setScreenLocked(false);
+            });
+        } finally {
+            grid.release();
         }
     }
 

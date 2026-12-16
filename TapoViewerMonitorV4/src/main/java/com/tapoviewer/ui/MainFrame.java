@@ -26,6 +26,7 @@ public class MainFrame extends JFrame {
     private final WhatsAppAlertService whatsAppAlertService = new WhatsAppAlertService();
     private final AppConfigStore appConfigStore = new AppConfigStore();
     private final SystemTelemetryMonitor telemetryMonitor = new SystemTelemetryMonitor();
+    private final ScreenLockMonitor screenLockMonitor = new ScreenLockMonitor();
     private final JSplitPane splitPane;
 
     // Top alert & AI status toolbar
@@ -91,6 +92,11 @@ public class MainFrame extends JFrame {
                     : (peak >= 70.0 ? DarkTheme.STATUS_WARN : DarkTheme.TEXT_MUTED));
         }));
         telemetryMonitor.start();
+
+        screenLockMonitor.addListener(locked -> SwingUtilities.invokeLater(() -> {
+            videoGridPanel.setScreenLocked(locked);
+        }));
+        screenLockMonitor.start();
 
         // Left pane: Grid/Pagination bar + VideoGridPanel + Offline camera bar
         JPanel leftWorkspace = new JPanel(new BorderLayout());
@@ -210,6 +216,7 @@ public class MainFrame extends JFrame {
         // 3. Release resources cleanly off the EDT (parallel camera stop + ONNX + GOWA cleanup)
         Thread cleanup = new Thread(() -> {
             try {
+                screenLockMonitor.stop();
                 telemetryMonitor.shutdown();
                 controlPanel.release();
                 alarmManager.shutdown();

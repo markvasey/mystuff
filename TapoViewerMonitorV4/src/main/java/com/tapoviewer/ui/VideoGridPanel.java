@@ -208,6 +208,7 @@ public class VideoGridPanel extends JPanel {
     private TrackedPerson.TransformerMode transformerMode = TrackedPerson.TransformerMode.CORROBORATE;
     private double warningDelaySec = TrackedPerson.DEFAULT_WARNING_DELAY_SEC;
     private double confirmAfterWarningSec = TrackedPerson.DEFAULT_CONFIRM_AFTER_WARNING_SEC;
+    private volatile boolean screenLocked = false;
     private final ZoneStore zoneStore = new ZoneStore();
 
     private final JLabel statusLabel;
@@ -342,6 +343,16 @@ public class VideoGridPanel extends JPanel {
         this.confirmAfterWarningSec = Math.max(0.0, confirmAfterWarningSec);
         for (VideoPanel p : videoPanels) {
             p.setEscalationDelays(this.warningDelaySec, this.confirmAfterWarningSec);
+        }
+    }
+
+    public void setScreenLocked(boolean locked) {
+        this.screenLocked = locked;
+        for (VideoPanel p : videoPanels) {
+            p.setScreenLocked(locked);
+        }
+        if (!locked) {
+            repaint();
         }
     }
 
@@ -555,6 +566,7 @@ public class VideoGridPanel extends JPanel {
         panel.setZoneStore(zoneStore);
         panel.setTransformerMode(transformerMode);
         panel.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
+        panel.setScreenLocked(screenLocked);
         panel.setShowSkeleton(showSkeleton);
         panel.setShowDebugStats(showDebugStats);
         panel.setShowSparkline(showSparkline);

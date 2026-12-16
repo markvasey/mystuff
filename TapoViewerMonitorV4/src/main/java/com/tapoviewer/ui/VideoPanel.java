@@ -216,10 +216,16 @@ public class VideoPanel extends JPanel {
     private volatile int frameWidth = 0;
     private volatile int frameHeight = 0;
     private volatile long lastFrameWallMs = 0L;
+    private volatile long lastForcedReconnectMs = 0L;
+    private volatile boolean screenLocked = false;
     private volatile String activeMrl = null;
     private volatile boolean activePreferGpuDecode = false;
     private final AtomicLong streamGeneration = new AtomicLong(0L);
     private Timer streamWatchdogTimer;
+
+    private static final long FORCED_RECONNECT_COOLDOWN_MS = 15_000L;
+    private static final int RTSP_PRE_PROBE_TIMEOUT_MS = 1_500;
+    private static final int MAX_RECONNECT_BACKOFF_SEC = 30;
 
     private Thread grabberThread;
     private Thread inferenceThread;
@@ -382,6 +388,12 @@ public class VideoPanel extends JPanel {
         String mrl = this.activeMrl;
         if (mrl == null) return;
 
+        long nowMs = System.currentTimeMillis();
+        if ((nowMs - lastForcedReconnectMs) < FORCED_RECONNECT_COOLDOWN_MS) {
+            return;
+        }
+        lastForcedReconnectMs = nowMs;
+
         long nextGen = streamGeneration.incrementAndGet();
         lastFrameWallMs = 0L;
         liveStreamFps = 0.0;
@@ -389,7 +401,9 @@ public class VideoPanel extends JPanel {
         connectionError = statusMessage;
         trackingPipeline.reset();
         renderList.clear();
-        repaint();
+        if (!screenLocked) {
+            repaint();
+        }
 
         Thread oldGrabber = this.grabberThread;
         if (oldGrabber != null) {
@@ -602,6 +616,22 @@ public class VideoPanel extends JPanel {
         trackingPipeline.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
     }
 
+    /**
+     * Pauses unnecessary Swing display scaling and X11 repaints while the desktop screen
+     * is locked, keeping RTSP decoding, YOLO inference, seizure escalation, and alerts live.
+     */
+    public void setScreenLocked(boolean locked) {
+        boolean prev = this.screenLocked;
+        this.screenLocked = locked;
+        if (prev && !locked) {
+            repaint();
+        }
+    }
+
+    public boolean isScreenLocked() {
+        return screenLocked;
+    }
+
     public boolean isAiMonitoringEnabled() {
         return aiMonitoringEnabled;
     }
@@ -736,7 +766,9 @@ public class VideoPanel extends JPanel {
                             break;
                         }
                     }
-                    repaint();
+                    if (!screenLocked) {
+                        repaint();
+                    }
                 }
             } catch (Exception e) {
                 logger.warn("[{}] AI inference frame error: {}", cameraName, e.getMessage());
@@ -755,11 +787,24 @@ public class VideoPanel extends JPanel {
 
     private void runGrabberLoop(String mrl, boolean preferGpuDecode, long myGen) {
         int backoffSec = 2;
+        int consecutiveFailures = 0;
         boolean allowGpuAttempt = preferGpuDecode;
 
         while (running && myGen == streamGeneration.get()) {
             FFmpegFrameGrabber localGrabber = null;
             try {
+                // Fast lock-free TCP pre-probe before FFmpegFrameGrabber.start() so an offline
+                // camera never enters avformat_open_input() holding JavaCV's global avcodec.class lock.
+                if (!isRtspEndpointReachable(mrl, RTSP_PRE_PROBE_TIMEOUT_MS)) {
+                    consecutiveFailures++;
+                    if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0) {
+                        logger.warn("[{}] RTSP port unreachable (attempt #{}) — skipping FFmpeg open until reachable.",
+                                cameraName, consecutiveFailures);
+                    }
+                    connectionError = "Camera unreachable — retrying...";
+                    throw new java.net.SocketTimeoutException("RTSP port unreachable (pre-probe)");
+                }
+
                 localGrabber = createConfiguredGrabber(mrl, allowGpuAttempt);
                 try {
                     localGrabber.start();
@@ -782,6 +827,7 @@ public class VideoPanel extends JPanel {
                 if (!running || myGen != streamGeneration.get()) break;
 
                 backoffSec = 2; // Reset backoff on successful connect
+                consecutiveFailures = 0;
                 frameWidth = localGrabber.getImageWidth();
                 frameHeight = localGrabber.getImageHeight();
                 lastFrameWallMs = System.currentTimeMillis();
@@ -824,7 +870,7 @@ public class VideoPanel extends JPanel {
                         ClipRecorder rec = this.activeRecorder;
                         boolean needRec = rec != null && rec.isRecording();
                         boolean needAi = aiMonitoringEnabled && (frameIdx == 1 || frameIdx % 2 != 0);
-                        boolean visibleOnScreen = isShowing() && getWidth() > 16 && getHeight() > 16;
+                        boolean visibleOnScreen = !screenLocked && isShowing() && getWidth() > 16 && getHeight() > 16;
                         boolean needFreezeCheck = freezeDetector.needsSample(nowWallMs);
                         boolean needSnapshotCheck = !renderList.isEmpty();
 
@@ -907,9 +953,14 @@ public class VideoPanel extends JPanel {
                 }
             } catch (Exception e) {
                 if (!running || myGen != streamGeneration.get()) break;
+                consecutiveFailures++;
                 String safeErr = sanitizeCredentials(e.getMessage());
-                logger.warn("[{}] Stream error: {}", cameraName, safeErr);
-                connectionError = formatConnectionError(safeErr);
+                if (!(e instanceof java.net.SocketTimeoutException && "RTSP port unreachable (pre-probe)".equals(e.getMessage()))) {
+                    if (consecutiveFailures <= 2 || consecutiveFailures % 10 == 0) {
+                        logger.warn("[{}] Stream error (attempt #{}): {}", cameraName, consecutiveFailures, safeErr);
+                    }
+                    connectionError = formatConnectionError(safeErr);
+                }
             } finally {
                 safeReleaseGrabber(localGrabber);
             }
@@ -922,12 +973,16 @@ public class VideoPanel extends JPanel {
             lastFrameWallMs = 0L;
             trackingPipeline.reset();
             renderList.clear();
-            repaint();
+            if (!screenLocked) {
+                repaint();
+            }
 
-            // Exponential backoff reconnect loop (2s → 4s → 8s → 15s)
+            // Exponential backoff reconnect loop (2s → 4s → 8s → 16s → 30s)
             for (int s = backoffSec; s > 0 && running && myGen == streamGeneration.get(); s--) {
                 connectionError = "Reconnecting in " + s + "s...";
-                repaint();
+                if (!screenLocked) {
+                    repaint();
+                }
                 try {
                     Thread.sleep(1000);
                 } catch (InterruptedException ie) {
@@ -935,7 +990,7 @@ public class VideoPanel extends JPanel {
                     break;
                 }
             }
-            backoffSec = Math.min(15, backoffSec * 2);
+            backoffSec = Math.min(MAX_RECONNECT_BACKOFF_SEC, backoffSec * 2);
         }
 
         // Clean panel visual state when stopped (only if still the active stream generation)
@@ -945,7 +1000,36 @@ public class VideoPanel extends JPanel {
             lastFrameWallMs = 0L;
             trackingPipeline.reset();
             renderList.clear();
-            repaint();
+            if (!screenLocked) {
+                repaint();
+            }
+        }
+    }
+
+    /**
+     * Performs a fast lock-free TCP connect probe against the RTSP host:port in {@code mrl}.
+     * Prevents offline/unreachable cameras from calling {@code FFmpegFrameGrabber.start()}
+     * and holding JavaCV's JVM-wide {@code synchronized (avcodec.class)} lock across all cameras.
+     */
+    public static boolean isRtspEndpointReachable(String mrl, int timeoutMs) {
+        if (mrl == null || !mrl.startsWith("rtsp://")) {
+            return true; // Non-RTSP local file / test input — allow FFmpeg to open directly
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(mrl);
+            String host = uri.getHost();
+            int port = (uri.getPort() > 0) ? uri.getPort() : 554;
+            if (host == null || host.isBlank()) {
+                return true;
+            }
+            try (java.net.Socket socket = new java.net.Socket()) {
+                socket.connect(new java.net.InetSocketAddress(host, port), Math.max(100, timeoutMs));
+                return true;
+            }
+        } catch (IllegalArgumentException e) {
+            return true; // Unparseable credentials/characters — let FFmpeg handle it
+        } catch (Exception e) {
+            return false;
         }
     }
 

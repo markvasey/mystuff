@@ -49,8 +49,20 @@ python3 -c "import os; os.setxattr('target', 'user.com.dropbox.ignored', b'1')" 
 ) 200>/tmp/tapoviewer-build.lock
 
 # 6. Launch Application (target/classes takes precedence over TapoViewer.jar for instant rebuilds)
-exec java --add-modules jdk.incubator.vector \
-     --enable-native-access ALL-UNNAMED \
-     -Djava.library.path="$SCRIPT_DIR" \
-     -cp "$SCRIPT_DIR/target/classes:$SCRIPT_DIR/target/TapoViewer.jar" \
-     com.tapoviewer.TapoViewerMonitorApp "$@"
+#    - systemd-inhibit blocks OS s2idle suspend while monitoring (screen still locks/blanks for privacy)
+#    - -Dsun.java2d.xrender=false avoids X11/NVIDIA DPMS lock/wake EDT blit freezes
+JAVA_CMD=(
+    java --add-modules jdk.incubator.vector
+    --enable-native-access ALL-UNNAMED
+    -Dsun.java2d.xrender=false
+    -Djava.library.path="$SCRIPT_DIR"
+    -cp "$SCRIPT_DIR/target/classes:$SCRIPT_DIR/target/TapoViewer.jar"
+    com.tapoviewer.TapoViewerMonitorApp "$@"
+)
+
+if command -v systemd-inhibit >/dev/null 2>&1; then
+    exec systemd-inhibit --what=sleep --who="TapoViewerMonitor V4" \
+         --why="Active seizure monitoring" --mode=block "${JAVA_CMD[@]}"
+else
+    exec "${JAVA_CMD[@]}"
+fi
