@@ -289,7 +289,7 @@ public class VideoPanel extends JPanel {
             this.trackingPipeline.setUseCudaMotion(yoloDetector.isCudaEnabled());
         }
         setBackground(DarkTheme.BG_DARKEST);
-        setLayout(new BorderLayout());
+        setLayout(null);
         installRecordButtonOverlay();
         installZoneDrawingMouseHandler();
     }
@@ -353,17 +353,50 @@ public class VideoPanel extends JPanel {
         recordButton.setToolTipText("Record 30s clip to TestVideos/Recorded");
         recordButton.addActionListener(e -> toggleRecording());
 
-        JPanel southBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 8));
-        southBar.setOpaque(false);
-        southBar.setFocusable(false);
-        southBar.add(recordButton);
-        add(southBar, BorderLayout.SOUTH);
+        add(recordButton);
+        positionRecordButton();
 
         recordingUiTimer = new Timer(250, e -> updateRecordButtonState());
         recordingUiTimer.setRepeats(true);
 
         streamWatchdogTimer = new Timer(1000, e -> checkStreamStallWatchdog());
         streamWatchdogTimer.setRepeats(true);
+    }
+
+    @Override
+    public void doLayout() {
+        positionRecordButton();
+    }
+
+    /**
+     * Computes bottom-right overlay bounds for the {@code REC} button anchored to the actual
+     * drawn video rectangle (avoiding floating in letterbox margins on tall/wide tiles).
+     */
+    public static Rectangle computeRecordButtonBounds(int panelW, int panelH, Rectangle videoDrawRect,
+                                                      int btnW, int btnH, int margin) {
+        int anchorX;
+        int anchorY;
+        if (videoDrawRect != null && videoDrawRect.width > 0 && videoDrawRect.height > 0) {
+            anchorX = videoDrawRect.x + videoDrawRect.width - btnW - margin;
+            anchorY = videoDrawRect.y + videoDrawRect.height - btnH - margin;
+        } else {
+            anchorX = panelW - btnW - margin;
+            anchorY = panelH - btnH - margin;
+        }
+        int x = Math.max(0, Math.min(anchorX, Math.max(0, panelW - btnW)));
+        int y = Math.max(0, Math.min(anchorY, Math.max(0, panelH - btnH)));
+        return new Rectangle(x, y, btnW, btnH);
+    }
+
+    private void positionRecordButton() {
+        if (recordButton == null) return;
+        Dimension pref = recordButton.getPreferredSize();
+        int btnW = (pref != null && pref.width > 0) ? pref.width : 86;
+        int btnH = (pref != null && pref.height > 0) ? pref.height : 26;
+        Rectangle target = computeRecordButtonBounds(getWidth(), getHeight(), lastVideoDrawRect, btnW, btnH, 8);
+        if (!target.equals(recordButton.getBounds())) {
+            recordButton.setBounds(target);
+        }
     }
 
     private void checkStreamStallWatchdog() {
@@ -1173,6 +1206,7 @@ public class VideoPanel extends JPanel {
             int vx = (panelW - newW) / 2;
             int vy = (panelH - newH) / 2;
             lastVideoDrawRect = new Rectangle(vx, vy, newW, newH);
+            positionRecordButton();
 
             // Fast 1:1 blit when pre-scaled to exact tile size; bilinear only if panel just resized
             if (newW == imgW && newH == imgH) {

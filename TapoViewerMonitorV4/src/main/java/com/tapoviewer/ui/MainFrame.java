@@ -669,14 +669,14 @@ public class MainFrame extends JFrame {
     }
 
     private JPanel buildDockHeaderBar() {
-        JPanel bar = new JPanel(new BorderLayout(4, 0));
+        JPanel bar = new JPanel(new BorderLayout(2, 0));
         bar.setBackground(DarkTheme.BG_SURFACE);
         bar.setBorder(BorderFactory.createCompoundBorder(
                 BorderFactory.createMatteBorder(0, 0, 1, 0, DarkTheme.BORDER_SUBTLE),
-                BorderFactory.createEmptyBorder(3, 4, 3, 4)));
+                BorderFactory.createEmptyBorder(3, 3, 3, 3)));
 
-        Insets tight = new Insets(1, 4, 1, 4);
-        Font miniFont = new Font("SansSerif", Font.BOLD, 11);
+        Insets tight = new Insets(1, 3, 1, 3);
+        Font miniFont = new Font("SansSerif", Font.BOLD, 10);
 
         for (AbstractButton b : new AbstractButton[]{
                 dockUndockBtn, dockEdgeCycleBtn, dockSizeCycleBtn, dockReserveToggleBtn, dockAckBtn, dockMuteBtn}) {
@@ -711,14 +711,14 @@ public class MainFrame extends JFrame {
         dockStatusLabel.setForeground(DarkTheme.STATUS_OK);
         dockStatusLabel.setHorizontalAlignment(SwingConstants.CENTER);
 
-        JPanel leftControls = new JPanel(new FlowLayout(FlowLayout.LEFT, 3, 0));
+        JPanel leftControls = new JPanel(new FlowLayout(FlowLayout.LEFT, 2, 0));
         leftControls.setOpaque(false);
         leftControls.add(dockUndockBtn);
         leftControls.add(dockEdgeCycleBtn);
         leftControls.add(dockSizeCycleBtn);
         leftControls.add(dockReserveToggleBtn);
 
-        JPanel rightControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 3, 0));
+        JPanel rightControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 2, 0));
         rightControls.setOpaque(false);
         rightControls.add(dockAckBtn);
         rightControls.add(dockMuteBtn);
@@ -755,12 +755,12 @@ public class MainFrame extends JFrame {
                         : String.format("MONITORING — %d cameras", lastPageState.totalCameras()));
             } else {
                 dockStatusLabel.setText(lastPageState.occupiedOnly()
-                        ? String.format("● %d/%d", lastPageState.visibleCameras(), lastPageState.totalCameras())
-                        : String.format("● %dc", lastPageState.totalCameras()));
+                        ? String.format("%d/%d", lastPageState.visibleCameras(), lastPageState.totalCameras())
+                        : String.format("%dc", lastPageState.totalCameras()));
             }
         } else {
             dockStatusLabel.setForeground(DarkTheme.STATUS_OK);
-            dockStatusLabel.setText(horizontal ? "MONITORING — NORMAL" : "● OK");
+            dockStatusLabel.setText(horizontal ? "MONITORING — NORMAL" : "OK");
         }
     }
 

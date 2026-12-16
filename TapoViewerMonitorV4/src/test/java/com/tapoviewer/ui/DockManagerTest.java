@@ -118,6 +118,27 @@ public class DockManagerTest {
         assertArrayEquals(new int[]{1, 1}, VideoGridPanel.computeStripDimensions(0, VideoGridPanel.StripOrientation.VERTICAL));
         assertArrayEquals(new int[]{2, 2}, VideoGridPanel.computeStripDimensions(4, VideoGridPanel.StripOrientation.NONE));
 
+        // 2 cameras in a 280x950 vertical strip pack tightly to 16:9 (280x158), not 280x473
+        assertArrayEquals(new int[]{280, 158},
+                VideoGridPanel.computeStripTileSize(280, 950, 2, VideoGridPanel.StripOrientation.VERTICAL, 4));
+        // 8 cameras in 280x950 shrink cleanly to fit all 8 without clipping
+        assertArrayEquals(new int[]{280, 115},
+                VideoGridPanel.computeStripTileSize(280, 950, 8, VideoGridPanel.StripOrientation.VERTICAL, 4));
+        // 2 cameras in 1920x180 horizontal strip pack tightly to 16:9 (320x180)
+        assertArrayEquals(new int[]{320, 180},
+                VideoGridPanel.computeStripTileSize(1920, 180, 2, VideoGridPanel.StripOrientation.HORIZONTAL, 4));
+        // 8 cameras in 1920x180 shrink to fit all 8 horizontally
+        assertArrayEquals(new int[]{236, 180},
+                VideoGridPanel.computeStripTileSize(1920, 180, 8, VideoGridPanel.StripOrientation.HORIZONTAL, 4));
+
+        // REC button anchors inside bottom-right of drawn video rect (not floating in letterbox void)
+        Rectangle letterboxedVideo = new Rectangle(0, 158, 280, 158);
+        assertEquals(new Rectangle(186, 282, 86, 26),
+                VideoPanel.computeRecordButtonBounds(280, 475, letterboxedVideo, 86, 26, 8));
+        // Offline fallback (no video drawn yet) anchors to outer panel bottom-right
+        assertEquals(new Rectangle(186, 441, 86, 26),
+                VideoPanel.computeRecordButtonBounds(280, 475, null, 86, 26, 8));
+
         VideoGridPanel grid = new VideoGridPanel();
         try {
             SwingUtilities.invokeAndWait(() -> {

@@ -429,6 +429,69 @@ public class VideoGridPanel extends JPanel {
         return computeGridDimensions(n, GridMode.AUTO_FIT);
     }
 
+    /**
+     * Computes tightly packed 16:9 tile dimensions {@code [tileW, tileH]} for docked edge-strip
+     * layout so 1–4 cameras stack cleanly without large black letterbox gaps while larger camera
+     * counts automatically shrink to fit the full strip.
+     */
+    public static int[] computeStripTileSize(int containerW, int containerH, int count,
+                                             StripOrientation orientation, int gap) {
+        int n = Math.max(1, count);
+        int g = Math.max(0, gap);
+        int availW = Math.max(1, containerW);
+        int availH = Math.max(1, containerH);
+        if (orientation == StripOrientation.VERTICAL) {
+            int maxEvenH = Math.max(1, (availH - g * (n - 1)) / n);
+            int ideal16x9H = Math.max(1, (int) Math.round(availW * 9.0 / 16.0));
+            return new int[]{availW, Math.min(ideal16x9H, maxEvenH)};
+        }
+        if (orientation == StripOrientation.HORIZONTAL) {
+            int maxEvenW = Math.max(1, (availW - g * (n - 1)) / n);
+            int ideal16x9W = Math.max(1, (int) Math.round(availH * 16.0 / 9.0));
+            return new int[]{Math.min(ideal16x9W, maxEvenW), availH};
+        }
+        return new int[]{availW, availH};
+    }
+
+    /** Custom single-axis strip layout packing tiles at 16:9 from the top/left with no letterbox voids. */
+    private static final class StripLayoutManager implements LayoutManager {
+        private final StripOrientation orientation;
+        private final int gap;
+
+        StripLayoutManager(StripOrientation orientation, int gap) {
+            this.orientation = orientation;
+            this.gap = gap;
+        }
+
+        @Override public void addLayoutComponent(String name, Component comp) {}
+        @Override public void removeLayoutComponent(Component comp) {}
+        @Override public Dimension preferredLayoutSize(Container parent) { return new Dimension(240, 180); }
+        @Override public Dimension minimumLayoutSize(Container parent) { return new Dimension(120, 90); }
+
+        @Override
+        public void layoutContainer(Container parent) {
+            int n = parent.getComponentCount();
+            if (n == 0) return;
+            Insets ins = parent.getInsets();
+            int x0 = ins.left;
+            int y0 = ins.top;
+            int availW = Math.max(1, parent.getWidth() - ins.left - ins.right);
+            int availH = Math.max(1, parent.getHeight() - ins.top - ins.bottom);
+            int[] sz = computeStripTileSize(availW, availH, n, orientation, gap);
+            int tileW = sz[0];
+            int tileH = sz[1];
+
+            for (int i = 0; i < n; i++) {
+                Component c = parent.getComponent(i);
+                if (orientation == StripOrientation.VERTICAL) {
+                    c.setBounds(x0, y0 + i * (tileH + gap), tileW, tileH);
+                } else {
+                    c.setBounds(x0 + i * (tileW + gap), y0, tileW, tileH);
+                }
+            }
+        }
+    }
+
     public void prevPage() {
         if (focusedPanel != null) {
             focusedPanel = null;
@@ -690,10 +753,9 @@ public class VideoGridPanel extends JPanel {
         }
         focusedPanel = null;
 
-        // Docked strip layout: single column (Left/Right) or single row (Top/Bottom), 100% cameras
+        // Docked strip layout: single column (Left/Right) or single row (Top/Bottom), 16:9 packed
         if (stripOrientation != StripOrientation.NONE) {
-            int[] dims = computeStripDimensions(totalDisplayed, stripOrientation);
-            setLayout(new GridLayout(dims[0], dims[1], 3, 3));
+            setLayout(new StripLayoutManager(stripOrientation, 4));
             for (VideoPanel p : displayed) {
                 add(p);
             }
