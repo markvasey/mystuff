@@ -280,7 +280,7 @@ public class DockManager {
                     logger.info("DockManager: reserved X11 edge {} (wid={}, strut={})",
                             edge, wid, formatCardinalList(legacyStrut));
                 } else {
-                    clearStrutForWindow(wid);
+                    clearStrutForWindow(wid, true);
                 }
             } catch (Exception e) {
                 logger.debug("DockManager: X11 strut update skipped ({})", e.getMessage());
@@ -288,15 +288,24 @@ public class DockManager {
         });
     }
 
-    /** Synchronously clears any active X11 strut (called on undock or app shutdown). */
+    /** Synchronously clears any active X11 strut without changing window type (safe before {@code dispose()}). */
     public void clearX11StrutSync(String windowTitle) {
+        clearX11StrutSync(windowTitle, false);
+    }
+
+    /**
+     * Synchronously clears any active X11 strut. Pass {@code restoreNormalWindowType = false} when the
+     * frame is about to be disposed so GNOME/Pop!_OS Cosmic Dock does not register a duplicate icon for
+     * the dying X11 window.
+     */
+    public void clearX11StrutSync(String windowTitle, boolean restoreNormalWindowType) {
         if (!isX11Desktop() || GraphicsEnvironment.isHeadless()) {
             return;
         }
         Future<?> f = x11Executor.submit(() -> {
             String wid = activeWindowId != null ? activeWindowId : resolveWindowId(windowTitle);
             if (wid != null) {
-                clearStrutForWindow(wid);
+                clearStrutForWindow(wid, restoreNormalWindowType);
                 activeWindowId = null;
             }
         });
@@ -310,13 +319,15 @@ public class DockManager {
         x11Executor.shutdownNow();
     }
 
-    private void clearStrutForWindow(String wid) {
+    private void clearStrutForWindow(String wid, boolean restoreNormalWindowType) {
         runTool("xprop", "-id", wid, "-remove", "_NET_WM_STRUT_PARTIAL");
         runTool("xprop", "-id", wid, "-remove", "_NET_WM_STRUT");
-        runTool("xprop", "-id", wid,
-                "-f", "_NET_WM_WINDOW_TYPE", "32a",
-                "-set", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL");
-        logger.debug("DockManager: cleared X11 strut on wid={}", wid);
+        if (restoreNormalWindowType) {
+            runTool("xprop", "-id", wid,
+                    "-f", "_NET_WM_WINDOW_TYPE", "32a",
+                    "-set", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL");
+        }
+        logger.debug("DockManager: cleared X11 strut on wid={} (restoreNormal={})", wid, restoreNormalWindowType);
     }
 
     private String resolveWindowId(String windowTitle) {

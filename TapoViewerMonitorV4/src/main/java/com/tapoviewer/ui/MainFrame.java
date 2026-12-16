@@ -798,8 +798,11 @@ public class MainFrame extends JFrame {
         }
 
         if (wasDocked) {
-            // Clear prior X11 strut before repositioning, resizing, or undocking
-            dockManager.clearX11StrutSync(getTitle());
+            // Clear prior X11 strut before repositioning, resizing, or undocking.
+            // Only restore _NET_WM_WINDOW_TYPE_NORMAL when staying on the same undecorated window;
+            // on undock, dispose() destroys the old X11 window immediately (avoids duplicate dock icon).
+            boolean stayingOnSameWindow = willDock && isUndecorated();
+            dockManager.clearX11StrutSync(getTitle(), stayingOnSameWindow && !reserveSpace);
         }
 
         activeDockEdge = targetEdge;

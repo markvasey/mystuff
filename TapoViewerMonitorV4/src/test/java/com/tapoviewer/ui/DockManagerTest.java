@@ -118,6 +118,16 @@ public class DockManagerTest {
         assertEquals("83886085", DockManager.parseLastWindowId("12345\n  83886085 \n"));
         assertNull(DockManager.parseLastWindowId("not-a-number"));
         assertNull(DockManager.parseLastWindowId(null));
+
+        // clearX11StrutSync overloads are safe no-ops in headless/non-X11 test runs
+        DockManager dm = new DockManager();
+        try {
+            assertDoesNotThrow(() -> dm.clearX11StrutSync("TapoViewerMonitor V4"));
+            assertDoesNotThrow(() -> dm.clearX11StrutSync("TapoViewerMonitor V4", false));
+            assertDoesNotThrow(() -> dm.clearX11StrutSync("TapoViewerMonitor V4", true));
+        } finally {
+            dm.shutdown();
+        }
     }
 
     @Test
