@@ -148,6 +148,35 @@ public class DockManagerTest {
         assertEquals(new Rectangle(186, 441, 86, 26),
                 VideoPanel.computeRecordButtonBounds(280, 475, null, 86, 26, 8));
 
+        // Compact minimal overlay threshold & REC dot sizing
+        assertTrue(VideoPanel.shouldUseCompactOverlay(true, 800));
+        assertTrue(VideoPanel.shouldUseCompactOverlay(false, 280));
+        assertFalse(VideoPanel.shouldUseCompactOverlay(false, 640));
+
+        VideoPanel compactPanel = new VideoPanel(null, null);
+        try {
+            compactPanel.setSize(280, 158);
+            compactPanel.setCompactOverlayMode(true);
+            assertTrue(compactPanel.isCompactOverlayMode());
+            compactPanel.doLayout();
+            assertEquals(1, compactPanel.getComponentCount());
+            Rectangle recBounds = compactPanel.getComponent(0).getBounds();
+            assertEquals(VideoPanel.COMPACT_REC_BTN_SIZE, recBounds.width);
+            assertEquals(VideoPanel.COMPACT_REC_BTN_SIZE, recBounds.height);
+            assertNotNull(compactPanel.getToolTipText(null));
+
+            // Paint both compact panel & compact circular REC button headlessly
+            java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(280, 158, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g2 = img.createGraphics();
+            try {
+                compactPanel.paint(g2);
+            } finally {
+                g2.dispose();
+            }
+        } finally {
+            compactPanel.release();
+        }
+
         VideoGridPanel grid = new VideoGridPanel();
         try {
             SwingUtilities.invokeAndWait(() -> {

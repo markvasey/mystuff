@@ -414,6 +414,10 @@ public class VideoGridPanel extends JPanel {
         this.stripOrientation = next;
         this.focusedPanel = null;
         this.currentPage = 0;
+        boolean compact = (next != StripOrientation.NONE);
+        for (VideoPanel p : videoPanels) {
+            p.setCompactOverlayMode(compact);
+        }
         rebuildVisibleGrid();
     }
 
@@ -664,6 +668,7 @@ public class VideoGridPanel extends JPanel {
         panel.setTransformerMode(transformerMode);
         panel.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
         panel.setScreenLocked(screenLocked);
+        panel.setCompactOverlayMode(stripOrientation != StripOrientation.NONE);
         panel.setShowSkeleton(showSkeleton);
         panel.setShowDebugStats(showDebugStats);
         panel.setShowSparkline(showSparkline);

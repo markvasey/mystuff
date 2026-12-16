@@ -79,6 +79,10 @@ public class VideoPanel extends JPanel {
     private static final Color COLOR_REC_ACTIVE   = new Color(220, 38, 38, 235);
     private static final Color COLOR_REC_BORDER   = new Color(252, 165, 165, 220);
     private static final Font FONT_REC_BTN        = new Font("SansSerif", Font.BOLD, 11);
+    public static final int COMPACT_OVERLAY_WIDTH_THRESHOLD = 420;
+    public static final int COMPACT_REC_BTN_SIZE = 22;
+    public static final int FULL_REC_BTN_W = 86;
+    public static final int FULL_REC_BTN_H = 26;
     private static final int[][] SKELETON_EDGES   = {
         {5, 6}, {5, 7}, {7, 9}, {6, 8}, {8, 10},
         {11, 12}, {11, 13}, {13, 15}, {12, 14}, {14, 16},
@@ -218,6 +222,7 @@ public class VideoPanel extends JPanel {
     private volatile long lastFrameWallMs = 0L;
     private volatile long lastForcedReconnectMs = 0L;
     private volatile boolean screenLocked = false;
+    private volatile boolean compactOverlayMode = false;
     private volatile String activeMrl = null;
     private volatile boolean activePreferGpuDecode = false;
     private final AtomicLong streamGeneration = new AtomicLong(0L);
@@ -290,8 +295,39 @@ public class VideoPanel extends JPanel {
         }
         setBackground(DarkTheme.BG_DARKEST);
         setLayout(null);
+        setToolTipText(cameraName);
         installRecordButtonOverlay();
         installZoneDrawingMouseHandler();
+    }
+
+    @Override
+    public String getToolTipText(MouseEvent event) {
+        StringBuilder sb = new StringBuilder(cameraName);
+        TrackedPerson primary = null;
+        for (TrackedPerson p : renderList) {
+            if (primary == null || p.isSeizureConfirmed() || p.isSeizureWarning()) {
+                primary = p;
+            }
+        }
+        if (primary != null) {
+            if (primary.isSeizureConfirmed()) {
+                sb.append(" — SEIZURE ALARM: ").append(primary.getTriggerReason());
+            } else if (primary.isSeizureWarning()) {
+                int elapsed = (int) Math.floor(primary.getWarningElapsedSeconds());
+                int target = Math.max(1, (int) Math.round(primary.getConfirmAfterWarningSec()));
+                sb.append(String.format(" — WARNING (%ds/%ds): %s",
+                        Math.min(elapsed, target), target, primary.getTriggerReason()));
+            } else {
+                sb.append(String.format(" — %s | TX P=%.2f",
+                        primary.isUprightSeatedCalm() ? "SEATED" : "OK",
+                        primary.getTransformerSeizureProb()));
+            }
+        } else if (connectionError != null) {
+            sb.append(" — ").append(connectionError);
+        } else if (liveStreamFps > 0.0) {
+            sb.append(String.format(" — %.1f fps | %s", liveStreamFps, activeDecodeMode));
+        }
+        return sb.toString();
     }
 
     private void installRecordButtonOverlay() {
@@ -307,6 +343,29 @@ public class VideoPanel extends JPanel {
                 boolean isRec = (rec != null && rec.isRecording()) || stoppingRecorder;
                 boolean streamReady = (currentFrame != null && frameWidth > 0 && frameHeight > 0);
                 boolean hover = getModel().isRollover();
+                boolean compact = isCompactOverlayEffective();
+
+                if (compact) {
+                    // Minimal circular REC icon button (22x22) so video stays unobstructed
+                    Color bg = isRec ? COLOR_REC_ACTIVE
+                            : (!streamReady ? new Color(10, 15, 26, 130)
+                            : (hover ? COLOR_REC_HOVER_BG : COLOR_REC_IDLE_BG));
+                    g2.setColor(bg);
+                    g2.fillOval(0, 0, w - 1, h - 1);
+                    g2.setColor(isRec ? COLOR_REC_BORDER : DarkTheme.BORDER_SUBTLE);
+                    g2.setStroke(STROKE_THIN);
+                    g2.drawOval(0, 0, w - 1, h - 1);
+
+                    if (isRec) {
+                        g2.setColor(Color.WHITE);
+                        g2.fillRoundRect((w - 8) / 2, (h - 8) / 2, 8, 8, 2, 2);
+                    } else {
+                        g2.setColor(streamReady ? DarkTheme.STATUS_ALARM : DarkTheme.TEXT_MUTED);
+                        g2.fillOval((w - 10) / 2, (h - 10) / 2, 10, 10);
+                    }
+                    g2.dispose();
+                    return;
+                }
 
                 Color bg;
                 if (isRec) {
@@ -388,12 +447,37 @@ public class VideoPanel extends JPanel {
         return new Rectangle(x, y, btnW, btnH);
     }
 
+    /** Returns {@code true} when minimal strip overlays (status circle + dot REC) should be used. */
+    public static boolean shouldUseCompactOverlay(boolean explicitCompact, int videoWidthPx) {
+        return explicitCompact || (videoWidthPx > 0 && videoWidthPx < COMPACT_OVERLAY_WIDTH_THRESHOLD);
+    }
+
+    public boolean isCompactOverlayMode() {
+        return compactOverlayMode;
+    }
+
+    public void setCompactOverlayMode(boolean compact) {
+        if (this.compactOverlayMode == compact) return;
+        this.compactOverlayMode = compact;
+        positionRecordButton();
+        if (recordButton != null) recordButton.repaint();
+        repaint();
+    }
+
+    private boolean isCompactOverlayEffective() {
+        int refW = (lastVideoDrawRect != null && lastVideoDrawRect.width > 0)
+                ? lastVideoDrawRect.width
+                : getWidth();
+        return shouldUseCompactOverlay(compactOverlayMode, refW);
+    }
+
     private void positionRecordButton() {
         if (recordButton == null) return;
-        Dimension pref = recordButton.getPreferredSize();
-        int btnW = (pref != null && pref.width > 0) ? pref.width : 86;
-        int btnH = (pref != null && pref.height > 0) ? pref.height : 26;
-        Rectangle target = computeRecordButtonBounds(getWidth(), getHeight(), lastVideoDrawRect, btnW, btnH, 8);
+        boolean compact = isCompactOverlayEffective();
+        int btnW = compact ? COMPACT_REC_BTN_SIZE : FULL_REC_BTN_W;
+        int btnH = compact ? COMPACT_REC_BTN_SIZE : FULL_REC_BTN_H;
+        int margin = compact ? 6 : 8;
+        Rectangle target = computeRecordButtonBounds(getWidth(), getHeight(), lastVideoDrawRect, btnW, btnH, margin);
         if (!target.equals(recordButton.getBounds())) {
             recordButton.setBounds(target);
         }
@@ -1223,6 +1307,8 @@ public class VideoPanel extends JPanel {
             // Draw Monitoring ROI & Exclusion Dead Zones
             drawZones(g2, vx, vy, newW, newH);
 
+            boolean compact = shouldUseCompactOverlay(compactOverlayMode, newW);
+
             // Draw tracked people overlays
             TrackedPerson primaryPerson = null;
             for (TrackedPerson person : renderList) {
@@ -1232,14 +1318,26 @@ public class VideoPanel extends JPanel {
                 if (person.isSeizureConfirmed()) anyConfirmedAlarm = true;
                 else if (person.isSeizureWarning()) anyWarning = true;
 
-                drawPersonOverlay(g2, person, overlayRatio, vx, vy, newW, newH);
+                drawPersonOverlay(g2, person, overlayRatio, vx, vy, newW, newH, compact);
             }
 
-            // Draw Top HUD Status Pill (Camera Name + FPS + Decode Mode + Live Dot)
-            drawTopHud(g2, vx, vy, anyConfirmedAlarm, anyWarning);
+            // Draw Top HUD Status (minimal green/amber/red circle in compact mode, full pill otherwise)
+            drawTopHud(g2, vx, vy, anyConfirmedAlarm, anyWarning, compact);
 
-            // Draw Bottom-Right Sparkline Telemetry Widget (offset so it never overlaps the Record button)
-            if (showSparkline && primaryPerson != null && primaryPerson.getSparklineCount() > 2) {
+            // In compact warning mode, show a sleek 3px amber progress bar along the bottom edge
+            if (compact && anyWarning && !anyConfirmedAlarm && primaryPerson != null
+                    && primaryPerson.getConfirmAfterWarningSec() > 0.0) {
+                int barH = 3;
+                int barY = vy + newH - barH;
+                int fillW = Math.max(2, (int) Math.round(newW * primaryPerson.getWarningProgressFraction()));
+                g2.setColor(new Color(0, 0, 0, 140));
+                g2.fillRect(vx, barY, newW, barH);
+                g2.setColor(DarkTheme.STATUS_WARN);
+                g2.fillRect(vx, barY, Math.min(newW, fillW), barH);
+            }
+
+            // Draw Bottom-Right Sparkline Telemetry Widget (hidden in compact strip mode)
+            if (!compact && showSparkline && primaryPerson != null && primaryPerson.getSparklineCount() > 2) {
                 int sparkW = 146;
                 int sparkH = 48;
                 int sparkX = (newW >= 270) ? (vx + newW - sparkW - 104) : (vx + newW - sparkW - 10);
@@ -1289,11 +1387,15 @@ public class VideoPanel extends JPanel {
             g2.drawRect(dx, dy, dw, dh);
         }
 
-        // Border highlight: Red alarm border takes priority, else Sky Blue selection border
+        // Border highlight: Red alarm border > Amber warning border (compact) > Sky Blue selection
         if (anyConfirmedAlarm) {
             g2.setColor(DarkTheme.STATUS_ALARM);
             g2.setStroke(STROKE_ALARM);
             g2.drawRect(2, 2, getWidth() - 5, getHeight() - 5);
+        } else if (anyWarning && isCompactOverlayEffective()) {
+            g2.setColor(DarkTheme.STATUS_WARN);
+            g2.setStroke(STROKE_MED);
+            g2.drawRect(1, 1, getWidth() - 3, getHeight() - 3);
         } else if (selected) {
             g2.setColor(DarkTheme.ACCENT_SKY);
             g2.setStroke(STROKE_SELECT);
@@ -1301,10 +1403,27 @@ public class VideoPanel extends JPanel {
         }
     }
 
-    private void drawTopHud(Graphics2D g2, int vx, int vy, boolean alarm, boolean warn) {
+    private void drawTopHud(Graphics2D g2, int vx, int vy, boolean alarm, boolean warn, boolean compact) {
         long lastMs = this.lastFrameWallMs;
         long silenceSec = (lastMs > 0L) ? Math.max(0L, (System.currentTimeMillis() - lastMs) / 1000L) : 0L;
         boolean stalled = silenceSec >= 3L;
+
+        // Live status indicator dot (amber when warning/stalled, red on alarm, green when normal)
+        Color dotColor = alarm ? DarkTheme.STATUS_ALARM
+                : ((warn || stalled) ? DarkTheme.STATUS_WARN : DarkTheme.STATUS_OK);
+
+        if (compact) {
+            // Minimal single green/amber/red circle top-left with subtle dark halo
+            int haloSize = 18;
+            int dotSize = 12;
+            int hx = vx + 6;
+            int hy = vy + 6;
+            g2.setColor(COLOR_HUD_BG);
+            g2.fillOval(hx, hy, haloSize, haloSize);
+            g2.setColor(dotColor);
+            g2.fillOval(hx + (haloSize - dotSize) / 2, hy + (haloSize - dotSize) / 2, dotSize, dotSize);
+            return;
+        }
 
         String meta = String.format("%.1f fps | %s%s", liveStreamFps, activeDecodeMode,
                 aiMonitoringEnabled ? "" : " | VIEW ONLY");
@@ -1323,9 +1442,6 @@ public class VideoPanel extends JPanel {
         g2.setColor(COLOR_HUD_BG);
         g2.fillRoundRect(vx + 8, vy + 8, pillW, 24, 10, 10);
 
-        // Live status indicator dot (amber when stalled, red on alarm)
-        Color dotColor = alarm ? DarkTheme.STATUS_ALARM
-                : ((warn || stalled) ? DarkTheme.STATUS_WARN : DarkTheme.STATUS_OK);
         g2.setColor(dotColor);
         g2.fillOval(vx + 15, vy + 16, 8, 8);
 
@@ -1369,7 +1485,7 @@ public class VideoPanel extends JPanel {
     }
 
     private void drawPersonOverlay(Graphics2D g2, TrackedPerson person,
-                                   double ratio, int vx, int vy, int vw, int vh) {
+                                   double ratio, int vx, int vy, int vw, int vh, boolean compact) {
         Rectangle rect = person.getBounds();
         int rx = vx + (int) (rect.x * ratio);
         int ry = vy + (int) (rect.y * ratio);
@@ -1385,32 +1501,33 @@ public class VideoPanel extends JPanel {
         g2.setStroke(confirmed ? STROKE_ALARM : STROKE_MED);
         g2.drawRect(rx, ry, rw, rh);
 
-        // Build label text and clamp strictly inside the visible video frame
-        String primaryLabel;
-        if (confirmed) {
-            primaryLabel = "SEIZURE ALARM: " + person.getTriggerReason();
-        } else if (warning) {
-            int elapsed = (int) Math.floor(person.getWarningElapsedSeconds());
-            int target = Math.max(1, (int) Math.round(person.getConfirmAfterWarningSec()));
-            String prefix = person.isTonicWarning() ? "TONIC WARNING" : "WARNING";
-            primaryLabel = String.format("%s (%ds/%ds): %s",
-                    prefix, Math.min(elapsed, target), target, person.getTriggerReason());
-        } else {
-            String postureTag = person.isUprightSeatedCalm() ? "SEATED" : "OK";
-            double esc = person.getEscalationSeconds();
-            if (esc >= 1.0 && person.getWarningDelaySec() > 0.0) {
-                primaryLabel = String.format("%s | TX P=%.2f (%.0f/%.0fs)",
-                        postureTag, person.getTransformerSeizureProb(), esc, person.getWarningDelaySec());
+        // In compact strip mode, omit multi-line text boxes so the video stays clear
+        if (!compact && (confirmed || warning || showDebugStats)) {
+            // Build label text and clamp strictly inside the visible video frame
+            String primaryLabel;
+            if (confirmed) {
+                primaryLabel = "SEIZURE ALARM: " + person.getTriggerReason();
+            } else if (warning) {
+                int elapsed = (int) Math.floor(person.getWarningElapsedSeconds());
+                int target = Math.max(1, (int) Math.round(person.getConfirmAfterWarningSec()));
+                String prefix = person.isTonicWarning() ? "TONIC WARNING" : "WARNING";
+                primaryLabel = String.format("%s (%ds/%ds): %s",
+                        prefix, Math.min(elapsed, target), target, person.getTriggerReason());
             } else {
-                primaryLabel = String.format("%s | TX P=%.2f", postureTag, person.getTransformerSeizureProb());
+                String postureTag = person.isUprightSeatedCalm() ? "SEATED" : "OK";
+                double esc = person.getEscalationSeconds();
+                if (esc >= 1.0 && person.getWarningDelaySec() > 0.0) {
+                    primaryLabel = String.format("%s | TX P=%.2f (%.0f/%.0fs)",
+                            postureTag, person.getTransformerSeizureProb(), esc, person.getWarningDelaySec());
+                } else {
+                    primaryLabel = String.format("%s | TX P=%.2f", postureTag, person.getTransformerSeizureProb());
+                }
             }
-        }
 
-        String statsLine = String.format("FFT %.1fHz Amp:%.0f PAPR:%.1f (%.1ffps)",
-                person.getPeakFrequencyHz(), person.getPeakAmplitude(),
-                person.getPapr(), person.getEffectiveFps());
+            String statsLine = String.format("FFT %.1fHz Amp:%.0f PAPR:%.1f (%.1ffps)",
+                    person.getPeakFrequencyHz(), person.getPeakAmplitude(),
+                    person.getPapr(), person.getEffectiveFps());
 
-        if (confirmed || warning || showDebugStats) {
             g2.setFont(confirmed ? FONT_ALARM : (warning ? FONT_WARN : FONT_STATS));
             FontMetrics fmPrimary = g2.getFontMetrics();
             int line1W = fmPrimary.stringWidth(primaryLabel);
