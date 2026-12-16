@@ -27,7 +27,45 @@ public class MainFrame extends JFrame {
     private final AppConfigStore appConfigStore = new AppConfigStore();
     private final SystemTelemetryMonitor telemetryMonitor = new SystemTelemetryMonitor();
     private final ScreenLockMonitor screenLockMonitor = new ScreenLockMonitor();
+    private final DockManager dockManager = new DockManager();
     private final JSplitPane splitPane;
+    private final JPanel topToolbar;
+    private final JPanel gridControlBar;
+    private final JPanel sidebarWrapper;
+    private final JPanel dockHeaderBar;
+
+    // Dock Strip Mode controls & state (Issue #13)
+    private final JComboBox<DockManager.DockEdge> dockEdgeCombo =
+            new JComboBox<>(DockManager.DockEdge.values());
+    private final JComboBox<DockManager.StripSize> dockSizeCombo =
+            new JComboBox<>(DockManager.StripSize.values());
+    private final JCheckBox dockReserveSpaceCheck = new JCheckBox("Reserve Space", true);
+    private final JButton dockUndockBtn = new JButton("⤢");
+    private final JButton dockEdgeCycleBtn = new JButton("R");
+    private final JButton dockSizeCycleBtn = new JButton("M");
+    private final JToggleButton dockReserveToggleBtn = new JToggleButton("Pin", true);
+    private final JLabel dockStatusLabel = new JLabel("● OK");
+    private final JButton dockAckBtn = new JButton("Ack");
+    private final JToggleButton dockMuteBtn = new JToggleButton("🔇");
+
+    private DockManager.DockEdge activeDockEdge = DockManager.DockEdge.OFF;
+    private DockManager.DockEdge lastDockedEdge = DockManager.DockEdge.RIGHT;
+    private DockManager.StripSize activeDockSize = DockManager.StripSize.MEDIUM;
+    private boolean dockReserveSpace = true;
+    private boolean updatingDockControls = false;
+    private boolean dockRestorePending = false;
+    private boolean hasOfflineCameras = false;
+    private boolean alarmActive = false;
+    private boolean dockFlashBright = false;
+    private String lastAlarmCamera = null;
+    private String lastAlarmReason = null;
+    private VideoGridPanel.PageState lastPageState = null;
+    private Rectangle savedNormalBounds = new Rectangle(100, 80, 1380, 860);
+    private int savedNormalExtendedState = JFrame.NORMAL;
+    private boolean savedNormalSidebarVisible = true;
+    private Rectangle baseScreenBounds = null;
+    private Insets baseScreenInsets = null;
+    private final javax.swing.Timer dockAlertFlashTimer;
 
     // Top alert & AI status toolbar
     private final JLabel aiStatusLabel = new JLabel("Loading AI Models...");
@@ -98,16 +136,35 @@ public class MainFrame extends JFrame {
         }));
         screenLockMonitor.start();
 
+        // Load saved dock preferences (applied after window opens if saved as docked)
+        DockManager.DockEdge savedDockEdge = DockManager.DockEdge.fromName(appConfigStore.getDockEdge());
+        activeDockSize = DockManager.StripSize.fromName(appConfigStore.getDockSize());
+        dockReserveSpace = appConfigStore.isDockReserveSpace();
+        if (savedDockEdge.isDocked()) {
+            lastDockedEdge = savedDockEdge;
+            dockRestorePending = true;
+        }
+
         // Left pane: Grid/Pagination bar + VideoGridPanel + Offline camera bar
         JPanel leftWorkspace = new JPanel(new BorderLayout());
         leftWorkspace.setBackground(DarkTheme.BG_DARKEST);
-        leftWorkspace.add(buildGridControlBar(), BorderLayout.NORTH);
+        gridControlBar = buildGridControlBar();
+        leftWorkspace.add(gridControlBar, BorderLayout.NORTH);
         leftWorkspace.add(videoGridPanel, BorderLayout.CENTER);
         leftWorkspace.add(buildOfflineBar(), BorderLayout.SOUTH);
 
-        add(buildTopToolbar(), BorderLayout.NORTH);
+        topToolbar = buildTopToolbar();
+        dockHeaderBar = buildDockHeaderBar();
+        dockHeaderBar.setVisible(false);
 
-        JPanel sidebarWrapper = new JPanel(new BorderLayout());
+        JPanel northContainer = new JPanel();
+        northContainer.setLayout(new BoxLayout(northContainer, BoxLayout.Y_AXIS));
+        northContainer.setBackground(DarkTheme.BG_DARKEST);
+        northContainer.add(topToolbar);
+        northContainer.add(dockHeaderBar);
+        add(northContainer, BorderLayout.NORTH);
+
+        sidebarWrapper = new JPanel(new BorderLayout());
         sidebarWrapper.setBackground(DarkTheme.BG_DARKEST);
         sidebarWrapper.add(buildSidebarChevronStrip(), BorderLayout.WEST);
         sidebarWrapper.add(controlPanel, BorderLayout.CENTER);
@@ -117,6 +174,15 @@ public class MainFrame extends JFrame {
         splitPane.setDividerSize(5);
         splitPane.setBorder(null);
         add(splitPane, BorderLayout.CENTER);
+
+        dockAlertFlashTimer = new javax.swing.Timer(450, e -> {
+            if (!alarmActive || !activeDockEdge.isDocked()) {
+                return;
+            }
+            dockFlashBright = !dockFlashBright;
+            Color borderColor = dockFlashBright ? DarkTheme.STATUS_ALARM : new Color(110, 20, 20);
+            getRootPane().setBorder(BorderFactory.createLineBorder(borderColor, 3));
+        });
 
         // Wire AI model readiness
         videoGridPanel.setOnModelsReadyListener(statusText -> {
@@ -129,6 +195,7 @@ public class MainFrame extends JFrame {
 
         // Wire pagination state updates
         videoGridPanel.setPageStateListener(state -> SwingUtilities.invokeLater(() -> {
+            lastPageState = state;
             if (state.focusedCamera() != null) {
                 pageInfoLabel.setText("Focus: " + state.focusedCamera() + " (double-click to exit)");
                 prevPageBtn.setEnabled(false);
@@ -146,10 +213,12 @@ public class MainFrame extends JFrame {
                 prevPageBtn.setEnabled(multiPage);
                 nextPageBtn.setEnabled(multiPage);
             }
+            updateDockHeaderState();
         }));
 
         // Wire offline camera status strip
         controlPanel.setCameraStatusListener((onlineCount, offlineMap) -> SwingUtilities.invokeLater(() -> {
+            hasOfflineCameras = !offlineMap.isEmpty();
             if (offlineMap.isEmpty()) {
                 offlineBar.setVisible(false);
             } else {
@@ -164,17 +233,29 @@ public class MainFrame extends JFrame {
                         .collect(Collectors.joining(", "));
                 offlineLabel.setText("  Offline (" + offlineMap.size() + "): " + summary);
                 offlineLabel.setToolTipText("LAN/ARP unreachable = camera not answering on local LAN (try rebooting camera in Tapo app or checking Wi-Fi booster); RTSP closed = check Privacy Mode or Third-Party Compatibility.");
-                offlineBar.setVisible(true);
+                offlineBar.setVisible(!activeDockEdge.isDocked());
             }
         }));
 
         // Wire live alarm banner + auto-jump to off-page alarm camera
         alarmManager.setUiAlertListener((cam, reason) -> SwingUtilities.invokeLater(() -> {
+            alarmActive = true;
+            lastAlarmCamera = cam;
+            lastAlarmReason = reason;
             alarmBannerLabel.setText("  SEIZURE ALERT: " + cam + " (" + reason + ")  ");
             alarmBannerLabel.setBackground(DarkTheme.STATUS_ALARM);
             alarmBannerLabel.setForeground(Color.WHITE);
             ackBtn.setVisible(true);
             videoGridPanel.jumpToCamera(cam);
+            updateDockHeaderState();
+            if (activeDockEdge.isDocked()) {
+                dockFlashBright = true;
+                getRootPane().setBorder(BorderFactory.createLineBorder(DarkTheme.STATUS_ALARM, 3));
+                if (!dockAlertFlashTimer.isRunning()) {
+                    dockAlertFlashTimer.start();
+                }
+                toFront();
+            }
         }));
 
         snoozeDisplayTimer = new javax.swing.Timer(1000, e -> updateSnoozeButtonText());
@@ -183,6 +264,17 @@ public class MainFrame extends JFrame {
         installKeyboardShortcuts();
 
         addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowOpened(WindowEvent e) {
+                if (dockRestorePending) {
+                    dockRestorePending = false;
+                    DockManager.DockEdge target = DockManager.DockEdge.fromName(appConfigStore.getDockEdge());
+                    if (target.isDocked()) {
+                        SwingUtilities.invokeLater(() -> applyDockMode(target, activeDockSize, dockReserveSpace, false));
+                    }
+                }
+            }
+
             @Override
             public void windowClosing(WindowEvent e) {
                 initiateFastShutdown();
@@ -194,13 +286,19 @@ public class MainFrame extends JFrame {
         if (shuttingDown) return;
         shuttingDown = true;
 
-        // 1. Immediately hide & dispose window on EDT so clicking 'X' feels instantaneous
+        // 1. Release any active X11 edge strut immediately before hiding/disposing the window
+        dockAlertFlashTimer.stop();
+        if (activeDockEdge.isDocked()) {
+            dockManager.clearX11StrutSync(getTitle());
+        }
+
+        // 2. Immediately hide & dispose window on EDT so clicking 'X' feels instantaneous
         boolean recordingActive = videoGridPanel.hasActiveRecording();
         snoozeDisplayTimer.stop();
         setVisible(false);
         dispose();
 
-        // 2. Fail-safe watchdog in case native FFmpeg/CUDA/ONNX teardown stalls on a dead RTSP socket
+        // 3. Fail-safe watchdog in case native FFmpeg/CUDA/ONNX teardown stalls on a dead RTSP socket
         long watchdogMs = recordingActive ? 4500L : 2000L;
         Thread watchdog = new Thread(() -> {
             try {
@@ -213,9 +311,10 @@ public class MainFrame extends JFrame {
         watchdog.setDaemon(true);
         watchdog.start();
 
-        // 3. Release resources cleanly off the EDT (parallel camera stop + ONNX + GOWA cleanup)
+        // 4. Release resources cleanly off the EDT (parallel camera stop + ONNX + GOWA cleanup)
         Thread cleanup = new Thread(() -> {
             try {
+                dockManager.shutdown();
                 screenLockMonitor.stop();
                 telemetryMonitor.shutdown();
                 controlPanel.release();
@@ -264,10 +363,7 @@ public class MainFrame extends JFrame {
         rightPanel.setOpaque(false);
 
         muteBtn.setToolTipText("Mute or unmute audible seizure alarms");
-        muteBtn.addActionListener(e -> {
-            alarmManager.setMuted(muteBtn.isSelected());
-            muteBtn.setText(muteBtn.isSelected() ? "Muted" : "Mute");
-        });
+        muteBtn.addActionListener(e -> setMutedState(muteBtn.isSelected()));
 
         occupiedOnlyCheck.setOpaque(false);
         occupiedOnlyCheck.setToolTipText("Only display cameras with people (shows after 3 s sustained presence, hides after 60 s empty; hidden cameras stay monitored in background)");
@@ -414,6 +510,35 @@ public class MainFrame extends JFrame {
         left.add(pageInfoLabel);
         left.add(nextPageBtn);
 
+        // Built-in Dock Strip Mode controls (Issue #13)
+        JLabel dockLbl = new JLabel("  Dock:");
+        dockLbl.setForeground(DarkTheme.TEXT_MUTED);
+        dockEdgeCombo.setSelectedItem(DockManager.DockEdge.OFF);
+        dockEdgeCombo.setToolTipText("Dock as a thin edge strip (Left/Right/Top/Bottom) while working in other apps (Alt+D)");
+        dockSizeCombo.setSelectedItem(activeDockSize);
+        dockSizeCombo.setToolTipText("Strip thickness: Compact (220×/160px), Medium (280×/210px), Large (340×/260px)");
+        dockReserveSpaceCheck.setSelected(dockReserveSpace);
+        dockReserveSpaceCheck.setOpaque(false);
+        dockReserveSpaceCheck.setToolTipText("Reserve screen edge on X11 so maximized apps never go behind the strip; uncheck to float over fullscreen apps");
+
+        java.awt.event.ActionListener dockChanged = e -> {
+            if (updatingDockControls) return;
+            DockManager.DockEdge edge = (DockManager.DockEdge) dockEdgeCombo.getSelectedItem();
+            DockManager.StripSize size = (DockManager.StripSize) dockSizeCombo.getSelectedItem();
+            boolean reserve = dockReserveSpaceCheck.isSelected();
+            if (edge != null && size != null) {
+                applyDockMode(edge, size, reserve, true);
+            }
+        };
+        dockEdgeCombo.addActionListener(dockChanged);
+        dockSizeCombo.addActionListener(dockChanged);
+        dockReserveSpaceCheck.addActionListener(dockChanged);
+
+        left.add(dockLbl);
+        left.add(dockEdgeCombo);
+        left.add(dockSizeCombo);
+        left.add(dockReserveSpaceCheck);
+
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         right.setOpaque(false);
         JLabel aiLbl = new JLabel("Engine:");
@@ -520,10 +645,274 @@ public class MainFrame extends JFrame {
     }
 
     private void resetAlarmBanner() {
+        alarmActive = false;
+        lastAlarmCamera = null;
+        lastAlarmReason = null;
+        dockAlertFlashTimer.stop();
         alarmBannerLabel.setText("  MONITORING — NORMAL  ");
         alarmBannerLabel.setBackground(DarkTheme.BG_ELEVATED);
         alarmBannerLabel.setForeground(DarkTheme.STATUS_OK);
         ackBtn.setVisible(false);
+        if (activeDockEdge.isDocked()) {
+            getRootPane().setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER_SUBTLE, 1));
+        }
+        updateDockHeaderState();
+    }
+
+    private void setMutedState(boolean muted) {
+        alarmManager.setMuted(muted);
+        muteBtn.setSelected(muted);
+        muteBtn.setText(muted ? "Muted" : "Mute");
+        dockMuteBtn.setSelected(muted);
+        dockMuteBtn.setForeground(muted ? DarkTheme.STATUS_WARN : DarkTheme.TEXT_PRIMARY);
+        updateDockHeaderState();
+    }
+
+    private JPanel buildDockHeaderBar() {
+        JPanel bar = new JPanel(new BorderLayout(4, 0));
+        bar.setBackground(DarkTheme.BG_SURFACE);
+        bar.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, DarkTheme.BORDER_SUBTLE),
+                BorderFactory.createEmptyBorder(3, 4, 3, 4)));
+
+        Insets tight = new Insets(1, 4, 1, 4);
+        Font miniFont = new Font("SansSerif", Font.BOLD, 11);
+
+        for (AbstractButton b : new AbstractButton[]{
+                dockUndockBtn, dockEdgeCycleBtn, dockSizeCycleBtn, dockReserveToggleBtn, dockAckBtn, dockMuteBtn}) {
+            b.setMargin(tight);
+            b.setFont(miniFont);
+            b.setFocusable(false);
+            b.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        }
+
+        dockUndockBtn.setToolTipText("Undock back to full window (Alt+D)");
+        dockUndockBtn.addActionListener(e -> applyDockMode(DockManager.DockEdge.OFF, activeDockSize, dockReserveSpace, true));
+
+        dockEdgeCycleBtn.setToolTipText("Switch dock edge (Left → Right → Top → Bottom)");
+        dockEdgeCycleBtn.addActionListener(e -> applyDockMode(activeDockEdge.nextDockedEdge(), activeDockSize, dockReserveSpace, true));
+
+        dockSizeCycleBtn.setToolTipText("Cycle strip size (Compact / Medium / Large)");
+        dockSizeCycleBtn.addActionListener(e -> applyDockMode(activeDockEdge, activeDockSize.next(), dockReserveSpace, true));
+
+        dockReserveToggleBtn.setToolTipText("Reserve X11 screen space so maximized windows don't overlap the strip");
+        dockReserveToggleBtn.addActionListener(e -> applyDockMode(activeDockEdge, activeDockSize, dockReserveToggleBtn.isSelected(), true));
+
+        dockAckBtn.setVisible(false);
+        dockAckBtn.setBackground(DarkTheme.STATUS_ALARM);
+        dockAckBtn.setForeground(Color.WHITE);
+        dockAckBtn.setToolTipText("Acknowledge seizure alert");
+        dockAckBtn.addActionListener(e -> resetAlarmBanner());
+
+        dockMuteBtn.setToolTipText("Mute or unmute audible seizure alarms");
+        dockMuteBtn.addActionListener(e -> setMutedState(dockMuteBtn.isSelected()));
+
+        dockStatusLabel.setFont(new Font("Monospaced", Font.BOLD, 11));
+        dockStatusLabel.setForeground(DarkTheme.STATUS_OK);
+        dockStatusLabel.setHorizontalAlignment(SwingConstants.CENTER);
+
+        JPanel leftControls = new JPanel(new FlowLayout(FlowLayout.LEFT, 3, 0));
+        leftControls.setOpaque(false);
+        leftControls.add(dockUndockBtn);
+        leftControls.add(dockEdgeCycleBtn);
+        leftControls.add(dockSizeCycleBtn);
+        leftControls.add(dockReserveToggleBtn);
+
+        JPanel rightControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 3, 0));
+        rightControls.setOpaque(false);
+        rightControls.add(dockAckBtn);
+        rightControls.add(dockMuteBtn);
+
+        bar.add(leftControls, BorderLayout.WEST);
+        bar.add(dockStatusLabel, BorderLayout.CENTER);
+        bar.add(rightControls, BorderLayout.EAST);
+        return bar;
+    }
+
+    private void updateDockHeaderState() {
+        boolean horizontal = activeDockEdge.isHorizontal();
+        dockUndockBtn.setText(horizontal ? "⤢ Undock" : "⤢");
+        dockEdgeCycleBtn.setText(horizontal ? ("Edge: " + activeDockEdge) : activeDockEdge.getShortLabel());
+        dockSizeCycleBtn.setText(horizontal ? ("Size: " + activeDockSize) : activeDockSize.getShortLabel());
+        dockReserveToggleBtn.setSelected(dockReserveSpace);
+        dockReserveToggleBtn.setText(horizontal ? (dockReserveSpace ? "Reserve: ON" : "Float") : (dockReserveSpace ? "Pin" : "Flt"));
+        dockReserveToggleBtn.setForeground(dockReserveSpace ? DarkTheme.ACCENT_SKY : DarkTheme.TEXT_MUTED);
+        dockAckBtn.setVisible(alarmActive);
+        dockAckBtn.setText(horizontal ? "Acknowledge" : "Ack");
+        dockMuteBtn.setText(horizontal ? (alarmManager.isMuted() ? "Muted" : "Mute") : (alarmManager.isMuted() ? "🔇" : "🔊"));
+
+        if (alarmActive) {
+            dockStatusLabel.setForeground(DarkTheme.STATUS_ALARM);
+            dockStatusLabel.setText(horizontal
+                    ? ("SEIZURE ALERT: " + (lastAlarmCamera != null ? lastAlarmCamera : "")
+                            + (lastAlarmReason != null ? " (" + lastAlarmReason + ")" : ""))
+                    : "ALERT!");
+        } else if (lastPageState != null) {
+            dockStatusLabel.setForeground(DarkTheme.STATUS_OK);
+            if (horizontal) {
+                dockStatusLabel.setText(lastPageState.occupiedOnly()
+                        ? String.format("MONITORING — %d / %d occupied", lastPageState.visibleCameras(), lastPageState.totalCameras())
+                        : String.format("MONITORING — %d cameras", lastPageState.totalCameras()));
+            } else {
+                dockStatusLabel.setText(lastPageState.occupiedOnly()
+                        ? String.format("● %d/%d", lastPageState.visibleCameras(), lastPageState.totalCameras())
+                        : String.format("● %dc", lastPageState.totalCameras()));
+            }
+        } else {
+            dockStatusLabel.setForeground(DarkTheme.STATUS_OK);
+            dockStatusLabel.setText(horizontal ? "MONITORING — NORMAL" : "● OK");
+        }
+    }
+
+    /**
+     * Switches between normal full-window layout ({@link DockManager.DockEdge#OFF}) and
+     * compact edge-docked strip mode ({@code LEFT / RIGHT / TOP / BOTTOM}), persisting
+     * preferences to {@code app_config.json} and applying/clearing X11 screen struts.
+     */
+    public void applyDockMode(DockManager.DockEdge edge, DockManager.StripSize size,
+                              boolean reserveSpace, boolean persist) {
+        DockManager.DockEdge targetEdge = (edge != null) ? edge : DockManager.DockEdge.OFF;
+        DockManager.StripSize targetSize = (size != null) ? size : DockManager.StripSize.MEDIUM;
+
+        boolean wasDocked = activeDockEdge.isDocked();
+        boolean willDock = targetEdge.isDocked();
+
+        if (!wasDocked && willDock) {
+            // Snapshot normal window geometry & monitor workarea BEFORE applying any X11 strut
+            savedNormalExtendedState = getExtendedState();
+            if ((savedNormalExtendedState & Frame.MAXIMIZED_BOTH) == 0 && getWidth() > 0 && getHeight() > 0) {
+                savedNormalBounds = getBounds();
+            }
+            savedNormalSidebarVisible = sidebarVisible;
+            GraphicsConfiguration gc = getGraphicsConfiguration();
+            if (gc == null) {
+                gc = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                        .getDefaultScreenDevice().getDefaultConfiguration();
+            }
+            baseScreenBounds = gc.getBounds();
+            baseScreenInsets = Toolkit.getDefaultToolkit().getScreenInsets(gc);
+        }
+
+        if (wasDocked) {
+            // Clear prior X11 strut before repositioning, resizing, or undocking
+            dockManager.clearX11StrutSync(getTitle());
+        }
+
+        activeDockEdge = targetEdge;
+        activeDockSize = targetSize;
+        dockReserveSpace = reserveSpace;
+        if (willDock) {
+            lastDockedEdge = targetEdge;
+        }
+
+        updatingDockControls = true;
+        try {
+            dockEdgeCombo.setSelectedItem(activeDockEdge);
+            dockSizeCombo.setSelectedItem(activeDockSize);
+            dockReserveSpaceCheck.setSelected(dockReserveSpace);
+        } finally {
+            updatingDockControls = false;
+        }
+
+        if (persist) {
+            appConfigStore.setDockSettings(activeDockEdge.name(), activeDockSize.name(), dockReserveSpace);
+        }
+
+        if (willDock) {
+            Rectangle screenBounds = (baseScreenBounds != null)
+                    ? baseScreenBounds
+                    : GraphicsEnvironment.getLocalGraphicsEnvironment()
+                            .getDefaultScreenDevice().getDefaultConfiguration().getBounds();
+            Insets screenInsets = (baseScreenInsets != null) ? baseScreenInsets : new Insets(0, 0, 0, 0);
+            Rectangle dockBounds = DockManager.computeDockBounds(activeDockEdge, activeDockSize, screenBounds, screenInsets);
+
+            topToolbar.setVisible(false);
+            gridControlBar.setVisible(false);
+            offlineBar.setVisible(false);
+            sidebarWrapper.setVisible(false);
+            splitPane.setDividerSize(0);
+            dockHeaderBar.setVisible(true);
+
+            videoGridPanel.setStripOrientation(activeDockEdge.isVertical()
+                    ? VideoGridPanel.StripOrientation.VERTICAL
+                    : VideoGridPanel.StripOrientation.HORIZONTAL);
+
+            setMinimumSize(new Dimension(180, 140));
+            setAlwaysOnTop(true);
+            getRootPane().setBorder(BorderFactory.createLineBorder(
+                    alarmActive ? DarkTheme.STATUS_ALARM : DarkTheme.BORDER_SUBTLE,
+                    alarmActive ? 3 : 1));
+            if (alarmActive && !dockAlertFlashTimer.isRunning()) {
+                dockAlertFlashTimer.start();
+            }
+
+            updateDockHeaderState();
+
+            if (!isUndecorated()) {
+                boolean wasVisible = isVisible();
+                if (isDisplayable()) {
+                    dispose();
+                }
+                setUndecorated(true);
+                setExtendedState(JFrame.NORMAL);
+                setBounds(dockBounds);
+                if (wasVisible) {
+                    setVisible(true);
+                }
+            } else {
+                setExtendedState(JFrame.NORMAL);
+                setBounds(dockBounds);
+            }
+
+            dockManager.applyX11StrutAsync(getTitle(), activeDockEdge, dockReserveSpace, dockBounds, screenBounds);
+        } else {
+            dockAlertFlashTimer.stop();
+            getRootPane().setBorder(null);
+
+            dockHeaderBar.setVisible(false);
+            topToolbar.setVisible(true);
+            gridControlBar.setVisible(true);
+            offlineBar.setVisible(hasOfflineCameras);
+            sidebarWrapper.setVisible(true);
+            videoGridPanel.setStripOrientation(VideoGridPanel.StripOrientation.NONE);
+            toggleSidebar(savedNormalSidebarVisible);
+
+            setMinimumSize(new Dimension(980, 640));
+            setAlwaysOnTop(false);
+
+            if (isUndecorated()) {
+                boolean wasVisible = isVisible();
+                if (isDisplayable()) {
+                    dispose();
+                }
+                setUndecorated(false);
+                if (savedNormalBounds != null) {
+                    setBounds(savedNormalBounds);
+                }
+                setExtendedState(savedNormalExtendedState);
+                if (wasVisible) {
+                    setVisible(true);
+                }
+            } else if (wasDocked && savedNormalBounds != null) {
+                setBounds(savedNormalBounds);
+                setExtendedState(savedNormalExtendedState);
+            }
+        }
+
+        revalidate();
+        repaint();
+    }
+
+    public DockManager.DockEdge getActiveDockEdge() {
+        return activeDockEdge;
+    }
+
+    public DockManager.StripSize getActiveDockSize() {
+        return activeDockSize;
+    }
+
+    public boolean isDockReserveSpace() {
+        return dockReserveSpace;
     }
 
     private void updateSnoozeButtonText() {
@@ -572,6 +961,14 @@ public class MainFrame extends JFrame {
                 () -> controlPanel.nudgePtz(PtzType.RIGHT));
         bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_UP, 0), "grid-prev", videoGridPanel::prevPage);
         bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_DOWN, 0), "grid-next", videoGridPanel::nextPage);
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_D, KeyEvent.ALT_DOWN_MASK), "toggle-dock", () -> {
+            if (activeDockEdge.isDocked()) {
+                applyDockMode(DockManager.DockEdge.OFF, activeDockSize, dockReserveSpace, true);
+            } else {
+                applyDockMode(lastDockedEdge.isDocked() ? lastDockedEdge : DockManager.DockEdge.RIGHT,
+                        activeDockSize, dockReserveSpace, true);
+            }
+        });
     }
 
     private static void bindKey(InputMap im, ActionMap am, KeyStroke ks, String name, Runnable action) {

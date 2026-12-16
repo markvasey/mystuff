@@ -57,6 +57,13 @@ public class VideoGridPanel extends JPanel {
         public String toString() { return label; }
     }
 
+    /** Single-axis strip layout used when docked along a monitor edge (Issue #13). */
+    public enum StripOrientation {
+        NONE,
+        VERTICAL,
+        HORIZONTAL
+    }
+
     public record PageState(
             int currentPage,
             int totalPages,
@@ -198,6 +205,7 @@ public class VideoGridPanel extends JPanel {
     private String selectedCameraName = null;
     private VideoPanel focusedPanel = null;
     private GridMode gridMode = GridMode.AUTO_FIT;
+    private StripOrientation stripOrientation = StripOrientation.NONE;
     private int currentPage = 0;
 
     // Shared overlay & zone editing states
@@ -393,6 +401,32 @@ public class VideoGridPanel extends JPanel {
         this.focusedPanel = null;
         this.currentPage = 0;
         rebuildVisibleGrid();
+    }
+
+    public StripOrientation getStripOrientation() {
+        return stripOrientation;
+    }
+
+    /** Switches between normal grid mode ({@link StripOrientation#NONE}) and 1-column/1-row dock strip layout. */
+    public void setStripOrientation(StripOrientation orientation) {
+        StripOrientation next = (orientation != null) ? orientation : StripOrientation.NONE;
+        if (this.stripOrientation == next) return;
+        this.stripOrientation = next;
+        this.focusedPanel = null;
+        this.currentPage = 0;
+        rebuildVisibleGrid();
+    }
+
+    /** Computes {@code [rows, cols]} for docked edge-strip layout. */
+    public static int[] computeStripDimensions(int count, StripOrientation orientation) {
+        int n = Math.max(1, count);
+        if (orientation == StripOrientation.VERTICAL) {
+            return new int[]{n, 1};
+        }
+        if (orientation == StripOrientation.HORIZONTAL) {
+            return new int[]{1, n};
+        }
+        return computeGridDimensions(n, GridMode.AUTO_FIT);
     }
 
     public void prevPage() {
@@ -615,19 +649,30 @@ public class VideoGridPanel extends JPanel {
 
         if (occupiedOnlyMode && totalDisplayed == 0) {
             focusedPanel = null;
-            setLayout(new BorderLayout(0, 12));
             statusLabel.setForeground(DarkTheme.TEXT_MUTED);
-            statusLabel.setText(String.format(
-                    "Occupied Only — monitoring %d camera%s in background (no people detected)",
-                    totalConnected, totalConnected == 1 ? "" : "s"));
-            statusLabel.setBorder(BorderFactory.createEmptyBorder(18, 12, 6, 12));
-            add(statusLabel, BorderLayout.NORTH);
-            if (telemetryPanel != null) {
-                JPanel centerWrap = new JPanel(new GridBagLayout());
-                centerWrap.setBackground(DarkTheme.BG_DARKEST);
-                telemetryPanel.setPreferredSize(new Dimension(460, 280));
-                centerWrap.add(telemetryPanel);
-                add(centerWrap, BorderLayout.CENTER);
+            if (stripOrientation != StripOrientation.NONE) {
+                setLayout(new BorderLayout());
+                statusLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+                statusLabel.setText(stripOrientation == StripOrientation.VERTICAL
+                        ? String.format("<html><center>Occupied Only<br/>0 / %d active<br/>Monitoring...</center></html>", totalConnected)
+                        : String.format("Occupied Only — 0 / %d active (monitoring in background)", totalConnected));
+                statusLabel.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
+                add(statusLabel, BorderLayout.CENTER);
+            } else {
+                setLayout(new BorderLayout(0, 12));
+                statusLabel.setFont(new Font("SansSerif", Font.BOLD, 16));
+                statusLabel.setText(String.format(
+                        "Occupied Only — monitoring %d camera%s in background (no people detected)",
+                        totalConnected, totalConnected == 1 ? "" : "s"));
+                statusLabel.setBorder(BorderFactory.createEmptyBorder(18, 12, 6, 12));
+                add(statusLabel, BorderLayout.NORTH);
+                if (telemetryPanel != null) {
+                    JPanel centerWrap = new JPanel(new GridBagLayout());
+                    centerWrap.setBackground(DarkTheme.BG_DARKEST);
+                    telemetryPanel.setPreferredSize(new Dimension(460, 280));
+                    centerWrap.add(telemetryPanel);
+                    add(centerWrap, BorderLayout.CENTER);
+                }
             }
             revalidate();
             repaint();
@@ -644,6 +689,19 @@ public class VideoGridPanel extends JPanel {
             return;
         }
         focusedPanel = null;
+
+        // Docked strip layout: single column (Left/Right) or single row (Top/Bottom), 100% cameras
+        if (stripOrientation != StripOrientation.NONE) {
+            int[] dims = computeStripDimensions(totalDisplayed, stripOrientation);
+            setLayout(new GridLayout(dims[0], dims[1], 3, 3));
+            for (VideoPanel p : displayed) {
+                add(p);
+            }
+            revalidate();
+            repaint();
+            notifyPageState();
+            return;
+        }
 
         int totalPages = computePageCount(totalDisplayed, gridMode);
         if (currentPage >= totalPages) currentPage = totalPages - 1;

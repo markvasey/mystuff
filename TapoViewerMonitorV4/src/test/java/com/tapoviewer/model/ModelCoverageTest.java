@@ -125,17 +125,39 @@ public class ModelCoverageTest {
         File cfgFile = tempDir.resolve("app_config.json").toFile();
         AppConfigStore store = new AppConfigStore(cfgFile);
 
-        // Verify defaults match clinical 5s Green->Yellow and 20s Yellow->Red
+        // Verify defaults match clinical 5s Green->Yellow and 20s Yellow->Red + Dock OFF
         assertEquals(5, store.getWarningDelaySeconds());
         assertEquals(20, store.getConfirmDelaySeconds());
+        assertEquals("OFF", store.getDockEdge());
+        assertEquals("MEDIUM", store.getDockSize());
+        assertTrue(store.isDockReserveSpace());
         assertFalse(cfgFile.exists());
 
-        // Save custom timings and reload cleanly
+        // Save custom timings and dock preferences and reload cleanly
         store.setEscalationDelays(10, 30);
+        store.setDockSettings("right", "compact", false);
         assertTrue(cfgFile.isFile());
         AppConfigStore reloaded = new AppConfigStore(cfgFile);
         assertEquals(10, reloaded.getWarningDelaySeconds());
         assertEquals(30, reloaded.getConfirmDelaySeconds());
+        assertEquals("RIGHT", reloaded.getDockEdge());
+        assertEquals("COMPACT", reloaded.getDockSize());
+        assertFalse(reloaded.isDockReserveSpace());
+
+        // Invalid dock values normalize safely
+        reloaded.setDockSettings("diagonal", "gigantic", true);
+        assertEquals("OFF", reloaded.getDockEdge());
+        assertEquals("MEDIUM", reloaded.getDockSize());
+        assertTrue(reloaded.isDockReserveSpace());
+
+        // Legacy JSON without dock fields loads cleanly with defaults
+        Files.writeString(cfgFile.toPath(), "{\"warningDelaySeconds\": 3, \"confirmDelaySeconds\": 15}");
+        AppConfigStore legacy = new AppConfigStore(cfgFile);
+        assertEquals(3, legacy.getWarningDelaySeconds());
+        assertEquals(15, legacy.getConfirmDelaySeconds());
+        assertEquals("OFF", legacy.getDockEdge());
+        assertEquals("MEDIUM", legacy.getDockSize());
+        assertTrue(legacy.isDockReserveSpace());
 
         // Out-of-range values clamp safely
         reloaded.setEscalationDelays(-5, 999);
