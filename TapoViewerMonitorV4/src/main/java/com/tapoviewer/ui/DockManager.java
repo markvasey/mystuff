@@ -262,6 +262,10 @@ public class DockManager {
 
                 if (strutPartial != null) {
                     long[] legacyStrut = {strutPartial[0], strutPartial[1], strutPartial[2], strutPartial[3]};
+                    // Per EWMH spec, _NET_WM_WINDOW_TYPE must be set while unmapped so Mutter/GNOME Shell
+                    // cleanly unmanages the initial NORMAL window (avoiding leaked ghost icons in Cosmic Dock)
+                    // and manages the remapped window as a true DOCK from birth.
+                    runTool("xdotool", "windowunmap", "--sync", wid);
                     runTool("xprop", "-id", wid,
                             "-f", "_NET_WM_WINDOW_TYPE", "32a",
                             "-set", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DOCK");
@@ -271,6 +275,7 @@ public class DockManager {
                     runTool("xprop", "-id", wid,
                             "-f", "_NET_WM_STRUT", "32c",
                             "-set", "_NET_WM_STRUT", formatCardinalList(legacyStrut));
+                    runTool("xdotool", "windowmap", "--sync", wid);
                     if (boundsCopy != null) {
                         runTool("xdotool", "windowmove", wid,
                                 String.valueOf(boundsCopy.x), String.valueOf(boundsCopy.y));
@@ -320,12 +325,17 @@ public class DockManager {
     }
 
     private void clearStrutForWindow(String wid, boolean restoreNormalWindowType) {
-        runTool("xprop", "-id", wid, "-remove", "_NET_WM_STRUT_PARTIAL");
-        runTool("xprop", "-id", wid, "-remove", "_NET_WM_STRUT");
         if (restoreNormalWindowType) {
+            runTool("xdotool", "windowunmap", "--sync", wid);
+            runTool("xprop", "-id", wid, "-remove", "_NET_WM_STRUT_PARTIAL");
+            runTool("xprop", "-id", wid, "-remove", "_NET_WM_STRUT");
             runTool("xprop", "-id", wid,
                     "-f", "_NET_WM_WINDOW_TYPE", "32a",
                     "-set", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL");
+            runTool("xdotool", "windowmap", "--sync", wid);
+        } else {
+            runTool("xprop", "-id", wid, "-remove", "_NET_WM_STRUT_PARTIAL");
+            runTool("xprop", "-id", wid, "-remove", "_NET_WM_STRUT");
         }
         logger.debug("DockManager: cleared X11 strut on wid={} (restoreNormal={})", wid, restoreNormalWindowType);
     }
