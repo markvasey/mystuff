@@ -74,6 +74,7 @@ public class MainFrame extends JFrame {
     private final JButton ackBtn = new JButton("Acknowledge");
     private final JToggleButton muteBtn = new JToggleButton("Mute");
     private final JCheckBox occupiedOnlyCheck = new JCheckBox("Occupied Only", VideoGridPanel.DEFAULT_OCCUPIED_ONLY);
+    private final JCheckBox ignoreFamilyCheck = new JCheckBox("Ignore Family", true);
     private final JCheckBox popupAlertsCheck = new JCheckBox("Popup Alerts", false);
     private final JCheckBox whatsAppAlertsCheck = new JCheckBox("WhatsApp", false);
     private final JButton snoozeBtn = new JButton("Snooze 2m");
@@ -121,6 +122,7 @@ public class MainFrame extends JFrame {
         videoGridPanel.setEscalationDelays(
                 appConfigStore.getWarningDelaySeconds(),
                 appConfigStore.getConfirmDelaySeconds());
+        videoGridPanel.setSuppressFamilyAlerts(appConfigStore.isSuppressFamilyAlerts());
         controlPanel = new ControlPanel(videoGridPanel);
 
         telemetryMonitor.addListener(snap -> SwingUtilities.invokeLater(() -> {
@@ -184,11 +186,13 @@ public class MainFrame extends JFrame {
             getRootPane().setBorder(BorderFactory.createLineBorder(borderColor, 3));
         });
 
-        // Wire AI model readiness
+        // Wire AI model readiness (controlPanel.onModelsReady() runs exactly once)
+        final boolean[] initialConnectTriggered = {false};
         videoGridPanel.setOnModelsReadyListener(statusText -> {
             aiStatusLabel.setText(statusText);
             aiStatusLabel.setForeground(statusText.contains("Error") ? DarkTheme.STATUS_ALARM : DarkTheme.STATUS_OK);
-            if (!statusText.contains("Error")) {
+            if (!statusText.contains("Error") && !initialConnectTriggered[0]) {
+                initialConnectTriggered[0] = true;
                 controlPanel.onModelsReady();
             }
         });
@@ -369,6 +373,15 @@ public class MainFrame extends JFrame {
         occupiedOnlyCheck.setToolTipText("Only display cameras with people (shows after 3 s sustained presence, hides after 60 s empty; hidden cameras stay monitored in background)");
         occupiedOnlyCheck.addActionListener(e -> videoGridPanel.setOccupiedOnlyMode(occupiedOnlyCheck.isSelected()));
 
+        ignoreFamilyCheck.setSelected(appConfigStore.isSuppressFamilyAlerts());
+        ignoreFamilyCheck.setOpaque(false);
+        ignoreFamilyCheck.setToolTipText("Suppress seizure alerts for enrolled non-epileptic family members (Dad/Mum/Sam) on shared cameras; Ollie, unidentified people, and Ollie's Room always alert normally");
+        ignoreFamilyCheck.addActionListener(e -> {
+            boolean suppress = ignoreFamilyCheck.isSelected();
+            videoGridPanel.setSuppressFamilyAlerts(suppress);
+            appConfigStore.setSuppressFamilyAlerts(suppress);
+        });
+
         popupAlertsCheck.setOpaque(false);
         popupAlertsCheck.setToolTipText("Show desktop popup notifications on confirmed seizure alerts (off by default)");
         popupAlertsCheck.addActionListener(e -> alarmManager.setDesktopPopupEnabled(popupAlertsCheck.isSelected()));
@@ -419,6 +432,7 @@ public class MainFrame extends JFrame {
         testAlarmBtn.addActionListener(e -> alarmManager.playTestAlarm());
 
         rightPanel.add(occupiedOnlyCheck);
+        rightPanel.add(ignoreFamilyCheck);
         rightPanel.add(popupAlertsCheck);
         rightPanel.add(whatsAppAlertsCheck);
         rightPanel.add(muteBtn);

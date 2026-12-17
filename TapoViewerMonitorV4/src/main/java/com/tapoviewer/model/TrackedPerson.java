@@ -1,12 +1,16 @@
 package com.tapoviewer.model;
 
+import com.tapoviewer.math.FaceIdentityDetector.IdentityMatch;
+import com.tapoviewer.math.FaceIdentityDetector.IdentityRole;
 import com.tapoviewer.math.SeizureDetector;
 import org.bytedeco.opencv.opencv_core.Mat;
 import org.jtransforms.fft.DoubleFFT_1D;
 
 import java.awt.Rectangle;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedList;
+import java.util.Map;
 
 /**
  * Per-person state machine combining:
@@ -135,6 +139,21 @@ public class TrackedPerson {
     public static final double MIN_VISUAL_PIXEL_DIFF_ROLLING = 0.75;
 
     private double recentMeanVisualDiff = Double.NaN;
+
+    // ── Household Face Identity & Sticky Voting (Issue #15) ──────────────────
+    public static final long IDENTITY_RECHECK_UNKNOWN_MS = 1_500L;
+    public static final long IDENTITY_RECHECK_LOCKED_MS  = 8_000L;
+    private static final float PRIMARY_SINGLE_LOCK_SIM   = 0.45f;
+    private static final int PRIMARY_MULTI_LOCK_VOTES    = 2;
+    private static final int FAMILY_LOCK_VOTES           = 2;
+
+    private volatile String identityName = null;
+    private volatile IdentityRole identityRole = IdentityRole.UNKNOWN;
+    private volatile float identityConfidence = 0.0f;
+    private volatile boolean identityAlertSuppressed = false;
+    private long lastIdentityCheckMs = 0L;
+    private int primaryIdentityVotes = 0;
+    private final Map<String, Integer> familyIdentityVotes = new HashMap<>();
 
     // Two-stage FFT seizure validation fields
     private final java.util.Queue<Boolean> warningHistory = new LinkedList<>();
@@ -831,7 +850,8 @@ public class TrackedPerson {
         if (!Double.isFinite(dtSec) || dtSec <= 0.0) return;
         double dt = Math.max(0.005, Math.min(0.50, dtSec));
 
-        boolean calmSeatedSuppressed = isVisuallyStationary()
+        boolean calmSeatedSuppressed = identityAlertSuppressed
+                || isVisuallyStationary()
                 || (uprightSeatedCalm && !(peakAmplitude >= SEATED_OVERRIDE_MIN_AMP && activeLimbsCount >= 2));
 
         boolean fftClonicEvidence = !calmSeatedSuppressed
@@ -896,6 +916,7 @@ public class TrackedPerson {
     // ── Dual-Engine Fusion Predicates ─────────────────────────────────────────
 
     public boolean isSeizureConfirmed() {
+        if (identityAlertSuppressed) return false;
         if (directTransformerOverride) return true;
         return escalatedConfirmed;
     }
@@ -903,8 +924,87 @@ public class TrackedPerson {
     public boolean isSeizureDetected() { return isSeizureConfirmed(); }
 
     public boolean isSeizureWarning() {
+        if (identityAlertSuppressed) return false;
         if (directTransformerOverride) return true;
         return escalatedWarning || escalatedConfirmed;
+    }
+
+    // ── Household Face Identity State Machine (Issue #15) ────────────────────
+
+    public String getIdentityName() {
+        return identityName;
+    }
+
+    public IdentityRole getIdentityRole() {
+        return identityRole;
+    }
+
+    public float getIdentityConfidence() {
+        return identityConfidence;
+    }
+
+    public boolean isIdentityAlertSuppressed() {
+        return identityAlertSuppressed;
+    }
+
+    /** Updates whether alerts on this person are suppressed based on identity policy and camera safety. */
+    public void updateIdentitySuppression(boolean familySuppressionEnabled, boolean protectedPrimaryRoom) {
+        boolean shouldSuppress = familySuppressionEnabled
+                && !protectedPrimaryRoom
+                && identityRole == IdentityRole.FAMILY;
+        this.identityAlertSuppressed = shouldSuppress;
+        if (shouldSuppress) {
+            this.escalatedWarning = false;
+            this.escalatedConfirmed = false;
+            this.escalationSeconds = 0.0;
+        }
+    }
+
+    /** Returns {@code true} when it is time to run another lightweight face identity check on this track. */
+    public boolean isIdentityCheckDue(long nowMs) {
+        long interval = (identityRole == IdentityRole.UNKNOWN)
+                ? IDENTITY_RECHECK_UNKNOWN_MS
+                : IDENTITY_RECHECK_LOCKED_MS;
+        return lastIdentityCheckMs == 0L || (nowMs - lastIdentityCheckMs) >= interval;
+    }
+
+    /**
+     * Records a face recognition observation using asymmetric fail-safe sticky voting:
+     * <ul>
+     *   <li>{@link IdentityRole#PRIMARY} (Ollie) locks on 1 strong match (&ge; 0.45) or 2 matches,
+     *       immediately overriding any prior family lock.</li>
+     *   <li>{@link IdentityRole#FAMILY} (Dad/Mum/Sam) requires 2 consistent votes for the same person
+     *       and zero primary votes before locking (preventing single-frame false suppression).</li>
+     *   <li>{@link IdentityRole#UNKNOWN} preserves an existing sticky lock so looking down or turning
+     *       side-profile does not erase an already-confirmed identity.</li>
+     * </ul>
+     */
+    public void recordIdentityObservation(IdentityMatch match, long nowMs) {
+        this.lastIdentityCheckMs = nowMs;
+        if (match == null || !match.isKnown()) {
+            return;
+        }
+        if (match.role() == IdentityRole.PRIMARY) {
+            primaryIdentityVotes++;
+            familyIdentityVotes.clear();
+            if (match.similarity() >= PRIMARY_SINGLE_LOCK_SIM || primaryIdentityVotes >= PRIMARY_MULTI_LOCK_VOTES) {
+                this.identityName = match.name();
+                this.identityRole = IdentityRole.PRIMARY;
+                this.identityConfidence = Math.max(this.identityConfidence, match.similarity());
+                this.identityAlertSuppressed = false;
+            }
+        } else if (match.role() == IdentityRole.FAMILY) {
+            // Never downgrade a locked PRIMARY (Ollie) track to FAMILY on the same continuous track
+            if (this.identityRole == IdentityRole.PRIMARY) {
+                return;
+            }
+            int votes = familyIdentityVotes.merge(match.name(), 1, Integer::sum);
+            if (votes >= FAMILY_LOCK_VOTES && primaryIdentityVotes == 0) {
+                this.identityName = match.name();
+                this.identityRole = IdentityRole.FAMILY;
+                this.identityConfidence = Math.max(this.identityConfidence, match.similarity());
+            }
+        }
     }
 
     public boolean isFftConfirmed() { return seizureConfirmed; }

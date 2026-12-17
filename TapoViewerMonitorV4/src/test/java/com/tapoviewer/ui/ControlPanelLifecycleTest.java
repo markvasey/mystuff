@@ -35,7 +35,7 @@ public class ControlPanelLifecycleTest {
             // Wait for background AI models to initialize
             CountDownLatch modelsReady = new CountDownLatch(1);
             grid.setOnModelsReadyListener(s -> modelsReady.countDown());
-            assertTrue(modelsReady.await(8, TimeUnit.SECONDS), "Models must initialize.");
+            assertTrue(modelsReady.await(20, TimeUnit.SECONDS), "Models must initialize.");
 
             AtomicInteger lastOnlineCount = new AtomicInteger(-1);
             AtomicReference<Map<String, String>> lastOfflineMap = new AtomicReference<>(Map.of());

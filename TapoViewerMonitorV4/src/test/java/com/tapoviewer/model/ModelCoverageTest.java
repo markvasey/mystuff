@@ -131,11 +131,13 @@ public class ModelCoverageTest {
         assertEquals("OFF", store.getDockEdge());
         assertEquals("MEDIUM", store.getDockSize());
         assertTrue(store.isDockReserveSpace());
+        assertTrue(store.isSuppressFamilyAlerts());
         assertFalse(cfgFile.exists());
 
-        // Save custom timings and dock preferences and reload cleanly
+        // Save custom timings, dock, and family suppression preferences and reload cleanly
         store.setEscalationDelays(10, 30);
         store.setDockSettings("right", "compact", false);
+        store.setSuppressFamilyAlerts(false);
         assertTrue(cfgFile.isFile());
         AppConfigStore reloaded = new AppConfigStore(cfgFile);
         assertEquals(10, reloaded.getWarningDelaySeconds());
@@ -143,6 +145,7 @@ public class ModelCoverageTest {
         assertEquals("RIGHT", reloaded.getDockEdge());
         assertEquals("COMPACT", reloaded.getDockSize());
         assertFalse(reloaded.isDockReserveSpace());
+        assertFalse(reloaded.isSuppressFamilyAlerts());
 
         // Invalid dock values normalize safely
         reloaded.setDockSettings("diagonal", "gigantic", true);

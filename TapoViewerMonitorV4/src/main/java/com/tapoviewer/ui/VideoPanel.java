@@ -1,6 +1,7 @@
 package com.tapoviewer.ui;
 
 import com.tapoviewer.camera.ClipRecorder;
+import com.tapoviewer.math.FaceIdentityDetector;
 import com.tapoviewer.math.SeizureDetector;
 import com.tapoviewer.math.TrackingPipeline;
 import com.tapoviewer.math.YoloPoseDetector;
@@ -79,6 +80,8 @@ public class VideoPanel extends JPanel {
     private static final Color COLOR_REC_ACTIVE   = new Color(220, 38, 38, 235);
     private static final Color COLOR_REC_BORDER   = new Color(252, 165, 165, 220);
     private static final Font FONT_REC_BTN        = new Font("SansSerif", Font.BOLD, 11);
+    private static final Font FONT_ID_TAG_FULL    = new Font("SansSerif", Font.BOLD, 10);
+    private static final Font FONT_ID_TAG_COMPACT = new Font("SansSerif", Font.BOLD, 9);
     public static final int COMPACT_OVERLAY_WIDTH_THRESHOLD = 420;
     public static final int COMPACT_REC_BTN_SIZE = 22;
     public static final int FULL_REC_BTN_W = 86;
@@ -310,15 +313,17 @@ public class VideoPanel extends JPanel {
             }
         }
         if (primary != null) {
+            String idPrefix = (primary.getIdentityName() != null) ? (primary.getIdentityName() + " — ") : "";
             if (primary.isSeizureConfirmed()) {
-                sb.append(" — SEIZURE ALARM: ").append(primary.getTriggerReason());
+                sb.append(" — ").append(idPrefix).append("SEIZURE ALARM: ").append(primary.getTriggerReason());
             } else if (primary.isSeizureWarning()) {
                 int elapsed = (int) Math.floor(primary.getWarningElapsedSeconds());
                 int target = Math.max(1, (int) Math.round(primary.getConfirmAfterWarningSec()));
-                sb.append(String.format(" — WARNING (%ds/%ds): %s",
-                        Math.min(elapsed, target), target, primary.getTriggerReason()));
+                sb.append(String.format(" — %sWARNING (%ds/%ds): %s",
+                        idPrefix, Math.min(elapsed, target), target, primary.getTriggerReason()));
             } else {
-                sb.append(String.format(" — %s | TX P=%.2f",
+                sb.append(String.format(" — %s%s | TX P=%.2f",
+                        idPrefix,
                         primary.isUprightSeatedCalm() ? "SEATED" : "OK",
                         primary.getTransformerSeizureProb()));
             }
@@ -733,6 +738,14 @@ public class VideoPanel extends JPanel {
         trackingPipeline.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
     }
 
+    public void setFaceIdentityDetector(FaceIdentityDetector detector) {
+        trackingPipeline.setFaceIdentityDetector(detector);
+    }
+
+    public void setSuppressFamilyAlerts(boolean suppress) {
+        trackingPipeline.setSuppressFamilyAlerts(suppress);
+    }
+
     /**
      * Pauses unnecessary Swing display scaling and X11 repaints while the desktop screen
      * is locked, keeping RTSP decoding, YOLO inference, seizure escalation, and alerts live.
@@ -804,6 +817,7 @@ public class VideoPanel extends JPanel {
     public void play(String cameraName, String ip, int port, String stream,
                      String username, String password, boolean useGpuDecode) {
         this.cameraName = cameraName;
+        trackingPipeline.setCameraName(cameraName);
         applySavedZones();
         play(ip, port, stream, username, password, useGpuDecode);
     }
@@ -878,7 +892,11 @@ public class VideoPanel extends JPanel {
                                 byte[] snapshotJpeg = am.shouldCaptureWhatsAppSnapshot()
                                         ? encodeMatToJpeg(mat)
                                         : null;
-                                am.triggerAlarm(cameraName, person.getTriggerReason(), snapshotJpeg);
+                                String idName = person.getIdentityName();
+                                String reason = (idName != null && !idName.isBlank())
+                                        ? ("[" + idName + "] " + person.getTriggerReason())
+                                        : person.getTriggerReason();
+                                am.triggerAlarm(cameraName, reason, snapshotJpeg);
                             }
                             break;
                         }
@@ -1501,6 +1519,29 @@ public class VideoPanel extends JPanel {
         g2.setStroke(confirmed ? STROKE_ALARM : STROKE_MED);
         g2.drawRect(rx, ry, rw, rh);
 
+        // Draw identified person's name in crisp small text at top-left of the skeletal person square
+        int nameBadgeBottomY = -1;
+        String idName = person.getIdentityName();
+        if (idName != null && !idName.isBlank()) {
+            Font idFont = compact ? FONT_ID_TAG_COMPACT : FONT_ID_TAG_FULL;
+            g2.setFont(idFont);
+            FontMetrics fmId = g2.getFontMetrics();
+            int padX = compact ? 4 : 5;
+            int tagW = fmId.stringWidth(idName) + padX * 2;
+            int tagH = fmId.getHeight() + 2;
+            int nx = Math.max(vx + 2, Math.min(rx + 2, vx + vw - tagW - 2));
+            int ny = Math.max(vy + 2, Math.min(ry + 2, vy + vh - tagH - 2));
+
+            g2.setColor(COLOR_PILL_BG);
+            g2.fillRoundRect(nx, ny, tagW, tagH, 4, 4);
+            Color nameColor = (person.getIdentityRole() == FaceIdentityDetector.IdentityRole.PRIMARY)
+                    ? boxColor
+                    : DarkTheme.TEXT_PRIMARY;
+            g2.setColor(nameColor);
+            g2.drawString(idName, nx + padX, ny + fmId.getAscent() + 1);
+            nameBadgeBottomY = ny + tagH;
+        }
+
         // In compact strip mode, omit multi-line text boxes so the video stays clear
         if (!compact && (confirmed || warning || showDebugStats)) {
             // Build label text and clamp strictly inside the visible video frame
@@ -1539,7 +1580,8 @@ public class VideoPanel extends JPanel {
             int boxW = Math.max(line1W, line2W) + 12;
             int boxH = (showDebugStats ? 32 : 18) + (drawWarnBar ? 5 : 0);
             int lx = Math.max(vx + 4, Math.min(rx, vx + vw - boxW - 4));
-            int ly = (ry - boxH - 4 >= vy + 36) ? (ry - boxH - 4) : (ry + 4);
+            int insideTopY = (nameBadgeBottomY > 0) ? (nameBadgeBottomY + 2) : (ry + 4);
+            int ly = (ry - boxH - 4 >= vy + 36) ? (ry - boxH - 4) : insideTopY;
             ly = Math.max(vy + 36, Math.min(ly, vy + vh - boxH - 4));
 
             g2.setColor(COLOR_PILL_BG);

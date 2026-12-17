@@ -32,8 +32,9 @@ lib/
 # Training video datasets — large binary files, not for version control
 TestVideos/
 
-# Local runtime alert snapshots & per-camera ROI/dead-zone/app config (private)
+# Local runtime alert snapshots, household face embeddings & per-camera config (private)
 alerts/
+identities/
 camera_zones.json
 app_config.json
 

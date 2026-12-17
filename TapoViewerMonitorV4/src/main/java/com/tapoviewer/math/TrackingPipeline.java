@@ -41,6 +41,9 @@ public class TrackingPipeline {
     private volatile TrackedPerson.TransformerMode transformerMode = TrackedPerson.TransformerMode.CORROBORATE;
     private volatile double warningDelaySec = TrackedPerson.DEFAULT_WARNING_DELAY_SEC;
     private volatile double confirmAfterWarningSec = TrackedPerson.DEFAULT_CONFIRM_AFTER_WARNING_SEC;
+    private volatile FaceIdentityDetector faceIdentityDetector = null;
+    private volatile boolean suppressFamilyAlerts = true;
+    private volatile String cameraName = null;
     private final List<TrackedPerson> trackedPeople = new ArrayList<>();
     private final List<Rectangle2D.Double> exclusionZones = new CopyOnWriteArrayList<>();
     private volatile Rectangle2D.Double monitoringRoi = null;
@@ -102,6 +105,33 @@ public class TrackingPipeline {
 
     public double getWarningDelaySec() { return warningDelaySec; }
     public double getConfirmAfterWarningSec() { return confirmAfterWarningSec; }
+
+    public void setFaceIdentityDetector(FaceIdentityDetector detector) {
+        this.faceIdentityDetector = detector;
+    }
+
+    public void setCameraName(String cameraName) {
+        this.cameraName = cameraName;
+        refreshIdentitySuppression();
+    }
+
+    public void setSuppressFamilyAlerts(boolean suppress) {
+        this.suppressFamilyAlerts = suppress;
+        refreshIdentitySuppression();
+    }
+
+    public boolean isSuppressFamilyAlerts() {
+        return suppressFamilyAlerts;
+    }
+
+    private void refreshIdentitySuppression() {
+        FaceIdentityDetector idDet = this.faceIdentityDetector;
+        boolean protectedRoom = FaceIdentityDetector.isProtectedPrimaryRoom(
+                cameraName, idDet != null ? idDet.getProfiles() : null);
+        for (TrackedPerson p : trackedPeople) {
+            p.updateIdentitySuppression(suppressFamilyAlerts, protectedRoom);
+        }
+    }
 
     public void setMonitoringRoi(Rectangle2D.Double roi) {
         this.monitoringRoi = roi;
@@ -421,6 +451,22 @@ public class TrackingPipeline {
                 float rawProb = seizureDetector.predictProbability(window);
                 p.updateTransformerProbability(rawProb);
             }
+
+            // 3C-2. Periodic household face recognition (once per 1.5s while UNKNOWN, 8s when locked)
+            FaceIdentityDetector idDet = this.faceIdentityDetector;
+            boolean protectedRoom = FaceIdentityDetector.isProtectedPrimaryRoom(
+                    cameraName, idDet != null ? idDet.getProfiles() : null);
+            if (idDet != null && idDet.isReady()
+                    && p.isDetectedInCurrentFrame()
+                    && !p.isLikelyStaticObject()) {
+                long nowMs = (timestampNs > 0L) ? (timestampNs / 1_000_000L) : System.currentTimeMillis();
+                if (p.isIdentityCheckDue(nowMs)) {
+                    FaceIdentityDetector.IdentityMatch match = idDet.identifyPersonInFrame(
+                            fullMat, p.getBounds(), p.getLastKeypoints());
+                    p.recordIdentityObservation(match, nowMs);
+                }
+            }
+            p.updateIdentitySuppression(suppressFamilyAlerts, protectedRoom);
 
             // 3D. Advance FPS-independent leaky-bucket escalation timer (Green -> Yellow -> Red)
             p.advanceEscalation(frameDtSec);

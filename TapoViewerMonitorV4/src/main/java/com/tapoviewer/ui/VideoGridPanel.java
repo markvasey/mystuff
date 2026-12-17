@@ -1,5 +1,6 @@
 package com.tapoviewer.ui;
 
+import com.tapoviewer.math.FaceIdentityDetector;
 import com.tapoviewer.math.SeizureDetector;
 import com.tapoviewer.math.YoloPoseDetector;
 import com.tapoviewer.model.PersonSnapshot;
@@ -193,6 +194,7 @@ public class VideoGridPanel extends JPanel {
     private final javax.swing.Timer occupancyTimer;
     private volatile YoloPoseDetector sharedDetector;
     private volatile SeizureDetector sharedSeizureDetector;
+    private volatile FaceIdentityDetector sharedIdentityDetector;
     private volatile boolean modelsReady = false;
 
     private Consumer<PersonSnapshot> snapshotListener;
@@ -216,6 +218,7 @@ public class VideoGridPanel extends JPanel {
     private TrackedPerson.TransformerMode transformerMode = TrackedPerson.TransformerMode.CORROBORATE;
     private double warningDelaySec = TrackedPerson.DEFAULT_WARNING_DELAY_SEC;
     private double confirmAfterWarningSec = TrackedPerson.DEFAULT_CONFIRM_AFTER_WARNING_SEC;
+    private volatile boolean suppressFamilyAlerts = true;
     private volatile boolean screenLocked = false;
     private final ZoneStore zoneStore = new ZoneStore();
 
@@ -253,6 +256,7 @@ public class VideoGridPanel extends JPanel {
                 String summary = String.format("AI Ready (%dms) | YOLO11s: %s | TX: %s (%d-D)",
                         elapsedMs, yoloEp, txEp, tx.getExpectedFeatureDim());
                 logger.info(summary);
+                initFaceIdentityAsync();
                 return summary;
             }
 
@@ -277,15 +281,50 @@ public class VideoGridPanel extends JPanel {
         loader.execute();
     }
 
+    /** Loads optional household face recognition off the critical startup path so live cameras connect immediately. */
+    private void initFaceIdentityAsync() {
+        Thread t = new Thread(() -> {
+            try {
+                FaceIdentityDetector idDet = new FaceIdentityDetector();
+                if (!idDet.isReady()) {
+                    idDet.close();
+                    return;
+                }
+                sharedIdentityDetector = idDet;
+                SwingUtilities.invokeLater(() -> {
+                    for (VideoPanel p : videoPanels) {
+                        p.setFaceIdentityDetector(idDet);
+                    }
+                    Consumer<String> listener = onModelsReadyListener;
+                    if (listener != null && sharedDetector != null && sharedSeizureDetector != null) {
+                        String summary = String.format("AI Ready | YOLO11s: %s | TX: %s (%d-D) | ID: %d",
+                                sharedDetector.isCudaEnabled() ? "CUDA" : "CPU",
+                                sharedSeizureDetector.isCudaEnabled() ? "CUDA" : "CPU",
+                                sharedSeizureDetector.getExpectedFeatureDim(),
+                                idDet.getProfileCount());
+                        listener.accept(summary);
+                    }
+                });
+            } catch (Exception e) {
+                logger.warn("Background FaceIdentityDetector load failed: {}", e.getMessage());
+            }
+        }, "face-id-init");
+        t.setDaemon(true);
+        t.start();
+    }
+
     public boolean isModelsReady() { return modelsReady; }
 
     public void setOnModelsReadyListener(Consumer<String> listener) {
         this.onModelsReadyListener = listener;
         if (modelsReady && listener != null && sharedDetector != null && sharedSeizureDetector != null) {
-            String summary = String.format("AI Ready | YOLO11s: %s | TX: %s (%d-D)",
+            FaceIdentityDetector idDet = sharedIdentityDetector;
+            String idPart = (idDet != null && idDet.isReady()) ? (" | ID: " + idDet.getProfileCount()) : "";
+            String summary = String.format("AI Ready | YOLO11s: %s | TX: %s (%d-D)%s",
                     sharedDetector.isCudaEnabled() ? "CUDA" : "CPU",
                     sharedSeizureDetector.isCudaEnabled() ? "CUDA" : "CPU",
-                    sharedSeizureDetector.getExpectedFeatureDim());
+                    sharedSeizureDetector.getExpectedFeatureDim(),
+                    idPart);
             SwingUtilities.invokeLater(() -> listener.accept(summary));
         }
     }
@@ -352,6 +391,17 @@ public class VideoGridPanel extends JPanel {
         for (VideoPanel p : videoPanels) {
             p.setEscalationDelays(this.warningDelaySec, this.confirmAfterWarningSec);
         }
+    }
+
+    public void setSuppressFamilyAlerts(boolean suppress) {
+        this.suppressFamilyAlerts = suppress;
+        for (VideoPanel p : videoPanels) {
+            p.setSuppressFamilyAlerts(suppress);
+        }
+    }
+
+    public boolean isSuppressFamilyAlerts() {
+        return suppressFamilyAlerts;
     }
 
     public void setScreenLocked(boolean locked) {
@@ -667,6 +717,8 @@ public class VideoGridPanel extends JPanel {
         panel.setZoneStore(zoneStore);
         panel.setTransformerMode(transformerMode);
         panel.setEscalationDelays(warningDelaySec, confirmAfterWarningSec);
+        panel.setFaceIdentityDetector(sharedIdentityDetector);
+        panel.setSuppressFamilyAlerts(suppressFamilyAlerts);
         panel.setScreenLocked(screenLocked);
         panel.setCompactOverlayMode(stripOrientation != StripOrientation.NONE);
         panel.setShowSkeleton(showSkeleton);
@@ -877,6 +929,10 @@ public class VideoGridPanel extends JPanel {
         if (sharedSeizureDetector != null) {
             sharedSeizureDetector.close();
             sharedSeizureDetector = null;
+        }
+        if (sharedIdentityDetector != null) {
+            sharedIdentityDetector.close();
+            sharedIdentityDetector = null;
         }
     }
 }

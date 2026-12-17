@@ -26,6 +26,7 @@ public class AppConfigStore {
         public String dockEdge = "OFF";
         public String dockSize = "MEDIUM";
         public boolean dockReserveSpace = true;
+        public boolean suppressFamilyAlerts = true;
     }
 
     private final File configFile;
@@ -51,6 +52,7 @@ public class AppConfigStore {
                 config.dockEdge = normalizeDockEdge(loaded.dockEdge);
                 config.dockSize = normalizeDockSize(loaded.dockSize);
                 config.dockReserveSpace = loaded.dockReserveSpace;
+                config.suppressFamilyAlerts = loaded.suppressFamilyAlerts;
             }
         } catch (Exception e) {
             logger.warn("Could not load {}: {}", configFile.getPath(), e.getMessage());
@@ -87,6 +89,15 @@ public class AppConfigStore {
         config.dockEdge = normalizeDockEdge(dockEdge);
         config.dockSize = normalizeDockSize(dockSize);
         config.dockReserveSpace = reserveSpace;
+        save();
+    }
+
+    public synchronized boolean isSuppressFamilyAlerts() {
+        return config.suppressFamilyAlerts;
+    }
+
+    public synchronized void setSuppressFamilyAlerts(boolean suppress) {
+        config.suppressFamilyAlerts = suppress;
         save();
     }
 
