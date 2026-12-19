@@ -23,11 +23,17 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -58,6 +64,8 @@ public class WhatsAppAlertService {
 
     public record Recipient(String name, String phone) {}
 
+    public record WhatsAppGroup(String jid, String name, int participantCount) {}
+
     public record GowaStatus(
             boolean reachable,
             boolean ready,
@@ -74,13 +82,26 @@ public class WhatsAppAlertService {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     private final AtomicBoolean enabled = new AtomicBoolean(false);
+    private final AtomicBoolean gowaReady = new AtomicBoolean(false);
     private final AtomicLong lastAlertEpochMs = new AtomicLong(0L);
     private volatile String deviceId;
     private volatile Process managedGowaProcess;
     private volatile List<Recipient> recipients = List.of();
+    private volatile String alertsGroupName;
+    private volatile String statusGroupName;
+    private final Map<String, WhatsAppGroup> groupCacheByLowerName = new ConcurrentHashMap<>();
+    private final AtomicLong lastGroupRefreshMs = new AtomicLong(0L);
+    private static final long GROUP_CACHE_TTL_MS = 5 * 60_000L;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "whatsapp-alert-worker");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /** Dedicated worker for status/health feed so status traffic never blocks urgent seizure alerts. */
+    private final ExecutorService statusExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "whatsapp-status-worker");
         t.setDaemon(true);
         return t;
     });
@@ -94,6 +115,8 @@ public class WhatsAppAlertService {
                 Path.of("..", "WhatsAppService", "src", "main", "resources", "accounts.json"),
                 Path.of("..", "WhatsAppService", "start-gowa.sh")
         );
+        this.alertsGroupName = com.tapoviewer.model.AppConfigStore.DEFAULT_WHATSAPP_ALERTS_GROUP;
+        this.statusGroupName = com.tapoviewer.model.AppConfigStore.DEFAULT_WHATSAPP_STATUS_GROUP;
     }
 
     public WhatsAppAlertService(String baseUrl,
@@ -120,8 +143,31 @@ public class WhatsAppAlertService {
         return enabled.get();
     }
 
+    public boolean isGowaReady() {
+        return gowaReady.get();
+    }
+
     public void setEnabled(boolean enable) {
         this.enabled.set(enable);
+        if (!enable) {
+            this.gowaReady.set(false);
+        }
+    }
+
+    public String getAlertsGroupName() {
+        return alertsGroupName;
+    }
+
+    public void setAlertsGroupName(String groupName) {
+        this.alertsGroupName = (groupName != null && !groupName.isBlank()) ? groupName.trim() : null;
+    }
+
+    public String getStatusGroupName() {
+        return statusGroupName;
+    }
+
+    public void setStatusGroupName(String groupName) {
+        this.statusGroupName = (groupName != null && !groupName.isBlank()) ? groupName.trim() : null;
     }
 
     /**
@@ -132,6 +178,7 @@ public class WhatsAppAlertService {
     public void setEnabledAsync(boolean enable, Consumer<GowaStatus> statusCallback) {
         this.enabled.set(enable);
         if (!enable) {
+            this.gowaReady.set(false);
             if (statusCallback != null) {
                 statusCallback.accept(new GowaStatus(false, false, deviceId, "Disabled"));
             }
@@ -142,6 +189,10 @@ public class WhatsAppAlertService {
         executor.submit(() -> {
             reloadRecipients();
             GowaStatus status = ensureGowaRunning();
+            this.gowaReady.set(status.ready());
+            if (status.ready()) {
+                refreshGroupsQuietly();
+            }
             if (statusCallback != null) {
                 statusCallback.accept(status);
             }
@@ -295,13 +346,10 @@ public class WhatsAppAlertService {
 
     /** Synchronous delivery worker (package-private for deterministic unit tests). */
     boolean deliverAlertBlocking(String cameraName, String triggerReason, byte[] snapshotJpeg, long attemptMs) {
-        List<Recipient> targets = this.recipients;
+        List<Recipient> targets = resolveAlertTargets();
         if (targets.isEmpty()) {
-            reloadRecipients();
-            targets = this.recipients;
-        }
-        if (targets.isEmpty()) {
-            logger.warn("WhatsApp alert skipped: no recipients configured in {}", accountsJsonPath);
+            logger.warn("WhatsApp alert skipped: no alert group ({}) or recipients configured in {}",
+                    alertsGroupName, accountsJsonPath);
             return false;
         }
 
@@ -336,6 +384,153 @@ public class WhatsAppAlertService {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Resolves urgent seizure alert targets: prefers the configured WhatsApp alerts group
+     * (e.g. {@code Monitor Alerts}) and automatically falls back to direct {@code accounts.json}
+     * recipients if the group is unset or cannot be resolved (fail-safe).
+     */
+    private List<Recipient> resolveAlertTargets() {
+        String grp = this.alertsGroupName;
+        if (grp != null && !grp.isBlank()) {
+            Optional<String> groupJid = resolveGroupJid(grp);
+            if (groupJid.isPresent()) {
+                return List.of(new Recipient(grp, groupJid.get()));
+            }
+            logger.warn("WhatsApp alerts group '{}' not found via GOWA; falling back to accounts.json recipients.", grp);
+        }
+        List<Recipient> direct = this.recipients;
+        if (direct.isEmpty()) {
+            reloadRecipients();
+            direct = this.recipients;
+        }
+        return direct;
+    }
+
+    /**
+     * Submits a non-urgent status/health message to the dedicated status group (e.g. {@code Monitor Status})
+     * on its own worker thread. Never touches or delays the urgent seizure alert cooldown.
+     */
+    public boolean submitStatusMessage(String text) {
+        if (!enabled.get() || statusExecutor.isShutdown() || text == null || text.isBlank()) {
+            return false;
+        }
+        try {
+            statusExecutor.submit(() -> deliverStatusBlocking(text));
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Sends a status message and waits up to {@code timeoutMs} (used for graceful shutdown 1-liner).
+     */
+    public boolean sendStatusMessageSync(String text, long timeoutMs) {
+        if (!enabled.get() || statusExecutor.isShutdown() || text == null || text.isBlank()) {
+            return false;
+        }
+        try {
+            Future<Boolean> fut = statusExecutor.submit(() -> deliverStatusBlocking(text));
+            return Boolean.TRUE.equals(fut.get(Math.max(200L, timeoutMs), TimeUnit.MILLISECONDS));
+        } catch (Exception e) {
+            logger.debug("Synchronous status message did not complete within {}ms: {}", timeoutMs, e.getMessage());
+            return false;
+        }
+    }
+
+    /** Synchronous status delivery worker (package-private for deterministic unit tests). */
+    boolean deliverStatusBlocking(String text) {
+        if (text == null || text.isBlank()) return false;
+        String grp = this.statusGroupName;
+        if (grp == null || grp.isBlank()) {
+            logger.warn("WhatsApp status message skipped: no status group configured.");
+            return false;
+        }
+        Optional<String> groupJid = resolveGroupJid(grp);
+        if (groupJid.isEmpty()) {
+            logger.warn("WhatsApp status message skipped: group '{}' not found in GOWA.", grp);
+            return false;
+        }
+        try {
+            sendTextMessage(groupJid.get(), text);
+            logger.info("WhatsApp status message sent to '{}'", grp);
+            return true;
+        } catch (Exception ex) {
+            logger.warn("Failed to send WhatsApp status message to '{}': {}", grp, ex.getMessage());
+            return false;
+        }
+    }
+
+    /** Queries GOWA {@code GET /user/my/groups} and returns all joined WhatsApp groups. */
+    public List<WhatsAppGroup> listGroups() throws IOException, InterruptedException {
+        if (deviceId == null) {
+            discoverDevice().ifPresent(id -> this.deviceId = id);
+        }
+        HttpResponse<String> resp = sendGet("/user/my/groups");
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IOException("GOWA /user/my/groups HTTP " + resp.statusCode() + ": " + resp.body());
+        }
+        JsonNode arr = extractDeviceArray(parseJsonQuietly(resp.body()));
+        if (arr == null || !arr.isArray()) {
+            return List.of();
+        }
+        Map<String, WhatsAppGroup> refreshed = new LinkedHashMap<>();
+        List<WhatsAppGroup> list = new ArrayList<>();
+        for (JsonNode g : arr) {
+            String jid = firstNonBlank(g.path("jid").asText(""), g.path("JID").asText(""));
+            String name = firstNonBlank(g.path("name").asText(""), g.path("Name").asText(""));
+            int participants = g.path("participant_count").asInt(0);
+            if (!jid.isBlank() && !name.isBlank()) {
+                WhatsAppGroup group = new WhatsAppGroup(jid, name, participants);
+                list.add(group);
+                refreshed.put(name.trim().toLowerCase(Locale.ROOT), group);
+            }
+        }
+        groupCacheByLowerName.clear();
+        groupCacheByLowerName.putAll(refreshed);
+        lastGroupRefreshMs.set(System.currentTimeMillis());
+        return List.copyOf(list);
+    }
+
+    public void refreshGroupsQuietly() {
+        try {
+            List<WhatsAppGroup> groups = listGroups();
+            logger.info("WhatsAppAlertService discovered {} group(s) via GOWA.", groups.size());
+        } catch (Exception e) {
+            logger.debug("Could not refresh WhatsApp groups: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Resolves a WhatsApp group name (case-insensitive) or explicit JID ({@code ...@g.us}) to its JID.
+     * Refreshes the cached GOWA group list on miss or when stale.
+     */
+    public Optional<String> resolveGroupJid(String groupNameOrJid) {
+        if (groupNameOrJid == null || groupNameOrJid.isBlank()) {
+            return Optional.empty();
+        }
+        String trimmed = groupNameOrJid.trim();
+        if (trimmed.contains("@")) {
+            return Optional.of(trimmed);
+        }
+        String key = trimmed.toLowerCase(Locale.ROOT);
+        WhatsAppGroup cached = groupCacheByLowerName.get(key);
+        long ageMs = System.currentTimeMillis() - lastGroupRefreshMs.get();
+        if (cached != null && ageMs < GROUP_CACHE_TTL_MS) {
+            return Optional.of(cached.jid());
+        }
+        refreshGroupsQuietly();
+        WhatsAppGroup refreshed = groupCacheByLowerName.get(key);
+        return (refreshed != null) ? Optional.of(refreshed.jid()) : Optional.empty();
+    }
+
+    public boolean isGroupResolved(String groupNameOrJid) {
+        if (groupNameOrJid == null || groupNameOrJid.isBlank()) return false;
+        String trimmed = groupNameOrJid.trim();
+        if (trimmed.contains("@")) return true;
+        return groupCacheByLowerName.containsKey(trimmed.toLowerCase(Locale.ROOT));
     }
 
     public static String formatAlertText(String cameraName, String triggerReason) {
@@ -680,6 +875,7 @@ public class WhatsAppAlertService {
 
     public void shutdown() {
         executor.shutdownNow();
+        statusExecutor.shutdownNow();
         Process proc = this.managedGowaProcess;
         if (proc != null && proc.isAlive()) {
             logger.info("Stopping managed GOWA server process...");

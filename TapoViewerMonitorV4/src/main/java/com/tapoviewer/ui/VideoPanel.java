@@ -585,6 +585,35 @@ public class VideoPanel extends JPanel {
         return false;
     }
 
+    /** Live-stream threshold: a camera counts as online if a frame arrived within this window. */
+    public static final long STREAM_LIVE_WINDOW_MS = 10_000L;
+
+    /** Returns {@code true} if the stream is running and delivered a frame within the last 10 s. */
+    public boolean isStreamLive() {
+        return isStreamLive(running, lastFrameWallMs, System.currentTimeMillis());
+    }
+
+    public static boolean isStreamLive(boolean running, long lastFrameWallMs, long nowMs) {
+        return running && lastFrameWallMs > 0L && (nowMs - lastFrameWallMs) < STREAM_LIVE_WINDOW_MS;
+    }
+
+    /** Current connection status text (e.g. "Reconnecting in 4s..."), or {@code null} when streaming. */
+    public String getConnectionStatusText() {
+        return connectionError;
+    }
+
+    /** Names of household members currently identified on this camera (Issue #15/#16). */
+    public java.util.Set<String> getRecognizedNames() {
+        java.util.Set<String> names = new java.util.LinkedHashSet<>();
+        for (TrackedPerson p : renderList) {
+            String n = p.getIdentityName();
+            if (n != null && !n.isBlank() && p.isDetectedInCurrentFrame()) {
+                names.add(n);
+            }
+        }
+        return names;
+    }
+
     /**
      * Returns {@code true} if this camera should be displayed immediately regardless of
      * occupancy show/hide hysteresis (active clip recording or active seizure warning/alarm).
@@ -883,6 +912,17 @@ public class VideoPanel extends JPanel {
 
                     renderList.clear();
                     renderList.addAll(visible);
+
+                    // Count family-suppressed episodes (raw seizure evidence on an enrolled non-epileptic member)
+                    AlarmManager amForStats = this.alarmManager;
+                    if (amForStats != null) {
+                        for (TrackedPerson person : visible) {
+                            if (person.isIdentityAlertSuppressed()
+                                    && (person.isFftConfirmed() || person.isTransformerSeizureDetected())) {
+                                amForStats.recordFamilySuppressed(cameraName, person.getIdentityName());
+                            }
+                        }
+                    }
 
                     // Fire audible/desktop/WhatsApp alert if any tracked person has a confirmed seizure
                     for (TrackedPerson person : visible) {

@@ -177,4 +177,51 @@ public class ModelCoverageTest {
         AppConfigStore unwritable = new AppConfigStore(tempDir.toFile());
         assertDoesNotThrow(() -> unwritable.setEscalationDelays(5, 20));
     }
+
+    @Test
+    public void testAppConfigStoreWhatsAppStatusFeedSettings(@TempDir Path tempDir) throws Exception {
+        File cfgFile = tempDir.resolve("app_config.json").toFile();
+        AppConfigStore store = new AppConfigStore(cfgFile);
+
+        // Defaults (Issue #16)
+        assertFalse(store.isWhatsAppEnabled());
+        assertEquals("Monitor Alerts", store.getWhatsAppAlertsGroup());
+        assertEquals("Monitor Status", store.getWhatsAppStatusGroup());
+        assertEquals(60, store.getWhatsAppStatusIntervalMinutes());
+        assertTrue(store.isWhatsAppQuietHoursEnabled());
+
+        // Persist toggle (bonus), groups, interval, quiet hours
+        store.setWhatsAppEnabled(true);
+        store.setWhatsAppGroups("  Family Alerts ", "Status Feed");
+        store.setWhatsAppStatusIntervalMinutes(240);
+        store.setWhatsAppQuietHoursEnabled(false);
+        AppConfigStore reloaded = new AppConfigStore(cfgFile);
+        assertTrue(reloaded.isWhatsAppEnabled());
+        assertEquals("Family Alerts", reloaded.getWhatsAppAlertsGroup());
+        assertEquals("Status Feed", reloaded.getWhatsAppStatusGroup());
+        assertEquals(240, reloaded.getWhatsAppStatusIntervalMinutes());
+        assertFalse(reloaded.isWhatsAppQuietHoursEnabled());
+
+        // Interval clamping: Off stays 0, tiny values clamp to 5 min, huge to 24h
+        reloaded.setWhatsAppStatusIntervalMinutes(0);
+        assertEquals(0, reloaded.getWhatsAppStatusIntervalMinutes());
+        reloaded.setWhatsAppStatusIntervalMinutes(-7);
+        assertEquals(0, reloaded.getWhatsAppStatusIntervalMinutes());
+        reloaded.setWhatsAppStatusIntervalMinutes(1);
+        assertEquals(5, reloaded.getWhatsAppStatusIntervalMinutes());
+        reloaded.setWhatsAppStatusIntervalMinutes(99_999);
+        assertEquals(1440, reloaded.getWhatsAppStatusIntervalMinutes());
+
+        // Null group falls back to default; blank disables (empty string)
+        reloaded.setWhatsAppGroups(null, "   ");
+        assertEquals("Monitor Alerts", reloaded.getWhatsAppAlertsGroup());
+        assertEquals("", reloaded.getWhatsAppStatusGroup());
+
+        // Legacy config without WhatsApp fields keeps safe defaults
+        Files.writeString(cfgFile.toPath(), "{\"warningDelaySeconds\": 5}");
+        AppConfigStore legacy = new AppConfigStore(cfgFile);
+        assertFalse(legacy.isWhatsAppEnabled());
+        assertEquals("Monitor Status", legacy.getWhatsAppStatusGroup());
+        assertEquals(60, legacy.getWhatsAppStatusIntervalMinutes());
+    }
 }

@@ -16,6 +16,7 @@ Two complementary detection engines run on every processed frame inside a unifie
 | **Pose Filter & Posture Guard** | Torso-anchor filter + upright seated guard | Rejects wall decor/LED stars (< 5 joints or no torso anchor) and calm frontal/side-profile seated desk/table typing | < 0.05 ms (CPU) |
 | **FFT Engine** | JTransforms 3.1 in-place FFT | Raw-pixel-gated, bounded-scale directional joint velocity (`vx`/`vy`) → 2.0–4.5 Hz clonic band + 3.5–5.0 Hz tonic warning | < 0.1 ms (CPU) |
 | **v2 Transformer Engine** | 85-D Body-Centric + Velocity Transformer (ONNX) | 32-frame sliding window of `[x_rel, y_rel, vx, vy, conf]` × 17 joints, EMA smoothed + motion/visual gated | ~0.3 ms (GPU) / ~1–2 ms (CPU) |
+| **Household Face Identity Filter** | YuNet + ArcFace MobileFaceNet (`w600k_mbf.onnx`) | Asymmetric 3-state fail-safe (`PRIMARY` / `FAMILY` / `UNKNOWN`): suppresses alerts on enrolled non-epileptic family members on shared cameras (never on `Ollie's Room`) + renders top-left name badges | ~4–6 ms (periodic CPU) |
 
 ### Fusion Modes (Selectable in Toolbar)
 - **`CORROBORATE` *(default)*:**
@@ -38,12 +39,20 @@ Two complementary detection engines run on every processed frame inside a unifie
 ### Monitoring UI & Productivity Tools
 - **Dynamic Multi-Camera Layouts & Pagination:** Supports `Auto-Fit`, `1×1`, `2×2`, and `3×3` layouts with `Prev`/`Next` pagination, double-click tile maximize, offline camera banner with one-click `Retry Offline` / `Scan LAN`, and automatic jump-to-camera on alarm.
 - **`Occupied Only` Camera Filtering:** Toolbar toggle (**on by default**, next to `Popup Alerts`) with per-camera presence hysteresis — displays a camera after **3 s** of sustained presence (tolerating ≤ 1 s detection dips), hides it after **60 s** empty (saving display CPU/GPU while keeping background AI running), and shows immediately on any seizure warning/alarm or active recording.
+- **Built-in Edge Dock Strip Mode (`DockManager`):** Dock the monitor as a compact 16:9 edge strip (`Left`, `Right`, `Top`, `Bottom`, `Alt+D`) with `Compact` / `Medium` / `Large` thickness, optional X11 `_NET_WM_STRUT_PARTIAL` screen-edge reservation, minimal status/REC circle overlays, and `ScreenLockMonitor` display pause when the Linux desktop locks (keeping AI + alerts live).
+- **Local Household Face Recognition & Top-Left Name Badges (`FaceIdentityDetector`):**
+  - Enrolls local household photos/videos via `Scripts/enroll_identities.py` into gitignored `identities/embeddings.json` (`PRIMARY` for Ollie; `FAMILY` for enrolled non-epileptic household members).
+  - Draws a small bold person name badge at the **top-left** of every green/amber/red skeletal bounding box (both full and docked compact views) and prefixes `[Name]` on seizure alerts.
+  - **`Ignore Family`** toolbar toggle (persisted in `app_config.json`, on by default) suppresses false alerts on enrolled non-epileptic family members via sticky fail-safe voting — permanently disabled on `Ollie's Room` as a hard safety guard.
 - **30-Second Per-Camera Clip Recording (`ClipRecorder` + `RecordingSaveDialog`):**
   - Bottom-right `● REC` pill on every camera tile records clean raw H.264 MP4 frames (before UI overlays, with MPEG-4 fallback, resolution-scaled bitrate up to 6 Mbps, and strictly monotonic frame-number indexing for bursty RTSP TCP streams).
   - Auto-stops at **30 s** (or earlier on click) into `TestVideos/Recorded/<Camera>_<yyyyMMdd_HHmmss>.mp4`, then opens a non-blocking dark dialog to optionally rename the clip, attach a `.txt` commentary sidecar, keep the default, or discard.
 - **Interactive ROI & Dead-Zone Masking (`ZoneStore`):** Draw per-camera Bed Monitoring ROIs, Exclusion Dead Zones (e.g. wall LED stars, fans, doorways), and per-camera `AI Monitoring` toggles — persisted automatically in `camera_zones.json`.
 - **Live System Telemetry:** Real-time CPU, RAM, GPU utilisation, VRAM, and GPU temperature shown both in the toolbar badge and in any spare grid cell (`SystemTelemetryPanel`).
-- **Alert Controls:** Audible alarm chime with Mute, `Snooze 2m`, `Test Alarm`, alert history snapshots, optional Linux `Popup Alerts` (`notify-send`, off by default), and optional **`WhatsApp`** seizure alerts with JPEG snapshot attachment (`WhatsAppAlertService` → local GOWA server, max 1 alert/minute, auto-starts `../WhatsAppService/start-gowa.sh` when enabled).
+- **Alert Controls & Dual-Group WhatsApp Integration (`WhatsAppAlertService` + `WhatsAppStatusReporter`):**
+  - Audible alarm chime with Mute, `Snooze 2m`, `Test Alarm`, configurable Green→Yellow (`5 s`) and Yellow→Red (`20 s`) clinical escalation delays, alert history snapshots, and optional Linux `Popup Alerts` (`notify-send`).
+  - **`WhatsApp` Seizure Alerts (`Monitor Alerts` group):** Sends confirmed seizure alerts with JPEG snapshot attachment (max 1 alert/minute, auto-starts `../WhatsAppService/start-gowa.sh`, persisted across restarts in `app_config.json`, with automatic fail-safe fallback to `accounts.json` direct contacts if the group is unavailable).
+  - **`WhatsApp Status Feed` (`Monitor Status` group):** Separate low-noise status/health channel on its own worker queue (never delays seizure alerts) delivering a settled startup summary (~20 s after launch), clean shutdown 1-liner, debounced & 15 s-batched camera offline/recovery alerts (`30 s` for `Ollie's Room`, `60 s` for others), system health alerts (NVIDIA eGPU disconnect/recovery, all-cameras-offline, GPU thermal ≥ 85 °C), periodic digest (`Off / 1h / 2h / 4h`, default `1h`) with `23:00–07:00` quiet hours, last-hour room activity with recognised names, and an on-demand **`Send Status`** sidebar button.
 - **Desktop Launcher:** One-click desktop launcher via `launch_desktop.sh` (fast incremental compile + `target/classes` ahead of shaded `target/TapoViewer.jar`).
 
 ---
@@ -99,11 +108,18 @@ Trained strictly with **video/episode-level separation** (`60` training videos: 
 ./launch_desktop.sh
 ```
 
-### 2. Run the Unit Test Suite (65 Tests)
+### 2. Run the Full Unit & Integration Test Suite (151 Tests)
 ```bash
 export JAVA_HOME=/home/markvasey/.sdkman/candidates/java/26.0.1-tem
 export PATH=$JAVA_HOME/bin:$PATH
-./mvnw -o test -Dtest=WhatsAppAlertServiceTest,ClipRecorderTest,CameraSettingsTest,SeizureDetectionTest,SeizureDetectorTest,TrackingPipelineTest
+./mvnw -o test
+```
+
+### 2b. Enroll / Refresh Local Household Face Profiles (Gitignored)
+```bash
+# Place Ollie's photos/clips in TestVideos/Ollie/ and other household members in TestVideos/Family/<Name>/
+./venv/bin/python Scripts/enroll_identities.py
+# Output: identities/embeddings.json (gitignored, never pushed to remote)
 ```
 
 ### 3. Extract New Clips & Retrain the v2 85-D Transformer
@@ -142,17 +158,21 @@ cp seizure_transformer_v2.onnx src/main/resources/seizure_transformer.onnx
 | `CudaBridge` | `math` | Panama FFM bindings to `libseizure_cuda.so` (NPP GPU preprocessing & occlusion L1 pixel motion). |
 | `YoloPoseDetector` | `math` | Shared synchronized ONNX Runtime YOLO11s-Pose session (CUDA EP with CPU fallback). |
 | `SeizureDetector` | `math` | Shared thread-safe ONNX Runtime Seizure Transformer session; auto-detects 51-D vs 85-D models. |
-| `TrackingPipeline` | `math` | IoU tracking, aligned `320×180` Visual Pixel-Change Gate, raw-pixel-gated joint velocity, seated posture guard, ROI/Dead-Zone filtering, and Transformer fusion. |
-| `TrackedPerson` | `model` | Per-person FFT & Transformer state machine, 32-frame 85-D circular buffer, EMA/hysteresis, static-object filter, and sparkline telemetry. |
+| `FaceIdentityDetector` | `math` | Local YuNet face detector + ArcFace (`w600k_mbf.onnx`) 5-point aligned cosine classifier loading gitignored `identities/embeddings.json`. |
+| `TrackingPipeline` | `math` | IoU tracking, aligned `320×180` Visual Pixel-Change Gate, raw-pixel-gated joint velocity, seated posture guard, ROI/Dead-Zone filtering, face identity scheduling, and Transformer fusion. |
+| `TrackedPerson` | `model` | Per-person FFT & Transformer state machine, 32-frame 85-D circular buffer, sticky fail-safe identity voting, clinical escalation timers, and sparkline telemetry. |
+| `AppConfigStore` | `model` | Persists clinical escalation delays, edge-docking preferences, `Ignore Family`, and WhatsApp toggle/group/digest/quiet-hours settings to `app_config.json`. |
 | `ZoneStore` | `model` | Persists per-camera Bed ROIs, Exclusion Dead Zones, and AI Monitoring toggles to `camera_zones.json`. |
 | `ClipRecorder` | `camera` | Asynchronous H.264/MPEG-4 30-second MP4 recorder with monotonic frame indexing and `.txt` sidecar writer. |
-| `VideoPanel` | `ui` | Decoupled RTSP grabber + AI worker, NVDEC/CPU fallback, off-EDT double-buffered scaling, HUD/sparkline overlays, and bottom-right `REC` control. |
-| `VideoGridPanel` | `ui` | Dynamic `Auto-Fit`/paged camera grid, `Occupied Only` 3 s/60 s hysteresis, hot-add discovery, and shared AI session owner. |
-| `MainFrame` | `ui` | Top monitoring toolbar (`Occupied Only`, `Popup Alerts`, Mute/Snooze/Test, CPU/GPU badge), pagination bar, offline retry/LAN scan bar, and collapsible sidebar. |
+| `VideoPanel` | `ui` | Decoupled RTSP grabber + AI worker, NVDEC/CPU fallback, off-EDT double-buffered scaling, top-left person name badges, HUD/sparkline overlays, and bottom-right `REC` control. |
+| `VideoGridPanel` | `ui` | Dynamic `Auto-Fit`/paged/strip camera grid, `Occupied Only` 3 s/60 s hysteresis, hot-add discovery, thread-safe camera status cache, and shared AI session owner. |
+| `DockManager` / `ScreenLockMonitor` | `ui` | X11 EWMH `_NET_WM_STRUT_PARTIAL` edge docking (`Alt+D`) and desktop screen-lock listener pausing Swing rendering while keeping AI active. |
+| `MainFrame` | `ui` | Top monitoring toolbar (`Occupied Only`, `Ignore Family`, `Popup Alerts`, `WhatsApp`, Mute/Snooze/Test, CPU/GPU badge), dock/pagination bar, offline bar, and collapsible sidebar with `WhatsApp Status Feed` card. |
 | `RecordingSaveDialog` | `ui` | Non-blocking post-recording dialog for optional clip renaming, `.txt` commentary, Keep Default, or Discard. |
-| `SystemTelemetryMonitor` / `Panel` | `ui` | Background `/proc/stat` + `nvidia-smi` telemetry sampler and spare-grid-slot dashboard card. |
-| `AlarmManager` | `ui` | Rate-limited audible chime, mute/snooze state, UI alarm banner callback, opt-in `notify-send` desktop popups, and WhatsApp alert dispatch. |
-| `WhatsAppAlertService` | `ui` | Async GOWA REST client (`POST /send/image` with `/send/message` fallback), 60 s global rate limit, `../WhatsAppService` recipient loader, and automatic `start-gowa.sh` lifecycle management. |
+| `SystemTelemetryMonitor` / `Panel` | `ui` | Background `/proc/stat` + `nvidia-smi` telemetry sampler (with eGPU disconnect/recovery detection) and spare-grid-slot dashboard card. |
+| `AlarmManager` | `ui` | Rate-limited audible chime, mute/snooze state, UI alarm banner callback, opt-in `notify-send` desktop popups, WhatsApp alert dispatch, and digest episode counters. |
+| `WhatsAppAlertService` | `ui` | Async GOWA REST client (`GET /user/my/groups`, `POST /send/image` & `/send/message`), `Monitor Alerts` group routing with `accounts.json` fail-safe fallback, independent `Monitor Status` worker, and `start-gowa.sh` lifecycle management. |
+| `WhatsAppStatusReporter` | `ui` | Low-noise status & health feed state machine: settled startup/shutdown notes, debounced + 15 s-batched camera transitions, eGPU/system health alerts, quiet-hours-aware hourly digest with recognised names, and `Send Status` on demand. |
 | `DatasetExtractor` | `cli` (test) | Extracts auto-rotated, ~10 fps skeletal JSONs for `.mp4`/`.mov`/`.mkv`/`.avi` datasets with skip-existing caching. |
 
 ---

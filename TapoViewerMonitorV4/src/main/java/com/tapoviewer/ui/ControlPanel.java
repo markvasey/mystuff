@@ -401,6 +401,16 @@ public class ControlPanel extends JPanel {
         return cameraName != null ? offlineReasons.get(cameraName) : null;
     }
 
+    /** Thread-safe copy of cameras currently unreachable (name → IP), for the WhatsApp status feed. */
+    public Map<String, String> getOfflineCamerasSnapshot() {
+        return new LinkedHashMap<>(offlineCameras);
+    }
+
+    /** {@code true} once camera discovery has connected a monitoring session. */
+    public boolean isConnectedSessionActive() {
+        return connectedSessionActive;
+    }
+
     private void notifyCameraStatus() {
         BiConsumer<Integer, Map<String, String>> listener = this.cameraStatusListener;
         if (listener != null) {

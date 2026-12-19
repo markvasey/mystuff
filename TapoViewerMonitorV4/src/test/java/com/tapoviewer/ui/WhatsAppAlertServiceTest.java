@@ -419,6 +419,118 @@ public class WhatsAppAlertServiceTest {
         }
     }
 
+    @Test
+    public void testSeizureAlertsRouteToMonitorAlertsGroupAndStatusToMonitorStatusGroup(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        List<String> textBodies = Collections.synchronizedList(new ArrayList<>());
+        List<String> imageBodies = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger groupListCalls = new AtomicInteger();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/user/my/groups", ex -> {
+            groupListCalls.incrementAndGet();
+            sendJson(ex, 200, "{\"code\":\"SUCCESS\",\"results\":{\"data\":["
+                    + "{\"jid\":\"111@g.us\",\"name\":\"Monitor Alerts\",\"participant_count\":1},"
+                    + "{\"jid\":\"222@g.us\",\"name\":\"Monitor Status\",\"participant_count\":1},"
+                    + "{\"jid\":\"333@g.us\",\"name\":\"Other Group\",\"participant_count\":6}"
+                    + "],\"pagination\":{}}}");
+        });
+        server.createContext("/send/message", ex -> {
+            textBodies.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            sendJson(ex, 200, "{\"code\":\"SUCCESS\"}");
+        });
+        server.createContext("/send/image", ex -> {
+            imageBodies.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.ISO_8859_1));
+            sendJson(ex, 200, "{\"code\":\"SUCCESS\"}");
+        });
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, "Primary", null, 60_000L, accountsFile, null);
+        try {
+            svc.setAlertsGroupName("monitor alerts"); // case-insensitive match
+            svc.setStatusGroupName("Monitor Status");
+            svc.setEnabled(true);
+
+            List<WhatsAppAlertService.WhatsAppGroup> groups = svc.listGroups();
+            assertEquals(3, groups.size());
+            assertEquals(java.util.Optional.of("111@g.us"), svc.resolveGroupJid("Monitor Alerts"));
+            assertEquals(java.util.Optional.of("999@g.us"), svc.resolveGroupJid("999@g.us"), "Explicit JID passes through");
+            assertTrue(svc.isGroupResolved("Monitor Status"));
+
+            // Seizure alert -> exactly one send to the Monitor Alerts group (not to the 2 direct contacts)
+            assertTrue(svc.deliverAlertBlocking("Ollie's Room", "[Ollie] FFT 3.1Hz", new byte[]{1, 2, 3}, 100_000L));
+            assertEquals(1, imageBodies.size());
+            assertTrue(imageBodies.get(0).contains("111@g.us"));
+            assertFalse(imageBodies.get(0).contains("447000000001"));
+
+            // Status message -> Monitor Status group only, via the separate status path
+            assertTrue(svc.deliverStatusBlocking("💚 Monitor Health — test"));
+            assertEquals(1, textBodies.size());
+            assertTrue(textBodies.get(0).contains("222@g.us"));
+            assertTrue(textBodies.get(0).contains("Monitor Health"));
+
+            // Status traffic never consumes the 1/min seizure alert slot
+            assertTrue(svc.submitStatusMessage("status 1"));
+            assertTrue(svc.submitStatusMessage("status 2"));
+            assertTrue(svc.submitAlert("Kitchen", "FFT", null, 500_000L),
+                    "Seizure alert must not be rate-limited by status messages.");
+
+            // Cached group lookups don't hammer GOWA
+            int callsBefore = groupListCalls.get();
+            svc.resolveGroupJid("Monitor Alerts");
+            svc.resolveGroupJid("Monitor Status");
+            assertEquals(callsBefore, groupListCalls.get());
+
+            // Synchronous status (shutdown notice) completes within timeout
+            assertTrue(svc.sendStatusMessageSync("⚪ stopped", 3000L));
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testMissingAlertsGroupFallsBackToDirectContactsAndMissingStatusGroupIsSkipped(@TempDir Path tempDir) throws Exception {
+        Path accountsFile = writeSampleAccounts(tempDir);
+        List<String> textBodies = Collections.synchronizedList(new ArrayList<>());
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/user/my/groups", ex -> sendJson(ex, 200,
+                "{\"code\":\"SUCCESS\",\"results\":{\"data\":[{\"jid\":\"333@g.us\",\"name\":\"Other Group\"}]}}"));
+        server.createContext("/send/message", ex -> {
+            textBodies.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            sendJson(ex, 200, "{\"code\":\"SUCCESS\"}");
+        });
+        server.start();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        WhatsAppAlertService svc = new WhatsAppAlertService(url, "Primary", null, 60_000L, accountsFile, null);
+        try {
+            svc.setAlertsGroupName("Monitor Alerts");
+            svc.setStatusGroupName("Monitor Status");
+            svc.setEnabled(true);
+
+            // Fail-safe: alerts group missing -> still reaches both caregivers directly
+            assertTrue(svc.deliverAlertBlocking("Hallway", "FFT", null, 100_000L));
+            assertEquals(2, textBodies.size());
+            assertTrue(textBodies.get(0).contains("447000000001@s.whatsapp.net"));
+
+            // Status group missing -> skipped quietly (never spills into direct chats)
+            textBodies.clear();
+            assertFalse(svc.deliverStatusBlocking("💚 Monitor Health"));
+            assertTrue(textBodies.isEmpty());
+
+            // Disabled -> status not accepted
+            svc.setEnabled(false);
+            assertFalse(svc.submitStatusMessage("x"));
+            assertFalse(svc.isGowaReady());
+        } finally {
+            svc.shutdown();
+            server.stop(0);
+        }
+    }
+
     private static Path writeSampleAccounts(Path dir) throws IOException {
         Path file = dir.resolve("accounts.json");
         Files.writeString(file, """

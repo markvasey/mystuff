@@ -220,6 +220,7 @@ public class VideoGridPanel extends JPanel {
     private double confirmAfterWarningSec = TrackedPerson.DEFAULT_CONFIRM_AFTER_WARNING_SEC;
     private volatile boolean suppressFamilyAlerts = true;
     private volatile boolean screenLocked = false;
+    private volatile Map<String, WhatsAppStatusReporter.CameraStatus> cameraStatusCache = Map.of();
     private final ZoneStore zoneStore = new ZoneStore();
 
     private final JLabel statusLabel;
@@ -594,6 +595,7 @@ public class VideoGridPanel extends JPanel {
     }
 
     private void pollOccupancyStates() {
+        refreshCameraStatusCache();
         if (videoPanels.isEmpty()) return;
         long nowMs = System.currentTimeMillis();
         boolean anyVisibilityChanged = false;
@@ -614,6 +616,29 @@ public class VideoGridPanel extends JPanel {
             }
             rebuildVisibleGrid();
         }
+    }
+
+    /**
+     * Rebuilds the thread-safe per-camera status cache read by the WhatsApp status reporter
+     * (Issue #16). Runs on the EDT every 500 ms alongside occupancy polling.
+     */
+    private void refreshCameraStatusCache() {
+        Map<String, WhatsAppStatusReporter.CameraStatus> next = new java.util.LinkedHashMap<>();
+        for (VideoPanel p : videoPanels) {
+            boolean live = p.isStreamLive();
+            next.put(p.getCameraName(), new WhatsAppStatusReporter.CameraStatus(
+                    p.getCameraName(),
+                    live,
+                    live ? "" : p.getConnectionStatusText(),
+                    live && p.hasActivePerson(),
+                    live ? p.getRecognizedNames() : java.util.Set.of()));
+        }
+        this.cameraStatusCache = java.util.Collections.unmodifiableMap(next);
+    }
+
+    /** Thread-safe snapshot of connected camera tiles (online state, presence, recognised names). */
+    public Map<String, WhatsAppStatusReporter.CameraStatus> getCameraStatusSnapshot() {
+        return cameraStatusCache;
     }
 
     private List<VideoPanel> getDisplayedPanels() {

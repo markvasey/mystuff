@@ -18,6 +18,10 @@ public class AppConfigStore {
 
     public static final int[] WARNING_DELAY_OPTIONS_SEC = {3, 5, 10, 15};
     public static final int[] CONFIRM_DELAY_OPTIONS_SEC = {10, 15, 20, 30, 45, 60};
+    public static final int[] STATUS_INTERVAL_OPTIONS_MIN = {0, 60, 120, 240};
+    public static final String DEFAULT_WHATSAPP_ALERTS_GROUP = "Monitor Alerts";
+    public static final String DEFAULT_WHATSAPP_STATUS_GROUP = "Monitor Status";
+    public static final int DEFAULT_WHATSAPP_STATUS_INTERVAL_MIN = 60;
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class AppConfig {
@@ -27,6 +31,11 @@ public class AppConfigStore {
         public String dockSize = "MEDIUM";
         public boolean dockReserveSpace = true;
         public boolean suppressFamilyAlerts = true;
+        public boolean whatsAppEnabled = false;
+        public String whatsAppAlertsGroup = DEFAULT_WHATSAPP_ALERTS_GROUP;
+        public String whatsAppStatusGroup = DEFAULT_WHATSAPP_STATUS_GROUP;
+        public int whatsAppStatusIntervalMinutes = DEFAULT_WHATSAPP_STATUS_INTERVAL_MIN;
+        public boolean whatsAppQuietHoursEnabled = true;
     }
 
     private final File configFile;
@@ -53,6 +62,11 @@ public class AppConfigStore {
                 config.dockSize = normalizeDockSize(loaded.dockSize);
                 config.dockReserveSpace = loaded.dockReserveSpace;
                 config.suppressFamilyAlerts = loaded.suppressFamilyAlerts;
+                config.whatsAppEnabled = loaded.whatsAppEnabled;
+                config.whatsAppAlertsGroup = normalizeGroupName(loaded.whatsAppAlertsGroup, DEFAULT_WHATSAPP_ALERTS_GROUP);
+                config.whatsAppStatusGroup = normalizeGroupName(loaded.whatsAppStatusGroup, DEFAULT_WHATSAPP_STATUS_GROUP);
+                config.whatsAppStatusIntervalMinutes = clampStatusIntervalMinutes(loaded.whatsAppStatusIntervalMinutes);
+                config.whatsAppQuietHoursEnabled = loaded.whatsAppQuietHoursEnabled;
             }
         } catch (Exception e) {
             logger.warn("Could not load {}: {}", configFile.getPath(), e.getMessage());
@@ -99,6 +113,58 @@ public class AppConfigStore {
     public synchronized void setSuppressFamilyAlerts(boolean suppress) {
         config.suppressFamilyAlerts = suppress;
         save();
+    }
+
+    public synchronized boolean isWhatsAppEnabled() {
+        return config.whatsAppEnabled;
+    }
+
+    public synchronized void setWhatsAppEnabled(boolean enabled) {
+        config.whatsAppEnabled = enabled;
+        save();
+    }
+
+    public synchronized String getWhatsAppAlertsGroup() {
+        return config.whatsAppAlertsGroup;
+    }
+
+    public synchronized String getWhatsAppStatusGroup() {
+        return config.whatsAppStatusGroup;
+    }
+
+    public synchronized void setWhatsAppGroups(String alertsGroup, String statusGroup) {
+        config.whatsAppAlertsGroup = normalizeGroupName(alertsGroup, DEFAULT_WHATSAPP_ALERTS_GROUP);
+        config.whatsAppStatusGroup = normalizeGroupName(statusGroup, DEFAULT_WHATSAPP_STATUS_GROUP);
+        save();
+    }
+
+    public synchronized int getWhatsAppStatusIntervalMinutes() {
+        return config.whatsAppStatusIntervalMinutes;
+    }
+
+    public synchronized void setWhatsAppStatusIntervalMinutes(int minutes) {
+        config.whatsAppStatusIntervalMinutes = clampStatusIntervalMinutes(minutes);
+        save();
+    }
+
+    public synchronized boolean isWhatsAppQuietHoursEnabled() {
+        return config.whatsAppQuietHoursEnabled;
+    }
+
+    public synchronized void setWhatsAppQuietHoursEnabled(boolean enabled) {
+        config.whatsAppQuietHoursEnabled = enabled;
+        save();
+    }
+
+    private static String normalizeGroupName(String name, String fallback) {
+        if (name == null) return fallback;
+        String trimmed = name.trim();
+        return trimmed.isEmpty() ? "" : trimmed;
+    }
+
+    private static int clampStatusIntervalMinutes(int minutes) {
+        if (minutes <= 0) return 0;
+        return Math.max(5, Math.min(1440, minutes));
     }
 
     private static String normalizeDockEdge(String edge) {

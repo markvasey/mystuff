@@ -26,13 +26,25 @@ public class MainFrame extends JFrame {
     private final WhatsAppAlertService whatsAppAlertService = new WhatsAppAlertService();
     private final AppConfigStore appConfigStore = new AppConfigStore();
     private final SystemTelemetryMonitor telemetryMonitor = new SystemTelemetryMonitor();
+    private final WhatsAppStatusReporter statusReporter;
+    private volatile String latestAiSummary = "";
     private final ScreenLockMonitor screenLockMonitor = new ScreenLockMonitor();
     private final DockManager dockManager = new DockManager();
     private final JSplitPane splitPane;
     private final JPanel topToolbar;
     private final JPanel gridControlBar;
     private final JPanel sidebarWrapper;
+    private final JPanel sidebarColumn;
     private final JPanel dockHeaderBar;
+
+    // WhatsApp status feed controls (Issue #16)
+    private record IntervalOption(int minutes) {
+        @Override public String toString() { return minutes <= 0 ? "Off" : (minutes / 60) + "h"; }
+    }
+    private final JComboBox<IntervalOption> statusIntervalCombo = new JComboBox<>();
+    private final JCheckBox quietHoursCheck = new JCheckBox("Quiet 23–07", true);
+    private final JButton sendStatusBtn = new JButton("Send Status");
+    private final JLabel whatsAppFeedLabel = new JLabel("WhatsApp off");
 
     // Dock Strip Mode controls & state (Issue #13)
     private final JComboBox<DockManager.DockEdge> dockEdgeCombo =
@@ -116,6 +128,8 @@ public class MainFrame extends JFrame {
         setIconImage(createWindowIcon());
 
         alarmManager.setWhatsAppAlertService(whatsAppAlertService);
+        whatsAppAlertService.setAlertsGroupName(appConfigStore.getWhatsAppAlertsGroup());
+        whatsAppAlertService.setStatusGroupName(appConfigStore.getWhatsAppStatusGroup());
         videoGridPanel = new VideoGridPanel();
         videoGridPanel.setAlarmManager(alarmManager);
         videoGridPanel.setTelemetryMonitor(telemetryMonitor);
@@ -124,6 +138,13 @@ public class MainFrame extends JFrame {
                 appConfigStore.getConfirmDelaySeconds());
         videoGridPanel.setSuppressFamilyAlerts(appConfigStore.isSuppressFamilyAlerts());
         controlPanel = new ControlPanel(videoGridPanel);
+
+        // WhatsApp status & health feed to the "Monitor Status" group (Issue #16)
+        statusReporter = new WhatsAppStatusReporter(whatsAppAlertService, this::buildMonitorSnapshot);
+        statusReporter.setHeartbeatIntervalMinutes(appConfigStore.getWhatsAppStatusIntervalMinutes());
+        statusReporter.setQuietHoursEnabled(appConfigStore.isWhatsAppQuietHoursEnabled());
+        alarmManager.setStatusReporter(statusReporter);
+        statusReporter.start();
 
         telemetryMonitor.addListener(snap -> SwingUtilities.invokeLater(() -> {
             sysTelemetryBadge.setText(snap.toCompactBadge());
@@ -169,7 +190,11 @@ public class MainFrame extends JFrame {
         sidebarWrapper = new JPanel(new BorderLayout());
         sidebarWrapper.setBackground(DarkTheme.BG_DARKEST);
         sidebarWrapper.add(buildSidebarChevronStrip(), BorderLayout.WEST);
-        sidebarWrapper.add(controlPanel, BorderLayout.CENTER);
+        sidebarColumn = new JPanel(new BorderLayout());
+        sidebarColumn.setBackground(DarkTheme.BG_SURFACE);
+        sidebarColumn.add(controlPanel, BorderLayout.CENTER);
+        sidebarColumn.add(buildWhatsAppStatusCard(), BorderLayout.SOUTH);
+        sidebarWrapper.add(sidebarColumn, BorderLayout.CENTER);
 
         splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftWorkspace, sidebarWrapper);
         splitPane.setResizeWeight(1.0);
@@ -189,6 +214,7 @@ public class MainFrame extends JFrame {
         // Wire AI model readiness (controlPanel.onModelsReady() runs exactly once)
         final boolean[] initialConnectTriggered = {false};
         videoGridPanel.setOnModelsReadyListener(statusText -> {
+            latestAiSummary = statusText;
             aiStatusLabel.setText(statusText);
             aiStatusLabel.setForeground(statusText.contains("Error") ? DarkTheme.STATUS_ALARM : DarkTheme.STATUS_OK);
             if (!statusText.contains("Error") && !initialConnectTriggered[0]) {
@@ -270,6 +296,11 @@ public class MainFrame extends JFrame {
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowOpened(WindowEvent e) {
+                // Restore persisted WhatsApp toggle (Issue #16 bonus): auto-enables alerts + status feed
+                if (appConfigStore.isWhatsAppEnabled() && !whatsAppAlertsCheck.isSelected()) {
+                    whatsAppAlertsCheck.setSelected(true);
+                    applyWhatsAppToggle(true, false);
+                }
                 if (dockRestorePending) {
                     dockRestorePending = false;
                     DockManager.DockEdge target = DockManager.DockEdge.fromName(appConfigStore.getDockEdge());
@@ -303,7 +334,7 @@ public class MainFrame extends JFrame {
         dispose();
 
         // 3. Fail-safe watchdog in case native FFmpeg/CUDA/ONNX teardown stalls on a dead RTSP socket
-        long watchdogMs = recordingActive ? 4500L : 2000L;
+        long watchdogMs = recordingActive ? 4500L : 3000L;
         Thread watchdog = new Thread(() -> {
             try {
                 Thread.sleep(watchdogMs);
@@ -318,6 +349,9 @@ public class MainFrame extends JFrame {
         // 4. Release resources cleanly off the EDT (parallel camera stop + ONNX + GOWA cleanup)
         Thread cleanup = new Thread(() -> {
             try {
+                // Best-effort 1-line "stopped" notice to Monitor Status (bounded so exit stays fast)
+                statusReporter.sendShutdownNotice(1200L);
+                statusReporter.shutdown();
                 dockManager.shutdown();
                 screenLockMonitor.stop();
                 telemetryMonitor.shutdown();
@@ -387,36 +421,8 @@ public class MainFrame extends JFrame {
         popupAlertsCheck.addActionListener(e -> alarmManager.setDesktopPopupEnabled(popupAlertsCheck.isSelected()));
 
         whatsAppAlertsCheck.setOpaque(false);
-        whatsAppAlertsCheck.setToolTipText("Send WhatsApp seizure alerts with snapshot via GOWA (max 1/min; auto-starts GOWA if offline)");
-        whatsAppAlertsCheck.addActionListener(e -> {
-            boolean wantEnabled = whatsAppAlertsCheck.isSelected();
-            if (wantEnabled) {
-                whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_WARN);
-                whatsAppAlertsCheck.setToolTipText("Checking / starting GOWA server...");
-            } else {
-                whatsAppAlertsCheck.setForeground(DarkTheme.TEXT_PRIMARY);
-                whatsAppAlertsCheck.setToolTipText("Send WhatsApp seizure alerts with snapshot via GOWA (max 1/min; auto-starts GOWA if offline)");
-            }
-            whatsAppAlertService.setEnabledAsync(wantEnabled, status -> SwingUtilities.invokeLater(() -> {
-                if (!whatsAppAlertsCheck.isSelected()) {
-                    whatsAppAlertsCheck.setForeground(DarkTheme.TEXT_PRIMARY);
-                    return;
-                }
-                int count = whatsAppAlertService.getRecipients().size();
-                if (status.ready()) {
-                    whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_OK);
-                    whatsAppAlertsCheck.setToolTipText(String.format(
-                            "WhatsApp alerts ON — GOWA Connected (%d recipient%s, max 1/min with snapshot)",
-                            count, count == 1 ? "" : "s"));
-                } else if (status.reachable()) {
-                    whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_WARN);
-                    whatsAppAlertsCheck.setToolTipText("WhatsApp ON — " + status.detail());
-                } else {
-                    whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_ALARM);
-                    whatsAppAlertsCheck.setToolTipText("WhatsApp ON (GOWA offline) — " + status.detail());
-                }
-            }));
-        });
+        whatsAppAlertsCheck.setToolTipText("Send WhatsApp seizure alerts (Monitor Alerts) and status feed (Monitor Status) via GOWA; saved across restarts");
+        whatsAppAlertsCheck.addActionListener(e -> applyWhatsAppToggle(whatsAppAlertsCheck.isSelected(), true));
 
         snoozeBtn.setToolTipText("Temporarily silence audible alarms for 2 minutes");
         snoozeBtn.addActionListener(e -> {
@@ -441,6 +447,150 @@ public class MainFrame extends JFrame {
         bar.add(rightPanel, BorderLayout.EAST);
 
         return bar;
+    }
+
+    /**
+     * Enables/disables WhatsApp seizure alerts (Monitor Alerts group) and the status feed
+     * (Monitor Status group), auto-starting GOWA if needed and optionally persisting the toggle.
+     */
+    private void applyWhatsAppToggle(boolean wantEnabled, boolean persist) {
+        if (persist) {
+            appConfigStore.setWhatsAppEnabled(wantEnabled);
+        }
+        if (wantEnabled) {
+            whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_WARN);
+            whatsAppAlertsCheck.setToolTipText("Checking / starting GOWA server...");
+            whatsAppFeedLabel.setText("Connecting to GOWA...");
+            whatsAppFeedLabel.setForeground(DarkTheme.STATUS_WARN);
+        } else {
+            whatsAppAlertsCheck.setForeground(DarkTheme.TEXT_PRIMARY);
+            whatsAppAlertsCheck.setToolTipText("Send WhatsApp seizure alerts (Monitor Alerts) and status feed (Monitor Status) via GOWA; saved across restarts");
+            whatsAppFeedLabel.setText("WhatsApp off");
+            whatsAppFeedLabel.setForeground(DarkTheme.TEXT_MUTED);
+        }
+        sendStatusBtn.setEnabled(wantEnabled);
+        whatsAppAlertService.setEnabledAsync(wantEnabled, status -> SwingUtilities.invokeLater(() -> {
+            if (!whatsAppAlertsCheck.isSelected()) {
+                whatsAppAlertsCheck.setForeground(DarkTheme.TEXT_PRIMARY);
+                return;
+            }
+            String alertsGrp = whatsAppAlertService.getAlertsGroupName();
+            String statusGrp = whatsAppAlertService.getStatusGroupName();
+            boolean alertsOk = whatsAppAlertService.isGroupResolved(alertsGrp);
+            boolean statusOk = whatsAppAlertService.isGroupResolved(statusGrp);
+            if (status.ready()) {
+                whatsAppAlertsCheck.setForeground(alertsOk ? DarkTheme.STATUS_OK : DarkTheme.STATUS_WARN);
+                String alertsTarget = alertsOk
+                        ? "'" + alertsGrp + "'"
+                        : whatsAppAlertService.getRecipients().size() + " direct contact(s) (group '" + alertsGrp + "' not found)";
+                whatsAppAlertsCheck.setToolTipText(String.format(
+                        "WhatsApp ON — GOWA Connected | Seizure alerts → %s (max 1/min with snapshot) | Status → %s",
+                        alertsTarget, statusOk ? "'" + statusGrp + "'" : "group '" + statusGrp + "' not found"));
+                whatsAppFeedLabel.setText(statusOk ? "→ " + statusGrp : "Group '" + statusGrp + "' not found");
+                whatsAppFeedLabel.setForeground(statusOk ? DarkTheme.STATUS_OK : DarkTheme.STATUS_WARN);
+            } else if (status.reachable()) {
+                whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_WARN);
+                whatsAppAlertsCheck.setToolTipText("WhatsApp ON — " + status.detail());
+                whatsAppFeedLabel.setText("GOWA: " + status.detail());
+                whatsAppFeedLabel.setForeground(DarkTheme.STATUS_WARN);
+            } else {
+                whatsAppAlertsCheck.setForeground(DarkTheme.STATUS_ALARM);
+                whatsAppAlertsCheck.setToolTipText("WhatsApp ON (GOWA offline) — " + status.detail());
+                whatsAppFeedLabel.setText("GOWA offline");
+                whatsAppFeedLabel.setForeground(DarkTheme.STATUS_ALARM);
+            }
+        }));
+    }
+
+    /** Compact sidebar card: heartbeat interval, quiet hours, and on-demand "Send Status" (Issue #16). */
+    private JPanel buildWhatsAppStatusCard() {
+        JPanel card = new JPanel(new GridLayout(2, 1, 2, 2));
+        card.setBackground(DarkTheme.BG_SURFACE);
+        javax.swing.border.TitledBorder border = BorderFactory.createTitledBorder(
+                BorderFactory.createLineBorder(DarkTheme.BORDER_SUBTLE), "WhatsApp Status Feed");
+        border.setTitleColor(DarkTheme.ACCENT_SKY);
+        card.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createEmptyBorder(0, 6, 6, 6), border));
+
+        int savedInterval = appConfigStore.getWhatsAppStatusIntervalMinutes();
+        IntervalOption selected = null;
+        for (int m : AppConfigStore.STATUS_INTERVAL_OPTIONS_MIN) {
+            IntervalOption opt = new IntervalOption(m);
+            statusIntervalCombo.addItem(opt);
+            if (m == savedInterval) selected = opt;
+        }
+        if (selected == null) {
+            selected = new IntervalOption(savedInterval);
+            statusIntervalCombo.addItem(selected);
+        }
+        statusIntervalCombo.setSelectedItem(selected);
+        statusIntervalCombo.setToolTipText("Periodic health digest interval to the Monitor Status group (saved to app_config.json)");
+        statusIntervalCombo.addActionListener(e -> {
+            IntervalOption opt = (IntervalOption) statusIntervalCombo.getSelectedItem();
+            if (opt != null) {
+                statusReporter.setHeartbeatIntervalMinutes(opt.minutes());
+                appConfigStore.setWhatsAppStatusIntervalMinutes(opt.minutes());
+            }
+        });
+
+        quietHoursCheck.setSelected(appConfigStore.isWhatsAppQuietHoursEnabled());
+        quietHoursCheck.setOpaque(false);
+        quietHoursCheck.setToolTipText("Skip routine digests 23:00–07:00 (camera offline, eGPU and seizure alerts still send)");
+        quietHoursCheck.addActionListener(e -> {
+            boolean q = quietHoursCheck.isSelected();
+            statusReporter.setQuietHoursEnabled(q);
+            appConfigStore.setWhatsAppQuietHoursEnabled(q);
+        });
+
+        sendStatusBtn.setEnabled(false);
+        sendStatusBtn.setToolTipText("Send a health & activity digest to the Monitor Status group now");
+        sendStatusBtn.addActionListener(e -> {
+            boolean ok = statusReporter.sendStatusNow();
+            whatsAppFeedLabel.setText(ok ? "Status sent " + java.time.LocalTime.now().format(
+                    java.time.format.DateTimeFormatter.ofPattern("HH:mm")) : "Enable WhatsApp first");
+            whatsAppFeedLabel.setForeground(ok ? DarkTheme.STATUS_OK : DarkTheme.STATUS_WARN);
+        });
+
+        whatsAppFeedLabel.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        whatsAppFeedLabel.setForeground(DarkTheme.TEXT_MUTED);
+
+        JPanel row1 = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        row1.setOpaque(false);
+        JLabel everyLbl = new JLabel("Digest:");
+        everyLbl.setForeground(DarkTheme.TEXT_MUTED);
+        row1.add(everyLbl);
+        row1.add(statusIntervalCombo);
+        row1.add(quietHoursCheck);
+
+        JPanel row2 = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        row2.setOpaque(false);
+        row2.add(sendStatusBtn);
+        row2.add(whatsAppFeedLabel);
+
+        card.add(row1);
+        card.add(row2);
+        return card;
+    }
+
+    /**
+     * Builds the status snapshot read by {@link WhatsAppStatusReporter} on its own thread:
+     * live camera tiles merged with cameras that failed discovery / are offline in background.
+     */
+    private WhatsAppStatusReporter.MonitorSnapshot buildMonitorSnapshot() {
+        Map<String, WhatsAppStatusReporter.CameraStatus> cams =
+                new java.util.LinkedHashMap<>(videoGridPanel.getCameraStatusSnapshot());
+        for (Map.Entry<String, String> off : controlPanel.getOfflineCamerasSnapshot().entrySet()) {
+            String name = off.getKey();
+            if (!cams.containsKey(name) || !cams.get(name).online()) {
+                String reason = controlPanel.getOfflineReason(name);
+                cams.put(name, new WhatsAppStatusReporter.CameraStatus(name, false, reason, false, java.util.Set.of()));
+            }
+        }
+        return new WhatsAppStatusReporter.MonitorSnapshot(
+                cams,
+                telemetryMonitor.getLatest(),
+                latestAiSummary,
+                videoGridPanel.isSuppressFamilyAlerts());
     }
 
     private JPanel buildSidebarChevronStrip() {
@@ -953,13 +1103,13 @@ public class MainFrame extends JFrame {
             sidebarChevronBtn.repaint();
         }
         if (show) {
-            controlPanel.setVisible(true);
+            sidebarColumn.setVisible(true);
             splitPane.setDividerSize(5);
             int targetLoc = Math.max(400, Math.min(lastDividerLocation, splitPane.getWidth() - 315));
             splitPane.setDividerLocation(targetLoc);
         } else {
             lastDividerLocation = splitPane.getDividerLocation();
-            controlPanel.setVisible(false);
+            sidebarColumn.setVisible(false);
             splitPane.setDividerSize(0);
             splitPane.resetToPreferredSizes();
         }

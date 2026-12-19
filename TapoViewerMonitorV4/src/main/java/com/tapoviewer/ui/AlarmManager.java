@@ -31,6 +31,7 @@ public class AlarmManager {
 
     private volatile BiConsumer<String, String> uiAlertListener;
     private volatile WhatsAppAlertService whatsAppAlertService;
+    private volatile WhatsAppStatusReporter statusReporter;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "seizure-alarm-worker");
@@ -44,6 +45,19 @@ public class AlarmManager {
 
     public void setWhatsAppAlertService(WhatsAppAlertService service) {
         this.whatsAppAlertService = service;
+    }
+
+    /** Optional status feed reporter (Issue #16) that counts seizure / family-suppressed episodes for digests. */
+    public void setStatusReporter(WhatsAppStatusReporter reporter) {
+        this.statusReporter = reporter;
+    }
+
+    /** Records a family-suppressed seizure episode for the hourly status digest (deduplicated by the reporter). */
+    public void recordFamilySuppressed(String cameraName, String personName) {
+        WhatsAppStatusReporter r = this.statusReporter;
+        if (r != null) {
+            r.recordFamilySuppressed(cameraName, personName);
+        }
     }
 
     /** Returns {@code true} when a WhatsApp snapshot JPEG should be encoded for this alert frame. */
@@ -102,6 +116,11 @@ public class AlarmManager {
         BiConsumer<String, String> listener = this.uiAlertListener;
         if (listener != null) {
             listener.accept(cameraName, triggerReason);
+        }
+
+        WhatsAppStatusReporter reporter = this.statusReporter;
+        if (reporter != null) {
+            reporter.recordSeizureAlert(cameraName);
         }
 
         long now = System.currentTimeMillis();
