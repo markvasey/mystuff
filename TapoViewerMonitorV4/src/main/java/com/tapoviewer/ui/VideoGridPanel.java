@@ -625,13 +625,16 @@ public class VideoGridPanel extends JPanel {
     private void refreshCameraStatusCache() {
         Map<String, WhatsAppStatusReporter.CameraStatus> next = new java.util.LinkedHashMap<>();
         for (VideoPanel p : videoPanels) {
+            if (!p.isMonitoringActive()) {
+                continue;
+            }
             boolean live = p.isStreamLive();
             next.put(p.getCameraName(), new WhatsAppStatusReporter.CameraStatus(
                     p.getCameraName(),
                     live,
                     live ? "" : p.getConnectionStatusText(),
-                    live && p.hasActivePerson(),
-                    live ? p.getRecognizedNames() : java.util.Set.of()));
+                    live && p.hasRecentActivePerson(VideoPanel.RECENT_ACTIVITY_LOOKBACK_MS),
+                    live ? p.getRecentRecognizedNames(VideoPanel.RECENT_ACTIVITY_LOOKBACK_MS) : java.util.Set.of()));
         }
         this.cameraStatusCache = java.util.Collections.unmodifiableMap(next);
     }
@@ -720,6 +723,7 @@ public class VideoGridPanel extends JPanel {
         for (Map.Entry<String, String> entry : cameras.entrySet()) {
             createAndStartPanel(entry.getKey(), entry.getValue(), stream, username, password, useGpu);
         }
+        refreshCameraStatusCache();
         rebuildVisibleGrid();
     }
 
@@ -731,6 +735,7 @@ public class VideoGridPanel extends JPanel {
                               String username, String password, boolean useGpu) {
         if (hasCamera(name)) return;
         createAndStartPanel(name, ip, stream, username, password, useGpu);
+        refreshCameraStatusCache();
         rebuildVisibleGrid();
     }
 
@@ -917,6 +922,7 @@ public class VideoGridPanel extends JPanel {
      * to all feeds first, then a shared 500 ms total join budget instead of serial 1.2 s/cam waits).
      */
     public void stop() {
+        this.cameraStatusCache = Map.of();
         if (videoPanels.isEmpty()) return;
         List<VideoPanel> snapshot = new ArrayList<>(videoPanels);
         for (VideoPanel panel : snapshot) {
@@ -944,6 +950,7 @@ public class VideoGridPanel extends JPanel {
         List<VideoPanel> snapshot = new ArrayList<>(videoPanels);
         videoPanels.clear();
         occupancyStates.clear();
+        this.cameraStatusCache = Map.of();
         for (VideoPanel panel : snapshot) {
             panel.release();
         }

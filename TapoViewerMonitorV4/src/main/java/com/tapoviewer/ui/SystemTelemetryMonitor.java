@@ -55,7 +55,7 @@ public class SystemTelemetryMonitor {
     private long prevCpuTotal = -1L;
     private long prevCpuIdle = -1L;
     private boolean nvidiaSmiBinaryMissing = false;
-    private boolean nvidiaSmiEverSucceeded = false;
+    private boolean lastNvidiaSmiSucceeded = false;
     private long lastNvidiaSmiProbeMs = 0L;
     private static final long NVIDIA_SMI_RETRY_BACKOFF_MS = 10_000L;
 
@@ -185,9 +185,9 @@ public class SystemTelemetryMonitor {
             return GpuMetrics.unavailable();
         }
         long nowMs = System.currentTimeMillis();
-        // If GPU isn't currently responding (e.g., CPU-only box or eGPU temporarily disconnected),
+        // If GPU isn't currently responding (CPU-only box or eGPU temporarily disconnected),
         // retry every 10s rather than spawning nvidia-smi every 1.5s, while still detecting recovery.
-        if (!nvidiaSmiEverSucceeded && lastNvidiaSmiProbeMs > 0L
+        if (!lastNvidiaSmiSucceeded && lastNvidiaSmiProbeMs > 0L
                 && (nowMs - lastNvidiaSmiProbeMs) < NVIDIA_SMI_RETRY_BACKOFF_MS) {
             return GpuMetrics.unavailable();
         }
@@ -206,18 +206,23 @@ public class SystemTelemetryMonitor {
             boolean finished = p.waitFor(1200, TimeUnit.MILLISECONDS);
             if (!finished) {
                 p.destroyForcibly();
+                lastNvidiaSmiSucceeded = false;
                 return GpuMetrics.unavailable();
             }
             if (p.exitValue() != 0 || line == null || line.isBlank()) {
+                lastNvidiaSmiSucceeded = false;
                 return GpuMetrics.unavailable();
             }
-            nvidiaSmiEverSucceeded = true;
-            return parseNvidiaSmiCsv(line);
+            GpuMetrics parsed = parseNvidiaSmiCsv(line);
+            lastNvidiaSmiSucceeded = parsed.available();
+            return parsed;
         } catch (java.io.IOException e) {
             // Binary not installed / not on PATH
             nvidiaSmiBinaryMissing = true;
+            lastNvidiaSmiSucceeded = false;
             return GpuMetrics.unavailable();
         } catch (Exception e) {
+            lastNvidiaSmiSucceeded = false;
             return GpuMetrics.unavailable();
         }
     }

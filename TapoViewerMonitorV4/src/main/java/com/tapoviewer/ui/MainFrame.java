@@ -66,6 +66,7 @@ public class MainFrame extends JFrame {
     private boolean dockReserveSpace = true;
     private boolean updatingDockControls = false;
     private boolean dockRestorePending = false;
+    private boolean whatsAppRestoreDone = false;
     private boolean hasOfflineCameras = false;
     private boolean alarmActive = false;
     private boolean dockFlashBright = false;
@@ -296,10 +297,13 @@ public class MainFrame extends JFrame {
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowOpened(WindowEvent e) {
-                // Restore persisted WhatsApp toggle (Issue #16 bonus): auto-enables alerts + status feed
-                if (appConfigStore.isWhatsAppEnabled() && !whatsAppAlertsCheck.isSelected()) {
-                    whatsAppAlertsCheck.setSelected(true);
-                    applyWhatsAppToggle(true, false);
+                // Restore persisted WhatsApp toggle once at initial launch (Issue #16 bonus)
+                if (!whatsAppRestoreDone) {
+                    whatsAppRestoreDone = true;
+                    if (appConfigStore.isWhatsAppEnabled() && !whatsAppAlertsCheck.isSelected()) {
+                        whatsAppAlertsCheck.setSelected(true);
+                        applyWhatsAppToggle(true, false);
+                    }
                 }
                 if (dockRestorePending) {
                     dockRestorePending = false;
@@ -545,10 +549,30 @@ public class MainFrame extends JFrame {
         sendStatusBtn.setEnabled(false);
         sendStatusBtn.setToolTipText("Send a health & activity digest to the Monitor Status group now");
         sendStatusBtn.addActionListener(e -> {
-            boolean ok = statusReporter.sendStatusNow();
-            whatsAppFeedLabel.setText(ok ? "Status sent " + java.time.LocalTime.now().format(
-                    java.time.format.DateTimeFormatter.ofPattern("HH:mm")) : "Enable WhatsApp first");
-            whatsAppFeedLabel.setForeground(ok ? DarkTheme.STATUS_OK : DarkTheme.STATUS_WARN);
+            if (!whatsAppAlertService.isEnabled()) {
+                whatsAppFeedLabel.setText("Enable WhatsApp first");
+                whatsAppFeedLabel.setForeground(DarkTheme.STATUS_WARN);
+                return;
+            }
+            sendStatusBtn.setEnabled(false);
+            whatsAppFeedLabel.setText("Sending...");
+            whatsAppFeedLabel.setForeground(DarkTheme.STATUS_WARN);
+            boolean queued = statusReporter.sendStatusNowAsync(delivered -> SwingUtilities.invokeLater(() -> {
+                sendStatusBtn.setEnabled(whatsAppAlertsCheck.isSelected());
+                if (Boolean.TRUE.equals(delivered)) {
+                    whatsAppFeedLabel.setText("Status sent " + java.time.LocalTime.now().format(
+                            java.time.format.DateTimeFormatter.ofPattern("HH:mm")));
+                    whatsAppFeedLabel.setForeground(DarkTheme.STATUS_OK);
+                } else {
+                    whatsAppFeedLabel.setText("Send failed (check GOWA)");
+                    whatsAppFeedLabel.setForeground(DarkTheme.STATUS_ALARM);
+                }
+            }));
+            if (!queued) {
+                sendStatusBtn.setEnabled(whatsAppAlertsCheck.isSelected());
+                whatsAppFeedLabel.setText("Waiting for GOWA...");
+                whatsAppFeedLabel.setForeground(DarkTheme.STATUS_WARN);
+            }
         });
 
         whatsAppFeedLabel.setFont(new Font("SansSerif", Font.PLAIN, 11));
@@ -577,13 +601,15 @@ public class MainFrame extends JFrame {
      * live camera tiles merged with cameras that failed discovery / are offline in background.
      */
     private WhatsAppStatusReporter.MonitorSnapshot buildMonitorSnapshot() {
-        Map<String, WhatsAppStatusReporter.CameraStatus> cams =
-                new java.util.LinkedHashMap<>(videoGridPanel.getCameraStatusSnapshot());
-        for (Map.Entry<String, String> off : controlPanel.getOfflineCamerasSnapshot().entrySet()) {
-            String name = off.getKey();
-            if (!cams.containsKey(name) || !cams.get(name).online()) {
-                String reason = controlPanel.getOfflineReason(name);
-                cams.put(name, new WhatsAppStatusReporter.CameraStatus(name, false, reason, false, java.util.Set.of()));
+        Map<String, WhatsAppStatusReporter.CameraStatus> cams = new java.util.LinkedHashMap<>();
+        if (controlPanel.isConnectedSessionActive() || !controlPanel.getOfflineCamerasSnapshot().isEmpty()) {
+            cams.putAll(videoGridPanel.getCameraStatusSnapshot());
+            for (Map.Entry<String, String> off : controlPanel.getOfflineCamerasSnapshot().entrySet()) {
+                String name = off.getKey();
+                if (!cams.containsKey(name) || !cams.get(name).online()) {
+                    String reason = controlPanel.getOfflineReason(name);
+                    cams.put(name, new WhatsAppStatusReporter.CameraStatus(name, false, reason, false, java.util.Set.of()));
+                }
             }
         }
         return new WhatsAppStatusReporter.MonitorSnapshot(

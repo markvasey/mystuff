@@ -83,13 +83,14 @@ public class WhatsAppAlertService {
 
     private final AtomicBoolean enabled = new AtomicBoolean(false);
     private final AtomicBoolean gowaReady = new AtomicBoolean(false);
+    private final AtomicBoolean initializingGowa = new AtomicBoolean(false);
     private final AtomicLong lastAlertEpochMs = new AtomicLong(0L);
     private volatile String deviceId;
     private volatile Process managedGowaProcess;
     private volatile List<Recipient> recipients = List.of();
     private volatile String alertsGroupName;
     private volatile String statusGroupName;
-    private final Map<String, WhatsAppGroup> groupCacheByLowerName = new ConcurrentHashMap<>();
+    private volatile Map<String, WhatsAppGroup> groupCacheByLowerName = Map.of();
     private final AtomicLong lastGroupRefreshMs = new AtomicLong(0L);
     private static final long GROUP_CACHE_TTL_MS = 5 * 60_000L;
 
@@ -143,12 +144,21 @@ public class WhatsAppAlertService {
         return enabled.get();
     }
 
+    /**
+     * Returns {@code true} when WhatsApp is enabled and any initial asynchronous GOWA startup/login
+     * check has finished (preventing early startup summaries from firing while GOWA is still booting).
+     */
+    public boolean isStatusFeedActive() {
+        return enabled.get() && !initializingGowa.get();
+    }
+
     public boolean isGowaReady() {
         return gowaReady.get();
     }
 
     public void setEnabled(boolean enable) {
         this.enabled.set(enable);
+        this.initializingGowa.set(false);
         if (!enable) {
             this.gowaReady.set(false);
         }
@@ -178,6 +188,7 @@ public class WhatsAppAlertService {
     public void setEnabledAsync(boolean enable, Consumer<GowaStatus> statusCallback) {
         this.enabled.set(enable);
         if (!enable) {
+            this.initializingGowa.set(false);
             this.gowaReady.set(false);
             if (statusCallback != null) {
                 statusCallback.accept(new GowaStatus(false, false, deviceId, "Disabled"));
@@ -186,12 +197,18 @@ public class WhatsAppAlertService {
         }
 
         if (executor.isShutdown()) return;
+        this.initializingGowa.set(true);
         executor.submit(() -> {
-            reloadRecipients();
-            GowaStatus status = ensureGowaRunning();
-            this.gowaReady.set(status.ready());
-            if (status.ready()) {
-                refreshGroupsQuietly();
+            GowaStatus status = new GowaStatus(false, false, deviceId, "Initialization error");
+            try {
+                reloadRecipients();
+                status = ensureGowaRunning();
+                this.gowaReady.set(status.ready());
+                if (status.ready()) {
+                    refreshGroupsQuietly();
+                }
+            } finally {
+                this.initializingGowa.set(false);
             }
             if (statusCallback != null) {
                 statusCallback.accept(status);
@@ -413,13 +430,32 @@ public class WhatsAppAlertService {
      * on its own worker thread. Never touches or delays the urgent seizure alert cooldown.
      */
     public boolean submitStatusMessage(String text) {
+        return submitStatusMessage(text, null);
+    }
+
+    /**
+     * Submits a non-urgent status/health message on the dedicated status worker thread and
+     * optionally reports actual HTTP delivery success/failure via {@code deliveryCallback}.
+     */
+    public boolean submitStatusMessage(String text, Consumer<Boolean> deliveryCallback) {
         if (!enabled.get() || statusExecutor.isShutdown() || text == null || text.isBlank()) {
+            if (deliveryCallback != null) deliveryCallback.accept(false);
             return false;
         }
         try {
-            statusExecutor.submit(() -> deliverStatusBlocking(text));
+            statusExecutor.submit(() -> {
+                boolean ok = false;
+                try {
+                    ok = deliverStatusBlocking(text);
+                } finally {
+                    if (deliveryCallback != null) {
+                        deliveryCallback.accept(ok);
+                    }
+                }
+            });
             return true;
         } catch (java.util.concurrent.RejectedExecutionException e) {
+            if (deliveryCallback != null) deliveryCallback.accept(false);
             return false;
         }
     }
@@ -488,8 +524,7 @@ public class WhatsAppAlertService {
                 refreshed.put(name.trim().toLowerCase(Locale.ROOT), group);
             }
         }
-        groupCacheByLowerName.clear();
-        groupCacheByLowerName.putAll(refreshed);
+        this.groupCacheByLowerName = Map.copyOf(refreshed);
         lastGroupRefreshMs.set(System.currentTimeMillis());
         return List.copyOf(list);
     }

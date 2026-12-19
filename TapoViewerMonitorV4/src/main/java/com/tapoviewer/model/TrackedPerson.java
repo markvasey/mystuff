@@ -151,6 +151,8 @@ public class TrackedPerson {
     private volatile IdentityRole identityRole = IdentityRole.UNKNOWN;
     private volatile float identityConfidence = 0.0f;
     private volatile boolean identityAlertSuppressed = false;
+    private double suppressedShadowEscalationSec = 0.0;
+    private boolean suppressedWouldHaveConfirmed = false;
     private long lastIdentityCheckMs = 0L;
     private int primaryIdentityVotes = 0;
     private final Map<String, Integer> familyIdentityVotes = new HashMap<>();
@@ -850,9 +852,15 @@ public class TrackedPerson {
         if (!Double.isFinite(dtSec) || dtSec <= 0.0) return;
         double dt = Math.max(0.005, Math.min(0.50, dtSec));
 
-        boolean calmSeatedSuppressed = identityAlertSuppressed
-                || isVisuallyStationary()
+        boolean baseCalmSuppressed = isVisuallyStationary()
                 || (uprightSeatedCalm && !(peakAmplitude >= SEATED_OVERRIDE_MIN_AMP && activeLimbsCount >= 2));
+        boolean calmSeatedSuppressed = identityAlertSuppressed || baseCalmSuppressed;
+
+        boolean rawConfirmCapable = !baseCalmSuppressed && (
+                ((consecutiveSeizureFrames >= 2 || seizureConfirmed) && !isFftVetoedByTransformer())
+                || (transformerMode != TransformerMode.OFF && transformerSeizure)
+                || (transformerMode != TransformerMode.OFF && seizureWarning && transformerWarning)
+                || (transformerMode == TransformerMode.INDEPENDENT && transformerWarning));
 
         boolean fftClonicEvidence = !calmSeatedSuppressed
                 && (consecutiveSeizureFrames >= 2 || seizureConfirmed)
@@ -911,6 +919,28 @@ public class TrackedPerson {
             double clearConfAt = Math.max(warningDelaySec, totalConfirmSec - CONFIRM_HYSTERESIS_SEC);
             escalatedConfirmed = (escalationSeconds >= clearConfAt) && !calmSeatedSuppressed;
         }
+
+        // Shadow clinical timer: tracks whether an identity-suppressed family track genuinely sustained
+        // long enough (warningDelay + confirmAfterWarning, e.g. 25s) to have fired a Red alarm if unsuppressed.
+        if (identityAlertSuppressed) {
+            if (rawConfirmCapable) {
+                suppressedShadowEscalationSec = Math.min(maxCap, suppressedShadowEscalationSec + dt);
+            } else {
+                double shadowDecay = baseCalmSuppressed ? ESCALATION_CALM_DECAY_PER_SEC : ESCALATION_DECAY_PER_SEC;
+                suppressedShadowEscalationSec = Math.max(0.0, suppressedShadowEscalationSec - shadowDecay * dt);
+            }
+            if (totalConfirmSec <= 0.0) {
+                suppressedWouldHaveConfirmed = rawConfirmCapable;
+            } else if (!suppressedWouldHaveConfirmed) {
+                suppressedWouldHaveConfirmed = rawConfirmCapable && (suppressedShadowEscalationSec >= totalConfirmSec);
+            } else {
+                double clearConfAt = Math.max(warningDelaySec, totalConfirmSec - CONFIRM_HYSTERESIS_SEC);
+                suppressedWouldHaveConfirmed = (suppressedShadowEscalationSec >= clearConfAt) && !baseCalmSuppressed;
+            }
+        } else {
+            suppressedShadowEscalationSec = 0.0;
+            suppressedWouldHaveConfirmed = false;
+        }
     }
 
     // ── Dual-Engine Fusion Predicates ─────────────────────────────────────────
@@ -945,6 +975,15 @@ public class TrackedPerson {
 
     public boolean isIdentityAlertSuppressed() {
         return identityAlertSuppressed;
+    }
+
+    /**
+     * Returns {@code true} only when an enrolled non-epileptic family member sustained seizure-like
+     * motion across the full clinical escalation delay ({@code warningDelay + confirmDelay}) and
+     * would have triggered a confirmed Red alarm had {@code Ignore Family} not suppressed it.
+     */
+    public boolean isSuppressedConfirmedEpisode() {
+        return identityAlertSuppressed && (suppressedWouldHaveConfirmed || directTransformerOverride);
     }
 
     /** Updates whether alerts on this person are suppressed based on identity policy and camera safety. */

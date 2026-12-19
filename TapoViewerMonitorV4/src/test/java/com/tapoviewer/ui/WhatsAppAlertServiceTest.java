@@ -516,10 +516,14 @@ public class WhatsAppAlertServiceTest {
             assertEquals(2, textBodies.size());
             assertTrue(textBodies.get(0).contains("447000000001@s.whatsapp.net"));
 
-            // Status group missing -> skipped quietly (never spills into direct chats)
+            // Status group missing -> skipped quietly (never spills into direct chats), callback gets false
             textBodies.clear();
             assertFalse(svc.deliverStatusBlocking("💚 Monitor Health"));
             assertTrue(textBodies.isEmpty());
+            java.util.concurrent.CompletableFuture<Boolean> cbResult = new java.util.concurrent.CompletableFuture<>();
+            assertTrue(svc.submitStatusMessage("💚 Callback test", cbResult::complete));
+            assertFalse(cbResult.get(3, java.util.concurrent.TimeUnit.SECONDS),
+                    "Delivery callback must receive false when status group is missing.");
 
             // Disabled -> status not accepted
             svc.setEnabled(false);

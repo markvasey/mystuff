@@ -87,6 +87,7 @@ public class WhatsAppStatusReporter {
 
     private final Supplier<Boolean> enabledSupplier;
     private final Consumer<String> asyncSender;
+    private final AsyncCallbackSender asyncCallbackSender;
     private final SyncSender syncSender;
     private final Supplier<MonitorSnapshot> snapshotSupplier;
     private final LongSupplier clockMs;
@@ -102,6 +103,11 @@ public class WhatsAppStatusReporter {
     @FunctionalInterface
     public interface SyncSender {
         boolean sendSync(String message, long timeoutMs);
+    }
+
+    @FunctionalInterface
+    public interface AsyncCallbackSender {
+        boolean submit(String message, Consumer<Boolean> deliveryCallback);
     }
 
     private volatile int heartbeatIntervalMinutes = 60;
@@ -142,7 +148,8 @@ public class WhatsAppStatusReporter {
     public WhatsAppStatusReporter(WhatsAppAlertService whatsAppService,
                                   Supplier<MonitorSnapshot> snapshotSupplier) {
         this(
-                whatsAppService::isEnabled,
+                whatsAppService::isStatusFeedActive,
+                whatsAppService::submitStatusMessage,
                 whatsAppService::submitStatusMessage,
                 whatsAppService::sendStatusMessageSync,
                 snapshotSupplier,
@@ -169,8 +176,33 @@ public class WhatsAppStatusReporter {
                            long burstBatchWindowMs,
                            long healthDebounceMs,
                            long activityWindowMs) {
+        this(enabledSupplier, asyncSender,
+                (msg, cb) -> {
+                    asyncSender.accept(msg);
+                    if (cb != null) cb.accept(true);
+                    return true;
+                },
+                syncSender, snapshotSupplier, clockMs, localTimeSupplier,
+                startupSettleMs, primaryOfflineDebounceMs, cameraOfflineDebounceMs,
+                burstBatchWindowMs, healthDebounceMs, activityWindowMs);
+    }
+
+    WhatsAppStatusReporter(Supplier<Boolean> enabledSupplier,
+                           Consumer<String> asyncSender,
+                           AsyncCallbackSender asyncCallbackSender,
+                           SyncSender syncSender,
+                           Supplier<MonitorSnapshot> snapshotSupplier,
+                           LongSupplier clockMs,
+                           Supplier<LocalTime> localTimeSupplier,
+                           long startupSettleMs,
+                           long primaryOfflineDebounceMs,
+                           long cameraOfflineDebounceMs,
+                           long burstBatchWindowMs,
+                           long healthDebounceMs,
+                           long activityWindowMs) {
         this.enabledSupplier = enabledSupplier;
         this.asyncSender = asyncSender;
+        this.asyncCallbackSender = asyncCallbackSender;
         this.syncSender = syncSender;
         this.snapshotSupplier = snapshotSupplier;
         this.clockMs = clockMs;
@@ -243,17 +275,31 @@ public class WhatsAppStatusReporter {
      * bypassing quiet hours and the periodic interval timer.
      */
     public synchronized boolean sendStatusNow() {
+        return sendStatusNowAsync(null);
+    }
+
+    /**
+     * Immediately sends a compact health/activity digest to {@code Monitor Status},
+     * invoking {@code deliveryCallback} with the actual GOWA HTTP delivery result.
+     */
+    public synchronized boolean sendStatusNowAsync(Consumer<Boolean> deliveryCallback) {
         if (!Boolean.TRUE.equals(enabledSupplier.get())) {
+            if (deliveryCallback != null) deliveryCallback.accept(false);
             return false;
         }
         MonitorSnapshot snap = snapshotSupplier.get();
-        if (snap == null) return false;
+        if (snap == null) {
+            if (deliveryCallback != null) deliveryCallback.accept(false);
+            return false;
+        }
         long nowMs = clockMs.getAsLong();
         recordActivityFromSnapshot(snap, nowMs);
         String digest = formatHealthDigest(snap, nowMs, localTimeSupplier.get());
-        asyncSender.accept(digest);
-        lastHeartbeatSentMs = nowMs;
-        return true;
+        boolean accepted = asyncCallbackSender.submit(digest, deliveryCallback);
+        if (accepted) {
+            lastHeartbeatSentMs = nowMs;
+        }
+        return accepted;
     }
 
     /** Sends a bounded-timeout 1-line shutdown message on clean app exit. */
@@ -377,6 +423,17 @@ public class WhatsAppStatusReporter {
     }
 
     private void evaluateCameraTransitions(Map<String, CameraStatus> cameras, long nowMs, LocalTime localTime) {
+        if (cameras.isEmpty()) {
+            // Session intentionally disconnected — clear pending transition state so no stale offline alert flushes
+            cameraOfflineSinceMs.clear();
+            cameraAlertedOffline.clear();
+            pendingOfflineBatch.clear();
+            pendingRecoveryBatch.clear();
+            batchWindowStartMs = -1L;
+            allOfflineSinceMs = -1L;
+            allOfflineAlerted = false;
+            return;
+        }
         for (CameraStatus cam : cameras.values()) {
             String name = cam.name();
             if (!cam.online()) {
@@ -527,9 +584,10 @@ public class WhatsAppStatusReporter {
         if (!offline.isEmpty()) {
             sb.append(String.format("%nOffline: %s", String.join(", ", offline)));
         }
-        String aiPart = (snap.aiSummary() != null && !snap.aiSummary().isBlank()) ? snap.aiSummary() : "Ready";
-        sb.append(String.format("%nAI: %s | Ignore Family: %s",
-                aiPart, snap.suppressFamilyAlerts() ? "ON" : "OFF"));
+        String aiRaw = (snap.aiSummary() != null && !snap.aiSummary().isBlank()) ? snap.aiSummary().trim() : "Ready";
+        String aiLine = aiRaw.startsWith("AI") ? aiRaw : ("AI: " + aiRaw);
+        sb.append(String.format("%n%s | Ignore Family: %s",
+                aiLine, snap.suppressFamilyAlerts() ? "ON" : "OFF"));
         return sb.toString();
     }
 

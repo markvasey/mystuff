@@ -101,6 +101,7 @@ public class WhatsAppStatusReporterTest {
         assertTrue(msg.contains("Monitoring 2/3: Ollie's Room, Kitchen"), msg);
         assertTrue(msg.contains("Offline: Dining Room"), msg);
         assertTrue(msg.contains("Ignore Family: ON"), msg);
+        assertFalse(msg.contains("AI: AI "), "Must not double-prefix 'AI: AI Ready': " + msg);
 
         // Cameras already offline at startup are covered by summary: no duplicate offline alert later
         h.sent.clear();
@@ -359,5 +360,59 @@ public class WhatsAppStatusReporterTest {
         assertTrue(h.reporter.isInQuietHours(LocalTime.of(6, 59)));
         assertFalse(h.reporter.isInQuietHours(LocalTime.of(7, 0)));
         assertFalse(h.reporter.isInQuietHours(LocalTime.of(22, 59)));
+    }
+
+    @Test
+    public void testManualSessionDisconnectClearsPendingOfflineBatchWithoutSpuriousAlert() {
+        Harness h = new Harness();
+        h.cam("Kitchen", true);
+        h.cam("Hallway", true);
+        h.startedAndSettled();
+
+        // Kitchen drops long enough to enter pendingOfflineBatch (60s), then user clicks Disconnect (cams empty)
+        h.cam("Kitchen", false);
+        h.tickEvery(CAM_DEBOUNCE, 5_000L);
+        h.cams.clear();
+        h.tickEvery(BATCH + 30_000L, 5_000L);
+        assertTrue(h.sent.isEmpty(), "Intentional Disconnect must not flush a stale offline alert: " + h.sent);
+    }
+
+    @Test
+    public void testShadowFamilySuppressionOnlyCountsFullClinicalConfirmationDuration() {
+        com.tapoviewer.model.TrackedPerson person = new com.tapoviewer.model.TrackedPerson(new java.awt.Rectangle(10, 10, 100, 200));
+        person.setExternalEscalationClock(true);
+        person.setEscalationDelays(5.0, 20.0); // 25s clinical confirmation
+        person.recordIdentityObservation(new com.tapoviewer.math.FaceIdentityDetector.IdentityMatch(
+                "Dad", com.tapoviewer.math.FaceIdentityDetector.IdentityRole.FAMILY, 0.72f, 0.50f), 1_000L);
+        person.recordIdentityObservation(new com.tapoviewer.math.FaceIdentityDetector.IdentityMatch(
+                "Dad", com.tapoviewer.math.FaceIdentityDetector.IdentityRole.FAMILY, 0.74f, 0.52f), 2_500L);
+        person.updateIdentitySuppression(true, false);
+        assertTrue(person.isIdentityAlertSuppressed());
+
+        person.setTransformerMode(com.tapoviewer.model.TrackedPerson.TransformerMode.INDEPENDENT);
+        // Ensure track has real motion + real production Transformer probability (not legacy directTransformerOverride)
+        for (int i = 0; i < 6; i++) {
+            person.addMotion(12.0);
+        }
+        for (int i = 0; i < 4; i++) {
+            person.updateTransformerProbability(0.95f);
+        }
+        assertTrue(person.isTransformerSeizureDetected());
+
+        // Brief 4-second burst: must NOT count as a suppressed confirmed seizure alert!
+        for (int i = 0; i < 20; i++) {
+            person.advanceEscalation(0.2);
+        }
+        assertFalse(person.isSeizureConfirmed());
+        assertFalse(person.isSuppressedConfirmedEpisode(),
+                "Brief 4s motion on a family member would not have triggered a 25s Red alarm and must not inflate suppressed counts.");
+
+        // Sustained past 25s total: genuinely would have fired Red if Ignore Family were off -> counts!
+        for (int i = 0; i < 110; i++) {
+            person.advanceEscalation(0.2);
+        }
+        assertFalse(person.isSeizureConfirmed(), "Actual alarm remains suppressed for family member.");
+        assertTrue(person.isSuppressedConfirmedEpisode(),
+                "Sustained 26s episode on a family member genuinely avoided a Red alarm and should be counted.");
     }
 }

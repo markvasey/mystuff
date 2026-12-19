@@ -223,6 +223,8 @@ public class VideoPanel extends JPanel {
     private volatile int frameWidth = 0;
     private volatile int frameHeight = 0;
     private volatile long lastFrameWallMs = 0L;
+    private volatile long lastActivePersonWallMs = 0L;
+    private final java.util.Map<String, Long> recentRecognizedNamesMs = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile long lastForcedReconnectMs = 0L;
     private volatile boolean screenLocked = false;
     private volatile boolean compactOverlayMode = false;
@@ -587,6 +589,13 @@ public class VideoPanel extends JPanel {
 
     /** Live-stream threshold: a camera counts as online if a frame arrived within this window. */
     public static final long STREAM_LIVE_WINDOW_MS = 10_000L;
+    /** Lookback window for status-feed activity sampling (3× the 5 s reporter tick so fast walk-throughs aren't missed). */
+    public static final long RECENT_ACTIVITY_LOOKBACK_MS = 15_000L;
+
+    /** Returns {@code true} while this panel's monitoring session is active (as opposed to explicitly stopped). */
+    public boolean isMonitoringActive() {
+        return running;
+    }
 
     /** Returns {@code true} if the stream is running and delivered a frame within the last 10 s. */
     public boolean isStreamLive() {
@@ -602,12 +611,36 @@ public class VideoPanel extends JPanel {
         return connectionError;
     }
 
+    /** Returns {@code true} if a non-static person was detected currently or within {@code withinMs}. */
+    public boolean hasRecentActivePerson(long withinMs) {
+        if (hasActivePerson()) return true;
+        long last = this.lastActivePersonWallMs;
+        return last > 0L && (System.currentTimeMillis() - last) <= Math.max(0L, withinMs);
+    }
+
+    /** Names of household members identified on this camera currently or within {@code withinMs}. */
+    public java.util.Set<String> getRecentRecognizedNames(long withinMs) {
+        long nowMs = System.currentTimeMillis();
+        long cutoff = nowMs - Math.max(0L, withinMs);
+        java.util.Set<String> names = new java.util.LinkedHashSet<>();
+        for (TrackedPerson p : renderList) {
+            String n = p.getIdentityName();
+            if (n != null && !n.isBlank() && p.isDetectedInCurrentFrame() && !p.isLikelyStaticObject()) {
+                names.add(n);
+                recentRecognizedNamesMs.put(n, nowMs);
+            }
+        }
+        recentRecognizedNamesMs.entrySet().removeIf(e -> e.getValue() < cutoff);
+        names.addAll(recentRecognizedNamesMs.keySet());
+        return names;
+    }
+
     /** Names of household members currently identified on this camera (Issue #15/#16). */
     public java.util.Set<String> getRecognizedNames() {
         java.util.Set<String> names = new java.util.LinkedHashSet<>();
         for (TrackedPerson p : renderList) {
             String n = p.getIdentityName();
-            if (n != null && !n.isBlank() && p.isDetectedInCurrentFrame()) {
+            if (n != null && !n.isBlank() && p.isDetectedInCurrentFrame() && !p.isLikelyStaticObject()) {
                 names.add(n);
             }
         }
@@ -913,12 +946,22 @@ public class VideoPanel extends JPanel {
                     renderList.clear();
                     renderList.addAll(visible);
 
-                    // Count family-suppressed episodes (raw seizure evidence on an enrolled non-epileptic member)
+                    long frameWallNowMs = System.currentTimeMillis();
+                    for (TrackedPerson person : visible) {
+                        if (person.isDetectedInCurrentFrame() && !person.isLikelyStaticObject()) {
+                            lastActivePersonWallMs = frameWallNowMs;
+                            String idName = person.getIdentityName();
+                            if (idName != null && !idName.isBlank()) {
+                                recentRecognizedNamesMs.put(idName, frameWallNowMs);
+                            }
+                        }
+                    }
+
+                    // Count family-suppressed episodes only when clinical escalation would genuinely have confirmed
                     AlarmManager amForStats = this.alarmManager;
                     if (amForStats != null) {
                         for (TrackedPerson person : visible) {
-                            if (person.isIdentityAlertSuppressed()
-                                    && (person.isFftConfirmed() || person.isTransformerSeizureDetected())) {
+                            if (person.isSuppressedConfirmedEpisode()) {
                                 amForStats.recordFamilySuppressed(cameraName, person.getIdentityName());
                             }
                         }
