@@ -5,7 +5,7 @@
       "args": [
         "-Dspring.profiles.active=local",
         "-jar",
-        "/home/markvasey/Dropbox/GitHub/mystuff/MySearch/target/mysearch-0.0.1-SNAPSHOT.jar"
+        "/home/markvasey/Dev/mystuff/MySearch/target/mysearch-0.0.1-SNAPSHOT.jar"
       ]
     }
   }

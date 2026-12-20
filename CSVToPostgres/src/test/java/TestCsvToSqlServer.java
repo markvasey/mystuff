@@ -12,12 +12,12 @@ import static org.junit.Assert.fail;
 public class TestCsvToSqlServer {
     @Test
     public void TestCsvToSqlServer_ImportCSVFileToNewTable_Sample() throws SQLException, IOException {
-        CsvToSqlServer.ImportCSVFileToNewTable("/home/markvasey/Dropbox/GitHub/mystuff/Data/sample.csv", "Sample");
+        CsvToSqlServer.ImportCSVFileToNewTable("/home/markvasey/Dev/mystuff/Data/sample.csv", "Sample");
     }
 
     @Test
     public void TestCsvToSqlServer_ImportCSVFileToNewTable_TeamPeople() throws SQLException, IOException {
-        CsvToSqlServer.ImportCSVFileToNewTable("/home/markvasey/Dropbox/GitHub/mystuff/Data/TeamPeople.csv", "TeamPeople");
+        CsvToSqlServer.ImportCSVFileToNewTable("/home/markvasey/Dev/mystuff/Data/TeamPeople.csv", "TeamPeople");
     }
 
     @Test

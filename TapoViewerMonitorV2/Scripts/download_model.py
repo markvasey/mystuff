@@ -3,7 +3,7 @@ import sys
 import shutil
 
 def main():
-    dest_dir = "/home/markvasey/Dropbox/GitHub/mystuff/TapoViewerMonitorV2/src/main/resources"
+    dest_dir = "/home/markvasey/Dev/mystuff/TapoViewerMonitorV2/src/main/resources"
     dest_file = os.path.join(dest_dir, "yolov8n-pose.onnx")
     
     if os.path.exists(dest_file):
