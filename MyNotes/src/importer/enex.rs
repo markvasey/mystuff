@@ -1,6 +1,6 @@
 use crate::db::{hex_lower, BlobStore, NotesDb};
 use crate::importer::backup_db::load_original_notebook_names;
-use crate::importer::enml::{convert_enml, EnexTask, ResolvedResource};
+use crate::importer::enml::{convert_enml, unescape_xml_or_html, EnexTask, ResolvedResource};
 use base64::Engine;
 use md5::{Digest as Md5Digest, Md5};
 use quick_xml::events::Event;
@@ -235,7 +235,7 @@ pub fn import_single_enex_file(
                 }
                 Ok(Event::Text(ref e)) => {
                     if let Some(ref tag) = active_tag {
-                        let txt = e.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                        let txt = unescape_xml_or_html(e);
                         append_field(
                             tag,
                             &txt,

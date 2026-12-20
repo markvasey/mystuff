@@ -6,6 +6,9 @@ APP_EXEC="$SCRIPT_DIR/run.sh"
 ICON_PATH="$SCRIPT_DIR/assets/icon.svg"
 DESKTOP_FILE_NAME="1PasswordViewer.desktop"
 
+# Ensure launcher scripts have owner execute permission (0755)
+chmod 755 "$APP_EXEC" "${BASH_SOURCE[0]}"
+
 DESKTOP_CONTENT="[Desktop Entry]
 Type=Application
 Version=1.0
@@ -27,7 +30,7 @@ APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$APP_DIR"
 APP_DESKTOP="$APP_DIR/$DESKTOP_FILE_NAME"
 printf '%s' "$DESKTOP_CONTENT" > "$APP_DESKTOP"
-chmod +x "$APP_DESKTOP"
+chmod 755 "$APP_DESKTOP"
 echo "Installed launcher: $APP_DESKTOP"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -38,10 +41,14 @@ fi
 if [[ -d "$HOME/Desktop" ]]; then
     DESK_FILE="$HOME/Desktop/$DESKTOP_FILE_NAME"
     printf '%s' "$DESKTOP_CONTENT" > "$DESK_FILE"
-    chmod +x "$DESK_FILE"
-    # Mark trusted on GNOME/Pop!_OS so double-clicking launches directly
-    if command -v gio >/dev/null 2>&1; then
-        gio set "$DESK_FILE" metadata::trusted true 2>/dev/null || true
+    chmod 755 "$DESK_FILE"
+    # Mark trusted on GNOME/Pop!_OS (prefer system /usr/bin/gio so GVFS DBus module is loaded)
+    GIO_BIN="/usr/bin/gio"
+    if [[ ! -x "$GIO_BIN" ]]; then
+        GIO_BIN="$(command -v gio || true)"
+    fi
+    if [[ -n "$GIO_BIN" ]]; then
+        "$GIO_BIN" set "$DESK_FILE" metadata::trusted true 2>/dev/null || true
     fi
     echo "Installed desktop shortcut: $DESK_FILE"
 fi

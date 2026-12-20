@@ -66,6 +66,12 @@ pub fn run_backup(
         }
         drop(conn);
 
+        // VACUUM renumbers implicit rowids on tables without INTEGER PRIMARY KEY if rows were
+        // ever deleted; verify/rebuild notes_fts in the snapshot so backups stay FTS-consistent.
+        if let Ok(snap_conn) = Connection::open(&tmp_db) {
+            let _ = crate::db::ensure_fts_integrity(&snap_conn);
+        }
+
         fs::rename(&tmp_db, &dest_db).map_err(|e| {
             let _ = fs::remove_file(&tmp_db);
             format!("Failed to finalize backup DB {}: {e}", dest_db.display())

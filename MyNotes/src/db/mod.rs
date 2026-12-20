@@ -50,6 +50,8 @@ impl NotesDb {
         // Idempotent migration for existing DBs created before export_synced_at was added
         let _ = conn.execute("ALTER TABLE notes ADD COLUMN export_synced_at TEXT", []);
 
+        ensure_fts_integrity(&conn)?;
+
         Ok(Self { conn })
     }
 
@@ -443,34 +445,12 @@ impl NotesDb {
         sort: SortOrder,
         recent_limit: usize,
     ) -> Result<Vec<NoteSummary>, String> {
-        let fts_expr = build_fts_query(search_query);
-        let order_clause = match (filter, sort) {
-            (NoteFilter::Recent, _) if fts_expr.is_none() => "n.updated_at DESC",
-            (_, SortOrder::UpdatedDesc) => "n.updated_at DESC",
-            (_, SortOrder::UpdatedAsc) => "n.updated_at ASC",
-            (_, SortOrder::CreatedDesc) => "n.created_at DESC",
-            (_, SortOrder::TitleAsc) => "n.title COLLATE NOCASE ASC",
-        };
+        let parsed = parse_search_query(search_query);
+        let fts_expr = parsed.fts_query.clone();
 
         let mut where_parts: Vec<String> = Vec::new();
         let mut bound_vals: Vec<String> = Vec::new();
-
-        match filter {
-            NoteFilter::Trash => where_parts.push("n.is_deleted = 1".to_string()),
-            NoteFilter::All | NoteFilter::Recent => {
-                where_parts.push("n.is_deleted = 0".to_string())
-            }
-            NoteFilter::Notebook(nb_id) => {
-                where_parts.push("n.is_deleted = 0".to_string());
-                bound_vals.push(nb_id.clone());
-                where_parts.push(format!("n.notebook_id = ?{}", bound_vals.len()));
-            }
-            NoteFilter::Stack(st_id) => {
-                where_parts.push("n.is_deleted = 0".to_string());
-                bound_vals.push(st_id.clone());
-                where_parts.push(format!("nb.stack_id = ?{}", bound_vals.len()));
-            }
-        }
+        append_filter_where(filter, &mut where_parts, &mut bound_vals);
 
         let from_clause = if let Some(ref fts) = fts_expr {
             bound_vals.push(fts.clone());
@@ -485,6 +465,27 @@ impl NotesDb {
              LEFT JOIN stacks st ON st.id = nb.stack_id"
         };
 
+        let snippet_expr = if fts_expr.is_some() {
+            "CASE
+                WHEN TRIM(n.content_text) = '' THEN ''
+                ELSE snippet(notes_fts, 1, '', '', '…', 22)
+             END"
+        } else {
+            "substr(n.content_text, 1, 180)"
+        };
+
+        let order_clause = match (filter, sort) {
+            (NoteFilter::Recent, _) if fts_expr.is_none() => "n.updated_at DESC".to_string(),
+            (_, SortOrder::Relevance) if fts_expr.is_some() => {
+                let rank_expr = build_title_rank_sql(&parsed, &mut bound_vals);
+                format!("{rank_expr} ASC, bm25(notes_fts, 10.0, 1.0) ASC, n.updated_at DESC")
+            }
+            (_, SortOrder::Relevance | SortOrder::UpdatedDesc) => "n.updated_at DESC".to_string(),
+            (_, SortOrder::UpdatedAsc) => "n.updated_at ASC".to_string(),
+            (_, SortOrder::CreatedDesc) => "n.created_at DESC".to_string(),
+            (_, SortOrder::TitleAsc) => "n.title COLLATE NOCASE ASC".to_string(),
+        };
+
         let limit_clause = if matches!(filter, NoteFilter::Recent) && fts_expr.is_none() {
             format!("LIMIT {}", recent_limit.max(1))
         } else {
@@ -493,7 +494,7 @@ impl NotesDb {
 
         let sql = format!(
             "SELECT n.id, n.notebook_id, nb.name, st.name, n.title,
-                    substr(n.content_text, 1, 180), n.created_at, n.updated_at, n.is_deleted,
+                    {snippet_expr}, n.created_at, n.updated_at, n.is_deleted,
                     (SELECT COUNT(*) FROM attachments a WHERE a.note_id = n.id)
              {from_clause}
              WHERE {}
@@ -502,7 +503,54 @@ impl NotesDb {
             where_parts.join(" AND ")
         );
 
-        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut out = self.query_note_summaries(&sql, &bound_vals)?;
+
+        // Supplement with mid-word title substring matches that FTS5 prefix tokens cannot match
+        // (e.g. searching "163574" for a note titled "Booking - ADMR163574").
+        if fts_expr.is_some() && !parsed.clean_terms.is_empty() {
+            let title_sub = self.list_notes_substring(filter, &parsed, true, sort)?;
+            if !title_sub.is_empty() {
+                let mut seen: std::collections::HashSet<String> =
+                    out.iter().map(|n| n.id.clone()).collect();
+                let mut extras: Vec<NoteSummary> = title_sub
+                    .into_iter()
+                    .filter(|n| seen.insert(n.id.clone()))
+                    .collect();
+                if !extras.is_empty() {
+                    if sort == SortOrder::Relevance {
+                        // Insert mid-word title matches right after FTS title matches, ahead of body-only matches
+                        let norm_terms = &parsed.clean_terms;
+                        let insert_at = out
+                            .iter()
+                            .position(|n| {
+                                let nt = normalize_for_match(&n.title);
+                                !norm_terms.iter().any(|t| nt.contains(t.as_str()))
+                            })
+                            .unwrap_or(out.len());
+                        out.splice(insert_at..insert_at, extras);
+                    } else {
+                        out.append(&mut extras);
+                        sort_note_summaries(&mut out, sort);
+                    }
+                }
+            }
+
+            // If FTS + title-substring found nothing, fall back to full title+body substring search
+            // so mid-word body substrings (e.g. inside URLs, codes, or formulas) still match.
+            if out.is_empty() {
+                out = self.list_notes_substring(filter, &parsed, false, sort)?;
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn query_note_summaries(
+        &self,
+        sql: &str,
+        bound_vals: &[String],
+    ) -> Result<Vec<NoteSummary>, String> {
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
         let params_iter = rusqlite::params_from_iter(bound_vals.iter());
         let rows = stmt
             .query_map(params_iter, |r| {
@@ -529,6 +577,76 @@ impl NotesDb {
             out.push(r.map_err(|e| e.to_string())?);
         }
         Ok(out)
+    }
+
+    fn list_notes_substring(
+        &self,
+        filter: &NoteFilter,
+        parsed: &ParsedSearch,
+        title_only: bool,
+        sort: SortOrder,
+    ) -> Result<Vec<NoteSummary>, String> {
+        if parsed.clean_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut where_parts: Vec<String> = Vec::new();
+        let mut bound_vals: Vec<String> = Vec::new();
+        append_filter_where(filter, &mut where_parts, &mut bound_vals);
+
+        let haystack = if title_only {
+            SQL_NORM_TITLE.to_string()
+        } else {
+            format!("({SQL_NORM_TITLE} || ' ' || {SQL_NORM_BODY})")
+        };
+
+        for term in &parsed.clean_terms {
+            bound_vals.push(format!("%{term}%"));
+            where_parts.push(format!("{haystack} LIKE ?{}", bound_vals.len()));
+        }
+
+        let order_clause = match sort {
+            SortOrder::Relevance => {
+                let rank_expr = build_title_rank_sql(parsed, &mut bound_vals);
+                format!("{rank_expr} ASC, LENGTH(n.content_text) ASC, n.updated_at DESC")
+            }
+            SortOrder::UpdatedDesc => "n.updated_at DESC".to_string(),
+            SortOrder::UpdatedAsc => "n.updated_at ASC".to_string(),
+            SortOrder::CreatedDesc => "n.created_at DESC".to_string(),
+            SortOrder::TitleAsc => "n.title COLLATE NOCASE ASC".to_string(),
+        };
+
+        let sql = format!(
+            "SELECT n.id, n.notebook_id, nb.name, st.name, n.title,
+                    substr(n.content_text, 1, 180), n.created_at, n.updated_at, n.is_deleted,
+                    (SELECT COUNT(*) FROM attachments a WHERE a.note_id = n.id)
+             FROM notes n
+             JOIN notebooks nb ON nb.id = n.notebook_id
+             LEFT JOIN stacks st ON st.id = nb.stack_id
+             WHERE {}
+             ORDER BY {order_clause}",
+            where_parts.join(" AND ")
+        );
+
+        let mut rows = self.query_note_summaries(&sql, &bound_vals)?;
+        if !title_only {
+            // Refine snippet around first matching term in content_text when matched via body fallback
+            for item in &mut rows {
+                if let Ok(Some(full_text)) = self
+                    .conn
+                    .query_row(
+                        "SELECT content_text FROM notes WHERE id = ?1",
+                        params![item.id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Some(snip) = extract_substring_snippet(&full_text, &parsed.clean_terms) {
+                        item.snippet = snip;
+                    }
+                }
+            }
+        }
+        Ok(rows)
     }
 
     pub fn list_active_note_ids(&self) -> Result<Vec<String>, String> {
@@ -901,56 +1019,395 @@ impl NotesDb {
     }
 }
 
-/// Converts a user search string into a safe FTS5 query (each token quoted as prefix search,
-/// supporting `"exact phrases"` without ever letting punctuation cause an FTS5 syntax error).
-pub fn build_fts_query(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+/// Verifies that the external-content `notes_fts` virtual table is completely in sync
+/// with `notes` (important after `VACUUM` / backup restore, which can renumber implicit `rowid`s),
+/// automatically rebuilding the FTS5 index if needed.
+pub fn ensure_fts_integrity(conn: &Connection) -> Result<(), String> {
+    if conn
+        .execute("INSERT INTO notes_fts(notes_fts) VALUES('integrity-check')", [])
+        .is_err()
+    {
+        conn.execute("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')", [])
+            .map_err(|e| format!("Failed to rebuild FTS5 search index: {e}"))?;
+    }
+    Ok(())
+}
+
+const SQL_NORM_TITLE: &str =
+    "LOWER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(n.title, '''', ''), '’', ''), '‘', ''), 'ʼ', ''), '′', ''))";
+const SQL_NORM_BODY: &str =
+    "LOWER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(n.content_text, '''', ''), '’', ''), '‘', ''), 'ʼ', ''), '′', ''))";
+
+fn append_filter_where(
+    filter: &NoteFilter,
+    where_parts: &mut Vec<String>,
+    bound_vals: &mut Vec<String>,
+) {
+    match filter {
+        NoteFilter::Trash => where_parts.push("n.is_deleted = 1".to_string()),
+        NoteFilter::All | NoteFilter::Recent => where_parts.push("n.is_deleted = 0".to_string()),
+        NoteFilter::Notebook(nb_id) => {
+            where_parts.push("n.is_deleted = 0".to_string());
+            bound_vals.push(nb_id.clone());
+            where_parts.push(format!("n.notebook_id = ?{}", bound_vals.len()));
+        }
+        NoteFilter::Stack(st_id) => {
+            where_parts.push("n.is_deleted = 0".to_string());
+            bound_vals.push(st_id.clone());
+            where_parts.push(format!("nb.stack_id = ?{}", bound_vals.len()));
+        }
+    }
+}
+
+fn build_title_rank_sql(parsed: &ParsedSearch, bound_vals: &mut Vec<String>) -> String {
+    if parsed.clean_query.is_empty() {
+        return "4".to_string();
+    }
+    bound_vals.push(parsed.clean_query.clone());
+    let exact_idx = bound_vals.len();
+
+    bound_vals.push(format!("{}%", parsed.clean_query));
+    let prefix_idx = bound_vals.len();
+
+    bound_vals.push(format!("%{}%", parsed.clean_query));
+    let phrase_idx = bound_vals.len();
+
+    let mut term_checks = Vec::with_capacity(parsed.clean_terms.len());
+    for term in &parsed.clean_terms {
+        bound_vals.push(format!("%{term}%"));
+        term_checks.push(format!("{SQL_NORM_TITLE} LIKE ?{}", bound_vals.len()));
+    }
+
+    let all_terms_cond = if term_checks.is_empty() {
+        "0".to_string()
+    } else {
+        term_checks.join(" AND ")
+    };
+    let any_term_cond = if term_checks.is_empty() {
+        "0".to_string()
+    } else {
+        term_checks.join(" OR ")
+    };
+
+    format!(
+        "CASE
+            WHEN {SQL_NORM_TITLE} = ?{exact_idx} THEN 0
+            WHEN {SQL_NORM_TITLE} LIKE ?{prefix_idx} THEN 1
+            WHEN {SQL_NORM_TITLE} LIKE ?{phrase_idx} THEN 2
+            WHEN ({all_terms_cond}) THEN 3
+            WHEN ({any_term_cond}) THEN 4
+            ELSE 5
+         END"
+    )
+}
+
+fn sort_note_summaries(notes: &mut [NoteSummary], sort: SortOrder) {
+    match sort {
+        SortOrder::UpdatedDesc | SortOrder::Relevance => {
+            notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        }
+        SortOrder::UpdatedAsc => {
+            notes.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        }
+        SortOrder::CreatedDesc => {
+            notes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        }
+        SortOrder::TitleAsc => {
+            notes.sort_by(|a, b| {
+                a.title
+                    .to_lowercase()
+                    .cmp(&b.title.to_lowercase())
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+        }
+    }
+}
+
+fn normalize_for_match(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if is_apostrophe_char(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn extract_substring_snippet(full_text: &str, clean_terms: &[String]) -> Option<String> {
+    if full_text.trim().is_empty() || clean_terms.is_empty() {
         return None;
     }
-    let mut terms = Vec::new();
+    let lower = full_text.to_lowercase();
+    let hit_byte = clean_terms
+        .iter()
+        .filter_map(|t| lower.find(t.as_str()))
+        .min()?;
+
+    // Walk back ~45 chars and forward ~120 chars safely on UTF-8 char boundaries
+    let mut char_indices: Vec<usize> = full_text.char_indices().map(|(i, _)| i).collect();
+    char_indices.push(full_text.len());
+
+    let center_pos = char_indices.partition_point(|&b| b <= hit_byte).saturating_sub(1);
+    let start_pos = center_pos.saturating_sub(45);
+    let end_pos = (center_pos + 110).min(char_indices.len().saturating_sub(1));
+
+    let slice = &full_text[char_indices[start_pos]..char_indices[end_pos]];
+    let mut cleaned = clean_snippet(slice);
+    if start_pos > 0 && !cleaned.starts_with('…') {
+        cleaned = format!("…{cleaned}");
+    }
+    Some(cleaned)
+}
+
+fn is_quote_delim(c: char) -> bool {
+    matches!(c, '"' | '“' | '”')
+}
+
+fn is_apostrophe_char(c: char) -> bool {
+    matches!(c, '\'' | '’' | '‘' | 'ʼ' | '′' | '`')
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedSearch {
+    fts_query: Option<String>,
+    clean_query: String,
+    clean_terms: Vec<String>,
+}
+
+/// Converts a user search string into a safe FTS5 query supporting:
+/// - Prefix matching across title & body (`birthday money` -> `"birthday"* AND "money"*`)
+/// - Straight and curly apostrophes (`Kid's`, `Kid’s`, `don't`, `Mark's`), cross-matching
+///   both tokenized possessives (`"Kid" + "s" *`) and plural/collapsed forms (`"Kids"*`)
+/// - Plural-to-possessive cross-matching (`Kids` -> `("Kids"* OR "Kid" + "s")`)
+/// - Quoted exact phrases (`"birthday money"`, `"Kid's birthday money"`) with live prefix
+///   matching while an opening quote is still unclosed
+/// - Safe stripping of standalone punctuation/dashes (`-`, `/`, `£`, `?`, `+`) so they never
+///   cause FTS5 syntax errors or empty `"-"*` token matches.
+pub fn build_fts_query(raw: &str) -> Option<String> {
+    parse_search_query(raw).fts_query
+}
+
+fn parse_search_query(raw: &str) -> ParsedSearch {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ParsedSearch::default();
+    }
+
+    let mut fts_terms: Vec<String> = Vec::new();
+    let mut clean_terms: Vec<String> = Vec::new();
     let mut chars = trimmed.chars().peekable();
+
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
             chars.next();
             continue;
         }
-        if c == '"' {
+        if is_quote_delim(c) {
             chars.next();
             let mut phrase = String::new();
+            let mut closed = false;
             for ch in chars.by_ref() {
-                if ch == '"' {
+                if is_quote_delim(ch) {
+                    closed = true;
                     break;
                 }
                 phrase.push(ch);
             }
-            let cleaned = phrase.trim().replace('"', "");
-            if !cleaned.is_empty() {
-                terms.push(format!("\"{cleaned}\""));
+            let raw_words = split_alnum_apostrophe_words(&phrase);
+            if raw_words.is_empty() {
+                continue;
+            }
+
+            // Build clean apostrophe-free phrase for ranking & fallback
+            let clean_phrase_words: Vec<String> = raw_words
+                .iter()
+                .map(|w| {
+                    w.chars()
+                        .filter(|ch| ch.is_alphanumeric())
+                        .flat_map(char::to_lowercase)
+                        .collect::<String>()
+                })
+                .filter(|w| !w.is_empty())
+                .collect();
+            if !clean_phrase_words.is_empty() {
+                clean_terms.push(clean_phrase_words.join(" "));
+            }
+
+            if let Some(expr) = build_fts_phrase_expr(&raw_words, !closed) {
+                fts_terms.push(expr);
             }
         } else {
-            let mut word = String::new();
+            let mut chunk = String::new();
             while let Some(&ch) = chars.peek() {
-                if ch.is_whitespace() || ch == '"' {
+                if ch.is_whitespace() || is_quote_delim(ch) {
                     break;
                 }
-                word.push(ch);
+                chunk.push(ch);
                 chars.next();
             }
-            // Strip FTS special characters inside bare token and quote it safely as prefix match
-            let cleaned: String = word
-                .chars()
-                .filter(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '-')
-                .collect();
-            if !cleaned.is_empty() {
-                terms.push(format!("\"{cleaned}\"*"));
+
+            for word in split_alnum_apostrophe_words(&chunk) {
+                let collapsed: String = word.chars().filter(|ch| ch.is_alphanumeric()).collect();
+                if collapsed.is_empty() {
+                    continue;
+                }
+                let lower_collapsed: String = collapsed.chars().flat_map(char::to_lowercase).collect();
+                clean_terms.push(lower_collapsed);
+
+                let parts: Vec<String> = word
+                    .split(is_apostrophe_char)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect();
+
+                if parts.len() > 1 {
+                    // Internal apostrophe (e.g. "Kid's", "Kid’s", "don't"):
+                    // Match BOTH FTS5's split tokens ("Kid" + "s" *) AND collapsed ("Kids"*)
+                    let split_seq = parts
+                        .iter()
+                        .map(|p| format!("\"{p}\""))
+                        .collect::<Vec<_>>()
+                        .join(" + ");
+                    fts_terms.push(format!("({split_seq} * OR \"{collapsed}\"*)"));
+                } else if let Some(stem) = strip_possessive_candidate(&collapsed) {
+                    // Plural/possessive without apostrophe (e.g. "Kids" -> match "Kids"* OR "Kid" + "s")
+                    fts_terms.push(format!("(\"{collapsed}\"* OR \"{stem}\" + \"s\")"));
+                } else {
+                    fts_terms.push(format!("\"{collapsed}\"*"));
+                }
             }
         }
     }
-    if terms.is_empty() {
+
+    let clean_query = clean_terms.join(" ");
+    let fts_query = if fts_terms.is_empty() {
         None
     } else {
-        Some(terms.join(" AND "))
+        Some(fts_terms.join(" AND "))
+    };
+
+    ParsedSearch {
+        fts_query,
+        clean_query,
+        clean_terms,
+    }
+}
+
+/// Splits text on any non-alphanumeric, non-apostrophe character and trims leading/trailing apostrophes.
+fn split_alnum_apostrophe_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() || is_apostrophe_char(ch) {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            let trimmed = cur.trim_matches(is_apostrophe_char);
+            if trimmed.chars().any(char::is_alphanumeric) {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        let trimmed = cur.trim_matches(is_apostrophe_char);
+        if trimmed.chars().any(char::is_alphanumeric) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Returns `Some(stem)` if `word` looks like a plural/possessive ending in `s`/`S` (length >= 3,
+/// not ending in `ss`) so searching `Kids` also matches `Kid's` / `Kid’s`.
+fn strip_possessive_candidate(word: &str) -> Option<String> {
+    if word.chars().count() < 3 {
+        return None;
+    }
+    let lower = word.to_lowercase();
+    if lower.ends_with("ss") || !lower.ends_with('s') {
+        return None;
+    }
+    let mut chars = word.chars();
+    chars.next_back();
+    let stem: String = chars.collect();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem)
+    }
+}
+
+fn build_fts_phrase_expr(raw_words: &[String], prefix_last: bool) -> Option<String> {
+    // Each word can expand into 1 or 2 token sequences (e.g. "Kid's" -> ["Kid", "s"] or ["Kids"])
+    let mut variants: Vec<Vec<String>> = vec![Vec::new()];
+
+    for w in raw_words {
+        let collapsed: String = w.chars().filter(|ch| ch.is_alphanumeric()).collect();
+        if collapsed.is_empty() {
+            continue;
+        }
+        let parts: Vec<String> = w
+            .split(is_apostrophe_char)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        let word_alts: Vec<Vec<String>> = if parts.len() > 1 && variants.len() <= 2 {
+            vec![parts, vec![collapsed]]
+        } else if parts.len() == 1 && variants.len() <= 2 {
+            if let Some(stem) = strip_possessive_candidate(&collapsed) {
+                vec![vec![collapsed], vec![stem, "s".to_string()]]
+            } else {
+                vec![vec![collapsed]]
+            }
+        } else {
+            vec![parts]
+        };
+
+        let mut next_variants = Vec::with_capacity(variants.len() * word_alts.len());
+        for base in &variants {
+            for alt in &word_alts {
+                let mut combined = base.clone();
+                combined.extend(alt.iter().cloned());
+                next_variants.push(combined);
+            }
+        }
+        variants = next_variants;
+    }
+
+    let rendered: Vec<String> = variants
+        .into_iter()
+        .filter(|seq| !seq.is_empty())
+        .map(|seq| {
+            let joined = seq
+                .iter()
+                .map(|tok| format!("\"{tok}\""))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            if prefix_last {
+                format!("{joined} *")
+            } else {
+                joined
+            }
+        })
+        .collect();
+
+    match rendered.len() {
+        0 => None,
+        1 => Some(rendered.into_iter().next().unwrap()),
+        _ => Some(format!("({})", rendered.join(" OR "))),
     }
 }
 
@@ -996,13 +1453,40 @@ pub fn clean_snippet(raw: &str) -> String {
 }
 
 pub fn markdown_to_plain_text(md: &str) -> String {
-    use pulldown_cmark::{Event, Parser};
-    let parser = Parser::new(md);
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+
+    let parser = Parser::new_ext(md, opts);
     let mut out = String::with_capacity(md.len());
     for ev in parser {
         match ev {
             Event::Text(t) | Event::Code(t) => {
                 out.push_str(&t);
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if !dest_url.starts_with("attachment://") && !dest_url.starts_with('#') {
+                    out.push(' ');
+                    out.push_str(&dest_url);
+                    out.push(' ');
+                }
+            }
+            Event::Html(h) | Event::InlineHtml(h) => {
+                // Strip raw HTML tags while keeping any inline text searchable
+                let mut in_tag = false;
+                for ch in h.chars() {
+                    if ch == '<' {
+                        in_tag = true;
+                        out.push(' ');
+                    } else if ch == '>' {
+                        in_tag = false;
+                        out.push(' ');
+                    } else if !in_tag {
+                        out.push(ch);
+                    }
+                }
             }
             Event::SoftBreak | Event::HardBreak => out.push('\n'),
             Event::End(_) => out.push(' '),

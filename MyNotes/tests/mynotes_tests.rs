@@ -335,4 +335,188 @@ fn dropbox_backup_snapshot_and_incremental_blobs() {
         .unwrap();
     assert_eq!(sum2.blobs_copied, 0);
     assert_eq!(sum2.blobs_skipped, 1);
+
+    // Create a second note, permanently delete the first note (creating an implicit rowid gap),
+    // back up via VACUUM INTO, and verify FTS5 search works accurately on the restored snapshot.
+    let note2 = live_db
+        .create_note(&nb.id, "Kid’s birthday money", "£250 for birthdays")
+        .unwrap();
+    live_db.permanently_delete_note(&note.id).unwrap();
+    mynotes::backup::run_backup(&db_path, &blobs_dir, &settings_path, &backup_dir, None).unwrap();
+
+    let restored_after_gap = NotesDb::open(backup_dir.join("mynotes.db")).unwrap();
+    let hits = restored_after_gap
+        .list_notes(&NoteFilter::All, "Kid's 250", SortOrder::Relevance, 50)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, note2.id);
+}
+
+#[test]
+fn search_apostrophes_title_ranking_body_currency_and_substrings() {
+    let db = NotesDb::open_in_memory().unwrap();
+    let nb = db.create_notebook("Finances", Some("My Admin")).unwrap();
+
+    // Target note with curly apostrophe in title, £250 in body, and older updated_at
+    let target_id = db
+        .insert_imported_note(
+            &nb.id,
+            "Kid’s birthday money",
+            "£250 for birthdays",
+            Some("<div>£250 for birthdays</div>"),
+            "£250 for birthdays",
+            None,
+            None,
+            "2022-06-10T17:21:46Z",
+            "2024-02-01T20:29:54Z",
+        )
+        .unwrap();
+
+    // Newer web-clip distractors mentioning "birthday", "money", "kids", and "250" in body
+    let _clip1 = db
+        .insert_imported_note(
+            &nb.id,
+            "Legal ways to avoid Inheritance tax",
+            "Long article mentioning a birthday gift, kids trust money, and a £250 allowance.",
+            None,
+            "Long article mentioning a birthday gift, kids trust money, and a £250 allowance.",
+            None,
+            None,
+            "2024-11-28T09:39:00Z",
+            "2024-11-28T09:39:00Z",
+        )
+        .unwrap();
+
+    let _clip2 = db
+        .insert_imported_note(
+            &nb.id,
+            "Ultimate Adventure Centre, Abbotsham",
+            "Great for kids birthday party bookings; bring pocket money for snacks.",
+            None,
+            "Great for kids birthday party bookings; bring pocket money for snacks.",
+            None,
+            None,
+            "2024-02-01T20:38:56Z",
+            "2024-02-01T20:38:56Z",
+        )
+        .unwrap();
+
+    let kids_tablets = db
+        .create_note(&nb.id, "Kids Tablets", "Samsung PIN: 5972")
+        .unwrap();
+    let kidney = db
+        .create_note(&nb.id, "Kidney", "Renal artery condition. It's serious.")
+        .unwrap();
+    let camp = db
+        .create_note(&nb.id, "Camp Bestival - todo", "Don’t forget tent & pegs")
+        .unwrap();
+    let booking = db
+        .create_note(
+            &nb.id,
+            "Hartlepool Premier Inn booking - ADMR163574",
+            "Details at [Guide](http://mylittlenomads.com/paris-for-kids)",
+        )
+        .unwrap();
+
+    // 1. Searching "birthday money" ranks "Kid’s birthday money" #1 ahead of newer web clips
+    let res = db
+        .list_notes(&NoteFilter::All, "birthday money", SortOrder::Relevance, 50)
+        .unwrap();
+    assert!(!res.is_empty());
+    assert_eq!(res[0].id, target_id);
+    assert!(res[0].snippet.contains("£250"));
+
+    // 2. Quoted phrase ("birthday money") and live unclosed quote ("birthday mon)
+    for q in ["\"birthday money\"", "\"birthday mon", "“birthday money”"] {
+        let r = db
+            .list_notes(&NoteFilter::All, q, SortOrder::Relevance, 50)
+            .unwrap();
+        assert_eq!(r.first().map(|n| n.id.as_str()), Some(target_id.as_str()), "failed query: {q}");
+    }
+
+    // 3. Apostrophe variants: straight "'", curly "’", omitted apostrophe "Kids", and quoted phrases
+    for q in [
+        "Kid's birthday money",
+        "Kid’s birthday money",
+        "Kids birthday money",
+        "\"Kid's birthday money\"",
+        "\"Kids birthday money\"",
+        "Kid's 250",
+        "Kid’s £250",
+        "birthday 250",
+        "birthday £250",
+    ] {
+        let r = db
+            .list_notes(&NoteFilter::All, q, SortOrder::Relevance, 50)
+            .unwrap();
+        assert_eq!(
+            r.first().map(|n| n.id.as_str()),
+            Some(target_id.as_str()),
+            "expected target #1 for query: {q}"
+        );
+    }
+
+    // 4. "Kid's", "Kid’s", and "Kids" all find BOTH "Kid’s birthday money" AND "Kids Tablets",
+    //    without matching unrelated "Kidney"
+    for q in ["Kid's", "Kid’s", "Kids"] {
+        let r = db
+            .list_notes(&NoteFilter::All, q, SortOrder::Relevance, 50)
+            .unwrap();
+        let ids: Vec<&str> = r.iter().map(|n| n.id.as_str()).collect();
+        assert!(ids.contains(&target_id.as_str()), "{q} missed Kid’s birthday money");
+        assert!(ids.contains(&kids_tablets.id.as_str()), "{q} missed Kids Tablets");
+        assert!(!ids.contains(&kidney.id.as_str()), "{q} falsely matched Kidney");
+    }
+
+    // 5. Standalone dash separator (" - ") and contractions ("don't" / "don’t" / "dont")
+    let dash_res = db
+        .list_notes(&NoteFilter::All, "camp bestival - todo", SortOrder::Relevance, 50)
+        .unwrap();
+    assert_eq!(dash_res.len(), 1);
+    assert_eq!(dash_res[0].id, camp.id);
+
+    for q in ["don't", "don’t", "dont"] {
+        let r = db
+            .list_notes(&NoteFilter::All, q, SortOrder::Relevance, 50)
+            .unwrap();
+        assert_eq!(r.len(), 1, "contraction query failed: {q}");
+        assert_eq!(r[0].id, camp.id);
+    }
+
+    // 6. Mid-word alphanumeric suffix in title ("163574" in "ADMR163574") & URL body substring ("littlenomads")
+    let code_res = db
+        .list_notes(&NoteFilter::All, "163574", SortOrder::Relevance, 50)
+        .unwrap();
+    assert_eq!(code_res.len(), 1);
+    assert_eq!(code_res[0].id, booking.id);
+
+    let url_res = db
+        .list_notes(&NoteFilter::All, "littlenomads", SortOrder::Relevance, 50)
+        .unwrap();
+    assert_eq!(url_res.len(), 1);
+    assert_eq!(url_res[0].id, booking.id);
+}
+
+#[test]
+fn enml_named_html_entities_preserved_and_searchable() {
+    let enml = "<en-note>\
+        <div>Salary:&nbsp;&nbsp;&pound;15,093 &ndash; Mark&rsquo;s bonus</div>\
+        <div>Went to a&e after spin bike</div>\
+    </en-note>";
+    let converted = convert_enml(enml, &HashMap::new(), &[]);
+    assert!(
+        converted.plain_text.contains("Salary: £15,093 – Mark’s bonus"),
+        "plain_text dropped HTML entities: {}",
+        converted.plain_text
+    );
+    assert!(
+        converted.markdown.contains("£15,093"),
+        "markdown dropped HTML entities: {}",
+        converted.markdown
+    );
+    assert!(
+        converted.plain_text.contains("Went to a&e"),
+        "lenient unescape dropped bare ampersand node: {}",
+        converted.plain_text
+    );
 }

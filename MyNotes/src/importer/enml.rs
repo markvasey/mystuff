@@ -380,7 +380,7 @@ pub fn convert_enml(
                     buf.clear();
                     continue;
                 }
-                let text = e.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                let text = unescape_xml_or_html(e);
                 let normalized = text.replace('\u{00a0}', " ");
                 html_out.push_str(&escape_html(&normalized));
                 if in_cell {
@@ -593,16 +593,18 @@ fn append_html_start_tag(out: &mut String, tag: &str, e: &quick_xml::events::Byt
             k.as_str(),
             "href" | "src" | "alt" | "title" | "colspan" | "rowspan" | "align"
         ) {
-            if let Ok(v) = attr.unescape_value() {
-                if matches!(k.as_str(), "href" | "src") && !is_safe_url(&v) {
-                    continue;
-                }
-                out.push(' ');
-                out.push_str(&k);
-                out.push_str("=\"");
-                out.push_str(&escape_html(&v));
-                out.push('"');
+            let v = attr
+                .unescape_value_with(resolve_html_entity)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| unescape_lenient(&String::from_utf8_lossy(&attr.value)));
+            if matches!(k.as_str(), "href" | "src") && !is_safe_url(&v) {
+                continue;
             }
+            out.push(' ');
+            out.push_str(&k);
+            out.push_str("=\"");
+            out.push_str(&escape_html(&v));
+            out.push('"');
         }
     }
     out.push('>');
@@ -612,7 +614,11 @@ fn attr_value(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<Strin
     for attr in e.attributes().flatten() {
         let k = String::from_utf8_lossy(attr.key.as_ref());
         if k.eq_ignore_ascii_case(name) {
-            return attr.unescape_value().ok().map(|v| v.into_owned());
+            let val = attr
+                .unescape_value_with(resolve_html_entity)
+                .map(|v| v.into_owned())
+                .unwrap_or_else(|_| unescape_lenient(&String::from_utf8_lossy(&attr.value)));
+            return Some(val);
         }
     }
     None
@@ -745,4 +751,205 @@ pub fn escape_html(s: &str) -> String {
 
 fn escape_md_bracket(s: &str) -> String {
     s.replace('[', "\\[").replace(']', "\\]")
+}
+
+/// Unescapes an XML/ENML text event supporting full XHTML named entities (`&nbsp;`, `&rsquo;`,
+/// `&pound;`, `&ndash;`, etc.), falling back to lenient entity replacement so an unrecognized
+/// or bare `&` never drops the surrounding paragraph text.
+pub fn unescape_xml_or_html(e: &quick_xml::events::BytesText<'_>) -> String {
+    match e.unescape_with(resolve_html_entity) {
+        Ok(cow) => cow.into_owned(),
+        Err(_) => unescape_lenient(&String::from_utf8_lossy(e.as_ref())),
+    }
+}
+
+pub fn resolve_html_entity(entity: &str) -> Option<&'static str> {
+    Some(match entity {
+        // XML predefined entities
+        "lt" => "<",
+        "gt" => ">",
+        "amp" => "&",
+        "apos" => "'",
+        "quot" => "\"",
+        // Common XHTML / Evernote ENML whitespace & punctuation entities
+        "nbsp" | "NonBreakingSpace" => "\u{00a0}",
+        "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}",
+        "thinsp" => "\u{2009}",
+        "shy" => "\u{00ad}",
+        "zwnj" => "\u{200c}",
+        "zwj" => "\u{200d}",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "sbquo" => "‚",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "bdquo" => "„",
+        "ndash" => "–",
+        "mdash" => "—",
+        "hellip" => "…",
+        "bull" => "•",
+        "middot" => "·",
+        "prime" => "′",
+        "Prime" => "″",
+        "lsaquo" => "‹",
+        "rsaquo" => "›",
+        "laquo" => "«",
+        "raquo" => "»",
+        // Currency, legal, math & symbols
+        "pound" => "£",
+        "euro" => "€",
+        "yen" => "¥",
+        "cent" => "¢",
+        "curren" => "¤",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "deg" => "°",
+        "plusmn" => "±",
+        "times" => "×",
+        "divide" => "÷",
+        "minus" => "−",
+        "frac14" => "¼",
+        "frac12" => "½",
+        "frac34" => "¾",
+        "sup1" => "¹",
+        "sup2" => "²",
+        "sup3" => "³",
+        "sect" => "§",
+        "para" => "¶",
+        "dagger" => "†",
+        "Dagger" => "‡",
+        "micro" => "µ",
+        "not" => "¬",
+        "brvbar" => "¦",
+        "ordf" => "ª",
+        "ordm" => "º",
+        "iexcl" => "¡",
+        "iquest" => "¿",
+        "acute" => "´",
+        "cedil" => "¸",
+        "uml" => "¨",
+        "macr" => "¯",
+        "circ" => "ˆ",
+        "tilde" => "˜",
+        "asymp" => "≈",
+        "ne" => "≠",
+        "le" => "≤",
+        "ge" => "≥",
+        "larr" => "←",
+        "uarr" => "↑",
+        "rarr" => "→",
+        "darr" => "↓",
+        "harr" => "↔",
+        // Common Latin-1 accented characters in XHTML 1.0 / ENML2 DTD
+        "Agrave" => "À",
+        "Aacute" => "Á",
+        "Acirc" => "Â",
+        "Atilde" => "Ã",
+        "Auml" => "Ä",
+        "Aring" => "Å",
+        "AElig" => "Æ",
+        "Ccedil" => "Ç",
+        "Egrave" => "È",
+        "Eacute" => "É",
+        "Ecirc" => "Ê",
+        "Euml" => "Ë",
+        "Igrave" => "Ì",
+        "Iacute" => "Í",
+        "Icirc" => "Î",
+        "Iuml" => "Ï",
+        "ETH" => "Ð",
+        "Ntilde" => "Ñ",
+        "Ograve" => "Ò",
+        "Oacute" => "Ó",
+        "Ocirc" => "Ô",
+        "Otilde" => "Õ",
+        "Ouml" => "Ö",
+        "Oslash" => "Ø",
+        "OElig" => "Œ",
+        "Scaron" => "Š",
+        "Ugrave" => "Ù",
+        "Uacute" => "Ú",
+        "Ucirc" => "Û",
+        "Uuml" => "Ü",
+        "Yacute" => "Ý",
+        "Yuml" => "Ÿ",
+        "THORN" => "Þ",
+        "szlig" => "ß",
+        "agrave" => "à",
+        "aacute" => "á",
+        "acirc" => "â",
+        "atilde" => "ã",
+        "auml" => "ä",
+        "aring" => "å",
+        "aelig" => "æ",
+        "ccedil" => "ç",
+        "egrave" => "è",
+        "eacute" => "é",
+        "ecirc" => "ê",
+        "euml" => "ë",
+        "igrave" => "ì",
+        "iacute" => "í",
+        "icirc" => "î",
+        "iuml" => "ï",
+        "eth" => "ð",
+        "ntilde" => "ñ",
+        "ograve" => "ò",
+        "oacute" => "ó",
+        "ocirc" => "ô",
+        "otilde" => "õ",
+        "ouml" => "ö",
+        "oslash" => "ø",
+        "oelig" => "œ",
+        "scaron" => "š",
+        "ugrave" => "ù",
+        "uacute" => "ú",
+        "ucirc" => "û",
+        "uuml" => "ü",
+        "yacute" => "ý",
+        "thorn" => "þ",
+        "yuml" => "ÿ",
+        _ => return None,
+    })
+}
+
+fn unescape_lenient(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let max_end = (i + 16).min(bytes.len());
+            if let Some(rel_semi) = raw[i + 1..max_end].find(';') {
+                let ent = &raw[i + 1..i + 1 + rel_semi];
+                if let Some(rep) = resolve_html_entity(ent) {
+                    out.push_str(rep);
+                    i += rel_semi + 2;
+                    continue;
+                } else if let Some(num) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X"))
+                {
+                    if let Ok(code) = u32::from_str_radix(num, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i += rel_semi + 2;
+                            continue;
+                        }
+                    }
+                } else if let Some(num) = ent.strip_prefix('#') {
+                    if let Ok(code) = num.parse::<u32>() {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i += rel_semi + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }

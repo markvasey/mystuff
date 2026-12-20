@@ -49,7 +49,9 @@ pub struct MyNotesApp {
     selected_filter: NoteFilter,
     search_query: String,
     sort_order: SortOrder,
+    search_sort_order: SortOrder,
     focus_search: bool,
+    reset_notes_scroll: bool,
 
     // Active note editor state
     active_note: Option<NoteDetail>,
@@ -103,7 +105,9 @@ impl MyNotesApp {
             selected_filter: NoteFilter::All,
             search_query: String::new(),
             sort_order: SortOrder::UpdatedDesc,
+            search_sort_order: SortOrder::Relevance,
             focus_search: false,
+            reset_notes_scroll: false,
             active_note: None,
             draft_title: String::new(),
             draft_body: String::new(),
@@ -163,10 +167,15 @@ impl MyNotesApp {
     }
 
     fn refresh_notes_list(&mut self) {
+        let effective_sort = if self.search_query.trim().is_empty() {
+            self.sort_order
+        } else {
+            self.search_sort_order
+        };
         match self.db.list_notes(
             &self.selected_filter,
             &self.search_query,
-            self.sort_order,
+            effective_sort,
             self.settings.recent_limit,
         ) {
             Ok(list) => self.notes = list,
@@ -952,6 +961,7 @@ impl eframe::App for MyNotesApp {
             }
             if let Some(new_filter) = nb_act.filter_changed {
                 self.selected_filter = new_filter;
+                self.reset_notes_scroll = true;
                 self.refresh_notes_list();
                 if let Some(first) = self.notes.first().map(|n| n.id.clone()) {
                     self.load_note_into_editor(&first);
@@ -1014,14 +1024,23 @@ impl eframe::App for MyNotesApp {
                 active_id.as_deref(),
                 &mut self.search_query,
                 &mut self.sort_order,
+                &mut self.search_sort_order,
                 &mut self.focus_search,
+                &mut self.reset_notes_scroll,
             );
             if list_act.collapse_requested {
                 self.settings.show_notes_panel = false;
                 self.save_settings();
             }
             if list_act.search_changed || list_act.sort_changed {
+                self.reset_notes_scroll = true;
                 self.refresh_notes_list();
+                if self.active_note.is_none() {
+                    if let Some(first) = self.notes.first().map(|n| n.id.clone()) {
+                        self.load_note_into_editor(&first);
+                    }
+                }
+                ctx.request_repaint();
             }
             if list_act.create_note_requested {
                 self.create_new_note();

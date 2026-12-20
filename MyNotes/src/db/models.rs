@@ -11,6 +11,7 @@ pub enum NoteFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortOrder {
+    Relevance,
     UpdatedDesc,
     UpdatedAsc,
     CreatedDesc,
@@ -20,6 +21,7 @@ pub enum SortOrder {
 impl SortOrder {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Relevance => "Best Match",
             Self::UpdatedDesc => "Updated (Newest)",
             Self::UpdatedAsc => "Updated (Oldest)",
             Self::CreatedDesc => "Created (Newest)",
@@ -27,7 +29,15 @@ impl SortOrder {
         }
     }
 
-    pub const ALL: [SortOrder; 4] = [
+    pub const BROWSE_ALL: [SortOrder; 4] = [
+        SortOrder::UpdatedDesc,
+        SortOrder::UpdatedAsc,
+        SortOrder::CreatedDesc,
+        SortOrder::TitleAsc,
+    ];
+
+    pub const SEARCH_ALL: [SortOrder; 5] = [
+        SortOrder::Relevance,
         SortOrder::UpdatedDesc,
         SortOrder::UpdatedAsc,
         SortOrder::CreatedDesc,
