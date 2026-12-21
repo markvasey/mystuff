@@ -1,6 +1,7 @@
 secret.txt
 target/
 cameras.xml
+*.log
 *.mp4
 *.MP4
 

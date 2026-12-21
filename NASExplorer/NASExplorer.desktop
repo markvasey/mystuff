@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=NAS Explorer
+GenericName=NAS Browser & Dropbox Backup
+Comment=Fast SMB3 / SFTP / FTP NAS browser and incremental Dropbox backup tool
+Exec=/home/markvasey/Dev/mystuff/NASExplorer/run.sh
+Path=/home/markvasey/Dev/mystuff/NASExplorer
+Icon=/home/markvasey/Dev/mystuff/NASExplorer/assets/icon.svg
+Terminal=false
+Categories=Utility;System;FileTools;
+Keywords=nas;smb;mycloud;seagate;backup;dropbox;
+StartupNotify=true
+StartupWMClass=NASExplorer

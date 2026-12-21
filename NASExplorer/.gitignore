@@ -1,0 +1,8 @@
+# Compiled binary
+/nasexplorer
+*.exe
+
+# Local runtime test/config overrides
+*.local.json
+*.key
+coverage.out

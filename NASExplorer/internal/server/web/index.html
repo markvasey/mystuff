@@ -1,0 +1,1588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NAS Explorer &amp; Backup</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-hover: #263449;
+      --panel-alt: #162032;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-strong: #0284c7;
+      --success: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 22px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand span.sub {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      background: var(--panel);
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+    }
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 18px 22px 40px;
+    }
+    button, select, input, textarea {
+      font: inherit;
+      color: var(--text);
+    }
+    button {
+      cursor: pointer;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 7px 13px;
+      border-radius: 7px;
+      font-weight: 500;
+      transition: background 0.12s, border-color 0.12s;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover:not(:disabled) {
+      background: var(--panel-hover);
+      border-color: #475569;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--accent-strong);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: #0369a1;
+    }
+    button.danger {
+      color: #fca5a5;
+      border-color: #7f1d1d;
+    }
+    button.danger:hover:not(:disabled) {
+      background: #450a0a;
+    }
+    button.sm {
+      padding: 4px 9px;
+      font-size: 12.5px;
+    }
+    input, select, textarea {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--accent);
+    }
+
+    /* Drive cards */
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .section-title {
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .drives-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .drive-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 13px 15px;
+      cursor: pointer;
+      transition: border-color 0.12s, transform 0.08s;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .drive-card:hover {
+      border-color: #64748b;
+    }
+    .drive-card.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    .drive-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .drive-name {
+      font-weight: 700;
+      font-size: 15.5px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .drive-host {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--success); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--danger); }
+
+    .usage-bar {
+      height: 6px;
+      background: #0b1220;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .usage-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+    }
+    .drive-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 9px 16px;
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 14.5px;
+    }
+    .tab-btn:hover {
+      background: transparent;
+      color: var(--text);
+    }
+    .tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    /* Browser toolbar & table */
+    .panel-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .toolbar-left, .toolbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .breadcrumbs {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 7px;
+      font-size: 13px;
+    }
+    .crumb {
+      color: var(--accent);
+      cursor: pointer;
+      font-weight: 500;
+    }
+    .crumb:hover { text-decoration: underline; }
+    .crumb-sep { color: var(--muted); }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 14px;
+      border-bottom: 1px solid rgba(51, 65, 85, 0.55);
+    }
+    th {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      background: rgba(15, 23, 42, 0.35);
+    }
+    tr.entry-row:hover {
+      background: var(--panel-hover);
+    }
+    .entry-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      font-weight: 500;
+      color: var(--text);
+      text-decoration: none;
+    }
+    .entry-link.dir {
+      color: #7dd3fc;
+      font-weight: 600;
+    }
+    .entry-link:hover { text-decoration: underline; }
+    .empty-msg {
+      padding: 34px 18px;
+      text-align: center;
+      color: var(--muted);
+    }
+    .drop-active {
+      outline: 2px dashed var(--accent);
+      outline-offset: -4px;
+    }
+
+    /* Backup jobs & live progress */
+    .progress-banner {
+      background: #0c2438;
+      border: 1px solid #0284c7;
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      margin-bottom: 16px;
+    }
+    .progress-bar-outer {
+      height: 10px;
+      background: #0b1220;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 9px 0;
+    }
+    .progress-bar-inner {
+      height: 100%;
+      background: linear-gradient(90deg, #0284c7, #22c55e);
+      transition: width 0.2s;
+    }
+    .jobs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(410px, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+    .job-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .job-route {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 9px 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.2px;
+      word-break: break-all;
+    }
+    .job-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: auto;
+    }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.75);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 18px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      width: 100%;
+      max-width: 600px;
+      max-height: 90vh;
+      overflow-y: auto;
+      padding: 18px 20px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+    }
+    .modal.wide { max-width: 780px; }
+    .modal h3 {
+      margin: 0 0 14px;
+      font-size: 17px;
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 11px;
+    }
+    .form-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .form-field.full { grid-column: 1 / -1; }
+    .form-field label {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .modal-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 16px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      gap: 8px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #0f172a;
+      border: 1px solid var(--accent);
+      padding: 10px 15px;
+      border-radius: 8px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.45);
+      display: none;
+      z-index: 200;
+      max-width: 420px;
+    }
+    .toast.err { border-color: var(--danger); color: #fecaca; }
+    .dir-picker-list {
+      max-height: 240px;
+      overflow-y: auto;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      margin-top: 8px;
+    }
+    .dir-picker-item {
+      padding: 7px 11px;
+      cursor: pointer;
+      border-bottom: 1px solid rgba(51,65,85,0.4);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dir-picker-item:hover { background: var(--panel-hover); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>🗄️ NAS Explorer</span>
+      <span class="sub">Fast SMB3 / SFTP Browser &amp; Read-Only Dropbox Backup</span>
+    </div>
+    <div style="display:flex; gap:8px;">
+      <button onclick="refreshDriveStatuses()">🔄 Refresh Drives</button>
+      <button onclick="openDriveModal(null)">➕ Add Drive</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <!-- Drives Bar -->
+    <div class="section-head">
+      <div class="section-title">Network Drives on LAN</div>
+      <div id="statusSummary" style="font-size:12px; color:var(--muted);">Checking drives...</div>
+    </div>
+    <div id="drivesGrid" class="drives-grid"></div>
+
+    <!-- Active Backup Banner (always visible across tabs when running) -->
+    <div id="progressBanner" class="progress-banner" style="display:none;"></div>
+
+    <!-- Navigation Tabs -->
+    <div class="tabs">
+      <button id="tabBrowserBtn" class="tab-btn active" onclick="switchTab('browser')">📂 Browse NAS Files</button>
+      <button id="tabBackupBtn" class="tab-btn" onclick="switchTab('backup')">🛡️ Predefined Backups (Dropbox)</button>
+    </div>
+
+    <!-- TAB 1: FILE BROWSER -->
+    <div id="tabBrowser">
+      <div id="browserPanel" class="panel-box">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <label style="font-size:12px; color:var(--muted); font-weight:600;">Share:</label>
+            <select id="shareSelect" onchange="onShareChange()" style="min-width:130px;"></select>
+            <button class="sm" onclick="goUpDir()" title="Parent folder">⬆️ Up</button>
+            <div id="breadcrumbs" class="breadcrumbs"></div>
+          </div>
+          <div class="toolbar-right">
+            <input id="filterInput" type="text" placeholder="Filter folder..." oninput="renderEntriesTable()" style="width:165px;" />
+            <button class="sm" onclick="reloadCurrentDir()">🔄</button>
+            <button class="sm" onclick="promptNewFolder()">📁+ New Folder</button>
+            <button class="sm primary" onclick="document.getElementById('uploadInput').click()">⬆️ Upload Files</button>
+            <input id="uploadInput" type="file" multiple style="display:none" onchange="uploadFiles(this.files)" />
+            <button class="sm" onclick="createBackupToCurrentFolder()" title="Create a backup job targeting this NAS folder">🛡️ Backup Here...</button>
+          </div>
+        </div>
+        <div id="browserNotice" style="display:none; padding:12px 16px; background:#3b1818; color:#fecaca; border-bottom:1px solid #7f1d1d;"></div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th style="width:120px;">Size</th>
+                <th style="width:185px;">Modified</th>
+                <th style="width:160px; text-align:right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="entriesBody">
+              <tr><td colspan="4" class="empty-msg">Select a drive above to browse its shares.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 2: BACKUPS -->
+    <div id="tabBackup" style="display:none;">
+      <div class="section-head">
+        <div class="section-title">Backup Profiles (Local Source is Read-Only)</div>
+        <button class="primary" onclick="openJobModal(null)">➕ New Backup Profile</button>
+      </div>
+      <div id="jobsGrid" class="jobs-grid"></div>
+
+      <div class="section-head" style="margin-top:24px;">
+        <div class="section-title">Recent Backup History</div>
+      </div>
+      <div class="panel-box">
+        <table>
+          <thead>
+            <tr>
+              <th>Finished</th>
+              <th>Profile</th>
+              <th>Target Drive</th>
+              <th>Status</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody id="historyBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- DRIVE SETTINGS MODAL -->
+  <div id="driveModal" class="modal-backdrop">
+    <div class="modal">
+      <h3 id="driveModalTitle">Drive Settings &amp; Credentials</h3>
+      <div class="form-grid">
+        <input type="hidden" id="dmId" />
+        <div class="form-field">
+          <label>Display Name</label>
+          <input type="text" id="dmName" placeholder="e.g. WD My Cloud" />
+        </div>
+        <div class="form-field">
+          <label>Protocol</label>
+          <select id="dmProtocol" onchange="onProtocolSelectChange()">
+            <option value="smb">SMB 2 / 3 (WD My Cloud, Windows shares)</option>
+            <option value="smb1">SMB v1 Legacy (Seagate Central — SMB login &amp; disk space)</option>
+            <option value="sftp">SFTP / SSH (SSH file transfer)</option>
+            <option value="ftp">FTP (Guest / legacy FTP)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>Host / IP Address</label>
+          <input type="text" id="dmHost" placeholder="192.168.1.222 or wdmycloud.local" />
+        </div>
+        <div class="form-field">
+          <label>Port</label>
+          <input type="number" id="dmPort" placeholder="445" />
+        </div>
+        <div class="form-field">
+          <label>Username (blank = guest)</label>
+          <input type="text" id="dmUser" autocomplete="off" placeholder="NAS write username" />
+        </div>
+        <div class="form-field">
+          <label id="dmPwdLabel">Password (encrypted locally)</label>
+          <input type="password" id="dmPwd" autocomplete="new-password" placeholder="Leave blank to keep saved password" />
+        </div>
+        <div class="form-field">
+          <label>Default Share / Root Folder</label>
+          <div style="display:flex; gap:6px;">
+            <input type="text" id="dmShare" placeholder="Public" style="flex:1;" />
+            <select id="dmDiscoveredShares" style="display:none; max-width:140px;" onchange="if(this.value) document.getElementById('dmShare').value=this.value"></select>
+          </div>
+        </div>
+        <div class="form-field">
+          <label>Workgroup / Domain (optional, SMB only)</label>
+          <input type="text" id="dmDomain" placeholder="WORKGROUP (optional)" />
+        </div>
+        <div class="form-field full">
+          <label>Notes</label>
+          <input type="text" id="dmNotes" placeholder="Optional note" />
+        </div>
+        <div class="form-field full" style="flex-direction:row; align-items:center; gap:8px;">
+          <input type="checkbox" id="dmClearPwd" />
+          <label for="dmClearPwd" style="margin:0; cursor:pointer;">Clear stored password (revert to guest / anonymous)</label>
+        </div>
+      </div>
+      <div id="dmTestOutput" style="margin-top:12px; font-size:12.5px; display:none; padding:9px 11px; border-radius:7px; background:#0b1220; border:1px solid var(--border);"></div>
+      <div class="modal-footer">
+        <div style="display:flex; gap:8px;">
+          <button onclick="testDriveInModal()">🔌 Test &amp; Load Shares</button>
+          <button id="dmDeleteBtn" class="danger" onclick="deleteDriveFromModal()">Delete</button>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button onclick="closeModal('driveModal')">Cancel</button>
+          <button class="primary" onclick="saveDriveFromModal()">Save Drive</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BACKUP JOB MODAL -->
+  <div id="jobModal" class="modal-backdrop">
+    <div class="modal">
+      <h3 id="jobModalTitle">Backup Profile</h3>
+      <div class="form-grid">
+        <input type="hidden" id="jmId" />
+        <div class="form-field full">
+          <label>Profile Name</label>
+          <input type="text" id="jmName" placeholder="e.g. Dropbox — Finances" />
+        </div>
+        <div class="form-field full">
+          <label>Local Source Folder (Read-Only)</label>
+          <div style="display:flex; gap:6px;">
+            <input type="text" id="jmSource" placeholder="/home/markvasey/Dropbox" style="flex:1;" />
+            <button onclick="toggleLocalPicker()">📂 Browse Local...</button>
+          </div>
+          <div id="localPickerBox" style="display:none; margin-top:6px;">
+            <div style="display:flex; gap:6px; align-items:center; font-size:12px; color:var(--muted);">
+              <button class="sm" onclick="browseLocalDir(localPickerParent)">⬆️ Parent</button>
+              <button class="sm" onclick="browseLocalDir(localPickerHome + '/Dropbox')">📦 ~/Dropbox</button>
+              <span id="localPickerCur" style="font-family:monospace;"></span>
+              <button class="sm primary" style="margin-left:auto;" onclick="selectLocalPickerCurrent()">Use This Folder</button>
+            </div>
+            <div id="localPickerList" class="dir-picker-list"></div>
+          </div>
+        </div>
+        <div class="form-field">
+          <label>Target NAS Drive</label>
+          <select id="jmDrive"></select>
+        </div>
+        <div class="form-field">
+          <label>Target Share</label>
+          <input type="text" id="jmShare" placeholder="Public" />
+        </div>
+        <div class="form-field full">
+          <label>Destination Path inside Share</label>
+          <input type="text" id="jmDest" placeholder="Backups/Dropbox" />
+        </div>
+        <div class="form-field full">
+          <label>Exclude Patterns (comma-separated)</label>
+          <input type="text" id="jmExcludes" placeholder=".dropbox, .dropbox.cache, *.tmp, .DS_Store" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div>
+          <button id="jmDeleteBtn" class="danger" onclick="deleteJobFromModal()">Delete Profile</button>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button onclick="closeModal('jobModal')">Cancel</button>
+          <button class="primary" onclick="saveJobFromModal()">Save Profile</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- DRY-RUN PREVIEW MODAL -->
+  <div id="previewModal" class="modal-backdrop">
+    <div class="modal wide">
+      <h3 id="pmTitle">Backup Preview (Dry Run)</h3>
+      <div id="pmBody"></div>
+      <div class="modal-footer">
+        <span style="font-size:12px; color:var(--muted);">Source files are strictly read-only; existing unchanged NAS files are skipped.</span>
+        <div style="display:flex; gap:8px;">
+          <button onclick="closeModal('previewModal')">Close</button>
+          <button id="pmRunBtn" class="primary">▶️ Run Backup Now</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let drives = [];
+    let driveStatuses = {};
+    let activeDriveId = null;
+    let activeShare = "";
+    let activePath = "";
+    let currentEntries = [];
+    let sharesByDrive = {};
+
+    let jobs = [];
+    let historyRecords = [];
+    let pollTimer = null;
+
+    let localPickerCurrent = "";
+    let localPickerParent = "";
+    let localPickerHome = "/home/markvasey";
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.className = isErr ? "toast err" : "toast";
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 4200);
+    }
+
+    function fmtBytes(bytes) {
+      if (bytes === null || bytes === undefined || isNaN(bytes)) return "—";
+      const b = Number(bytes);
+      if (b < 1024) return b + " B";
+      const units = ["KB", "MB", "GB", "TB"];
+      let u = -1, v = b;
+      do { v /= 1024; u++; } while (v >= 1024 && u < units.length - 1);
+      return v.toFixed(v >= 100 ? 0 : 1) + " " + units[u];
+    }
+
+    function fmtDate(iso) {
+      if (!iso) return "—";
+      const d = new Date(iso);
+      if (isNaN(d.getTime()) || d.getFullYear() < 1980) return "—";
+      return d.toLocaleString();
+    }
+
+    function esc(s) {
+      const div = document.createElement("div");
+      div.textContent = s ?? "";
+      return div.innerHTML;
+    }
+
+    function switchTab(tab) {
+      document.getElementById("tabBrowser").style.display = tab === "browser" ? "" : "none";
+      document.getElementById("tabBackup").style.display = tab === "backup" ? "" : "none";
+      document.getElementById("tabBrowserBtn").classList.toggle("active", tab === "browser");
+      document.getElementById("tabBackupBtn").classList.toggle("active", tab === "backup");
+      if (tab === "backup") loadJobs();
+    }
+
+    async function init() {
+      setupDragAndDrop();
+      await loadDrives();
+      refreshDriveStatuses();
+      await loadJobs();
+      if (drives.length > 0) {
+        selectDrive(drives[0].id);
+      }
+    }
+
+    async function loadDrives() {
+      const data = await api("/api/drives");
+      drives = data.drives || [];
+      renderDrives();
+    }
+
+    async function refreshDriveStatuses() {
+      document.getElementById("statusSummary").textContent = "Probing drives on LAN...";
+      try {
+        const data = await api("/api/drives/status");
+        let onlineCount = 0;
+        for (const st of (data.statuses || [])) {
+          driveStatuses[st.driveId] = st;
+          if (st.online) onlineCount++;
+          if (st.shares && st.shares.length > 0) {
+            sharesByDrive[st.driveId] = st.shares;
+          }
+        }
+        document.getElementById("statusSummary").textContent =
+          `${onlineCount} of ${drives.length} drives connected`;
+        renderDrives();
+        if (activeDriveId && sharesByDrive[activeDriveId]) {
+          populateShareDropdown(sharesByDrive[activeDriveId], activeShare);
+        }
+      } catch (e) {
+        document.getElementById("statusSummary").textContent = "Status check failed";
+      }
+    }
+
+    function renderDrives() {
+      const grid = document.getElementById("drivesGrid");
+      if (!drives.length) {
+        grid.innerHTML = `<div class="empty-msg">No drives configured yet. Click "Add Drive".</div>`;
+        return;
+      }
+      grid.innerHTML = drives.map(d => {
+        const st = driveStatuses[d.id];
+        let dotClass = "";
+        let statusLabel = "Checking...";
+        if (st) {
+          if (st.online) {
+            dotClass = "ok";
+            statusLabel = `Online · ${st.latencyMs}ms`;
+          } else if (st.authError || (d.protocol === "sftp" && !d.username)) {
+            dotClass = "warn";
+            statusLabel = d.protocol === "sftp" && !d.username ? "Set Login" : "Auth Needed";
+          } else {
+            dotClass = "err";
+            statusLabel = "Offline / Error";
+          }
+        }
+        const authText = d.username
+          ? `🔑 ${esc(d.username)}${d.hasPassword ? "" : " (no pwd)"}`
+          : "🔓 Guest";
+
+        let usageHTML = "";
+        if (st && st.usage && st.usage.totalBytes > 0) {
+          const pct = Math.min(100, Math.round((st.usage.usedBytes / st.usage.totalBytes) * 100));
+          usageHTML = `
+            <div class="usage-bar"><div class="usage-fill" style="width:${pct}%"></div></div>
+            <div class="drive-meta">
+              <span>${fmtBytes(st.usage.freeBytes)} free of ${fmtBytes(st.usage.totalBytes)}</span>
+              <span>${pct}% used</span>
+            </div>`;
+        } else if (st && st.error) {
+          usageHTML = `<div style="font-size:11.5px; color:#fca5a5; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${esc(st.error)}">${esc(st.error)}</div>`;
+        }
+
+        const isActive = d.id === activeDriveId ? "active" : "";
+        return `
+          <div class="drive-card ${isActive}" onclick="selectDrive('${esc(d.id)}')">
+            <div class="drive-top">
+              <div>
+                <div class="drive-name">
+                  <span>🖴 ${esc(d.name)}</span>
+                  <span class="badge" style="text-transform:uppercase;">${esc(d.protocol)}</span>
+                </div>
+                <div class="drive-host">${esc(d.host)}:${d.port} · Share: <b>${esc(d.defaultShare || "/")}</b></div>
+              </div>
+              <span class="badge"><span class="dot ${dotClass}"></span>${esc(statusLabel)}</span>
+            </div>
+            ${usageHTML}
+            <div class="drive-meta" style="margin-top:2px;">
+              <span>${authText}</span>
+              <button class="sm" onclick="event.stopPropagation(); openDriveModal('${esc(d.id)}')">⚙️ Credentials / Edit</button>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    async function selectDrive(driveId) {
+      const drv = drives.find(d => d.id === driveId);
+      if (!drv) return;
+      activeDriveId = drv.id;
+      activeShare = drv.defaultShare || "";
+      activePath = "";
+      renderDrives();
+      switchTab("browser");
+      await browseTo(activeDriveId, activeShare, "", true);
+    }
+
+    function populateShareDropdown(shares, selected) {
+      const sel = document.getElementById("shareSelect");
+      const names = new Set();
+      const opts = [];
+      if (selected) {
+        names.add(selected);
+        opts.push({ name: selected });
+      }
+      for (const s of (shares || [])) {
+        if (!names.has(s.name)) {
+          names.add(s.name);
+          opts.push(s);
+        }
+      }
+      sel.innerHTML = opts.map(o =>
+        `<option value="${esc(o.name)}" ${o.name === selected ? "selected" : ""}>${esc(o.name)}</option>`
+      ).join("");
+    }
+
+    async function onShareChange() {
+      activeShare = document.getElementById("shareSelect").value;
+      activePath = "";
+      await browseTo(activeDriveId, activeShare, "", false);
+    }
+
+    async function browseTo(driveId, share, relPath, includeShares = false) {
+      if (!driveId) return;
+      const notice = document.getElementById("browserNotice");
+      notice.style.display = "none";
+      const tbody = document.getElementById("entriesBody");
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-msg">Loading folder...</td></tr>`;
+
+      try {
+        const qs = new URLSearchParams({
+          driveId,
+          share: share || "",
+          path: relPath || "",
+          includeShares: includeShares ? "1" : "0"
+        });
+        const data = await api("/api/browse?" + qs.toString());
+        activeDriveId = data.driveId;
+        activeShare = data.share;
+        activePath = data.path || "";
+        currentEntries = data.entries || [];
+
+        if (data.shares && data.shares.length > 0) {
+          sharesByDrive[driveId] = data.shares;
+        }
+        populateShareDropdown(sharesByDrive[driveId] || [], activeShare);
+        if (data.usage) {
+          driveStatuses[driveId] = Object.assign(driveStatuses[driveId] || { driveId, online: true, latencyMs: 1 }, {
+            online: true,
+            error: "",
+            usage: data.usage
+          });
+          renderDrives();
+        }
+        renderBreadcrumbs();
+        renderEntriesTable();
+      } catch (e) {
+        renderBreadcrumbs();
+        notice.style.display = "block";
+        notice.innerHTML = `<b>Could not open ${esc(share || "/")} on this drive:</b> ${esc(e.message)}
+          <div style="margin-top:6px;">
+            <button class="sm" onclick="openDriveModal('${esc(driveId)}')">⚙️ Set Username / Password or Protocol</button>
+          </div>`;
+        tbody.innerHTML = `<tr><td colspan="4" class="empty-msg">Unable to list directory. Configure credentials or select another share.</td></tr>`;
+      }
+    }
+
+    function reloadCurrentDir() {
+      browseTo(activeDriveId, activeShare, activePath, false);
+    }
+
+    function goUpDir() {
+      if (!activePath) return;
+      const idx = activePath.lastIndexOf("/");
+      const parent = idx === -1 ? "" : activePath.slice(0, idx);
+      browseTo(activeDriveId, activeShare, parent, false);
+    }
+
+    function renderBreadcrumbs() {
+      const bc = document.getElementById("breadcrumbs");
+      const parts = activePath ? activePath.split("/") : [];
+      let html = `<span class="crumb" onclick="browseTo('${esc(activeDriveId)}','${esc(activeShare)}','',false)">🖴 ${esc(activeShare || "/")}</span>`;
+      let acc = "";
+      for (const p of parts) {
+        acc = acc ? acc + "/" + p : p;
+        html += `<span class="crumb-sep">/</span><span class="crumb" onclick="browseTo('${esc(activeDriveId)}','${esc(activeShare)}','${esc(acc)}',false)">${esc(p)}</span>`;
+      }
+      bc.innerHTML = html;
+    }
+
+    function renderEntriesTable() {
+      const tbody = document.getElementById("entriesBody");
+      const q = (document.getElementById("filterInput").value || "").trim().toLowerCase();
+      const filtered = q
+        ? currentEntries.filter(e => e.name.toLowerCase().includes(q))
+        : currentEntries;
+
+      if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="4" class="empty-msg">${q ? "No matching items in this folder." : "This folder is empty. Drop files here or click Upload Files."}</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map((e, idx) => {
+        const icon = e.isDir ? "📁" : "📄";
+        const sizeTxt = e.isDir ? "Folder" : fmtBytes(e.size);
+        const dlUrl = `/api/browse/download?driveId=${encodeURIComponent(activeDriveId)}&share=${encodeURIComponent(activeShare)}&path=${encodeURIComponent(e.path)}`;
+        return `
+          <tr class="entry-row">
+            <td>
+              ${e.isDir
+                ? `<span class="entry-link dir" data-idx="${idx}" onclick="openEntryByIdx(${idx})">${icon} ${esc(e.name)}</span>`
+                : `<a class="entry-link" href="${dlUrl}">${icon} ${esc(e.name)}</a>`
+              }
+            </td>
+            <td style="color:var(--muted);">${sizeTxt}</td>
+            <td style="color:var(--muted);">${fmtDate(e.modTime)}</td>
+            <td style="text-align:right; white-space:nowrap;">
+              ${!e.isDir ? `<a href="${dlUrl}" style="text-decoration:none;"><button class="sm" title="Download">⬇️</button></a>` : ""}
+              <button class="sm" title="Rename" onclick="renameEntryByIdx(${idx})">✏️</button>
+              <button class="sm danger" title="Delete" onclick="deleteEntryByIdx(${idx})">🗑️</button>
+            </td>
+          </tr>`;
+      }).join("");
+
+      // store filtered reference for safe index click handlers
+      tbody._filtered = filtered;
+    }
+
+    function getFilteredEntry(idx) {
+      const list = document.getElementById("entriesBody")._filtered || [];
+      return list[idx];
+    }
+
+    function openEntryByIdx(idx) {
+      const e = getFilteredEntry(idx);
+      if (e && e.isDir) {
+        document.getElementById("filterInput").value = "";
+        browseTo(activeDriveId, activeShare, e.path, false);
+      }
+    }
+
+    async function promptNewFolder() {
+      if (!activeDriveId) return;
+      const name = prompt("New folder name:");
+      if (!name || !name.trim()) return;
+      const target = activePath ? activePath + "/" + name.trim() : name.trim();
+      try {
+        await api("/api/browse/mkdir", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ driveId: activeDriveId, share: activeShare, path: target })
+        });
+        showToast(`Created folder "${name.trim()}"`);
+        reloadCurrentDir();
+      } catch (e) {
+        showToast("Create folder failed: " + e.message, true);
+      }
+    }
+
+    async function renameEntryByIdx(idx) {
+      const e = getFilteredEntry(idx);
+      if (!e) return;
+      const newName = prompt(`Rename "${e.name}" to:`, e.name);
+      if (!newName || !newName.trim() || newName.trim() === e.name) return;
+      const parent = activePath ? activePath + "/" : "";
+      try {
+        await api("/api/browse/rename", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            driveId: activeDriveId,
+            share: activeShare,
+            oldPath: e.path,
+            newPath: parent + newName.trim()
+          })
+        });
+        showToast(`Renamed to "${newName.trim()}"`);
+        reloadCurrentDir();
+      } catch (err) {
+        showToast("Rename failed: " + err.message, true);
+      }
+    }
+
+    async function deleteEntryByIdx(idx) {
+      const e = getFilteredEntry(idx);
+      if (!e) return;
+      const msg = e.isDir
+        ? `Delete folder "${e.name}" and ALL its contents on ${activeDriveId}?`
+        : `Delete file "${e.name}" on ${activeDriveId}?`;
+      if (!confirm(msg)) return;
+      try {
+        await api("/api/browse/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            driveId: activeDriveId,
+            share: activeShare,
+            path: e.path,
+            recursive: e.isDir
+          })
+        });
+        showToast(`Deleted "${e.name}"`);
+        reloadCurrentDir();
+      } catch (err) {
+        showToast("Delete failed: " + err.message, true);
+      }
+    }
+
+    async function uploadFiles(fileList) {
+      if (!activeDriveId || !fileList || !fileList.length) return;
+      const fd = new FormData();
+      for (const f of fileList) {
+        fd.append("files", f, f.name);
+      }
+      showToast(`Uploading ${fileList.length} file(s)...`);
+      try {
+        const qs = new URLSearchParams({
+          driveId: activeDriveId,
+          share: activeShare,
+          dir: activePath
+        });
+        const res = await api("/api/browse/upload?" + qs.toString(), {
+          method: "POST",
+          body: fd
+        });
+        showToast(`Uploaded ${(res.uploaded || []).length} file(s) (${fmtBytes(res.totalBytes)})`);
+        document.getElementById("uploadInput").value = "";
+        reloadCurrentDir();
+      } catch (err) {
+        showToast("Upload failed: " + err.message, true);
+      }
+    }
+
+    function setupDragAndDrop() {
+      const panel = document.getElementById("browserPanel");
+      panel.addEventListener("dragover", e => {
+        e.preventDefault();
+        panel.classList.add("drop-active");
+      });
+      panel.addEventListener("dragleave", () => panel.classList.remove("drop-active"));
+      panel.addEventListener("drop", e => {
+        e.preventDefault();
+        panel.classList.remove("drop-active");
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          uploadFiles(e.dataTransfer.files);
+        }
+      });
+    }
+
+    function createBackupToCurrentFolder() {
+      if (!activeDriveId) return;
+      openJobModal({
+        id: "",
+        name: `Dropbox → ${activeDriveId} (${activePath || activeShare})`,
+        sourceDir: "/home/markvasey/Dropbox",
+        driveId: activeDriveId,
+        share: activeShare,
+        destDir: activePath || "Backups/Dropbox",
+        excludes: [".dropbox", ".dropbox.cache", "*.tmp", ".DS_Store"]
+      });
+    }
+
+    /* DRIVE MODAL */
+    function onProtocolSelectChange() {
+      const p = document.getElementById("dmProtocol").value;
+      const portEl = document.getElementById("dmPort");
+      if ((p === "smb" || p === "smb1") && (!portEl.value || portEl.value === "22" || portEl.value === "21")) portEl.value = "445";
+      if (p === "sftp" && (!portEl.value || portEl.value === "445" || portEl.value === "21")) portEl.value = "22";
+      if (p === "ftp" && (!portEl.value || portEl.value === "445" || portEl.value === "22")) portEl.value = "21";
+    }
+
+    function openDriveModal(driveId) {
+      const d = driveId ? drives.find(x => x.id === driveId) : null;
+      document.getElementById("driveModalTitle").textContent = d ? `Configure ${d.name}` : "Add Network Drive";
+      document.getElementById("dmId").value = d ? d.id : "";
+      document.getElementById("dmName").value = d ? d.name : "";
+      document.getElementById("dmProtocol").value = d ? d.protocol : "smb";
+      document.getElementById("dmHost").value = d ? d.host : "";
+      document.getElementById("dmPort").value = d ? d.port : 445;
+      document.getElementById("dmUser").value = d ? (d.username || "") : "";
+      document.getElementById("dmPwd").value = "";
+      document.getElementById("dmPwdLabel").textContent = (d && d.hasPassword)
+        ? "Password (saved & encrypted — leave blank to keep)"
+        : "Password (encrypted locally)";
+      document.getElementById("dmShare").value = d ? (d.defaultShare || "Public") : "Public";
+      document.getElementById("dmDomain").value = d ? (d.domain || "") : "";
+      document.getElementById("dmNotes").value = d ? (d.notes || "") : "";
+      document.getElementById("dmClearPwd").checked = false;
+      document.getElementById("dmDeleteBtn").style.display = d ? "" : "none";
+      document.getElementById("dmTestOutput").style.display = "none";
+      document.getElementById("dmDiscoveredShares").style.display = "none";
+      document.getElementById("driveModal").classList.add("open");
+    }
+
+    function collectDriveModalPayload() {
+      return {
+        id: document.getElementById("dmId").value,
+        name: document.getElementById("dmName").value,
+        protocol: document.getElementById("dmProtocol").value,
+        host: document.getElementById("dmHost").value,
+        port: Number(document.getElementById("dmPort").value) || 0,
+        username: document.getElementById("dmUser").value,
+        password: document.getElementById("dmPwd").value,
+        clearPassword: document.getElementById("dmClearPwd").checked,
+        defaultShare: document.getElementById("dmShare").value,
+        domain: document.getElementById("dmDomain").value,
+        notes: document.getElementById("dmNotes").value
+      };
+    }
+
+    async function testDriveInModal() {
+      const out = document.getElementById("dmTestOutput");
+      out.style.display = "block";
+      out.style.color = "var(--muted)";
+      out.textContent = "Testing connection...";
+      try {
+        const st = await api("/api/drives/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(collectDriveModalPayload())
+        });
+        if (st.online) {
+          out.style.color = "#86efac";
+          const shareNames = (st.shares || []).map(s => s.name);
+          out.textContent = `Connected in ${st.latencyMs}ms!` +
+            (shareNames.length ? ` Shares found: ${shareNames.join(", ")}` : "") +
+            (st.usage ? ` · Free space: ${fmtBytes(st.usage.freeBytes)}` : "");
+          if (shareNames.length) {
+            const sel = document.getElementById("dmDiscoveredShares");
+            sel.style.display = "";
+            sel.innerHTML = `<option value="">Pick share...</option>` +
+              shareNames.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+          }
+        } else {
+          out.style.color = "#fca5a5";
+          out.textContent = "Connection failed: " + (st.error || "unreachable");
+        }
+      } catch (e) {
+        out.style.color = "#fca5a5";
+        out.textContent = "Error: " + e.message;
+      }
+    }
+
+    async function saveDriveFromModal() {
+      try {
+        const res = await api("/api/drives", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(collectDriveModalPayload())
+        });
+        closeModal("driveModal");
+        showToast(`Saved drive "${res.drive.name}"`);
+        await loadDrives();
+        refreshDriveStatuses();
+        if (activeDriveId === res.drive.id) {
+          selectDrive(res.drive.id);
+        }
+      } catch (e) {
+        showToast("Save failed: " + e.message, true);
+      }
+    }
+
+    async function deleteDriveFromModal() {
+      const id = document.getElementById("dmId").value;
+      if (!id || !confirm("Remove this drive from NAS Explorer? (No files on the drive will be touched.)")) return;
+      try {
+        await api("/api/drives/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id })
+        });
+        closeModal("driveModal");
+        await loadDrives();
+        if (activeDriveId === id) {
+          activeDriveId = drives[0] ? drives[0].id : null;
+          if (activeDriveId) selectDrive(activeDriveId);
+        }
+      } catch (e) {
+        showToast("Delete failed: " + e.message, true);
+      }
+    }
+
+    /* BACKUP JOBS & PROGRESS */
+    async function loadJobs() {
+      const data = await api("/api/jobs");
+      jobs = data.jobs || [];
+      historyRecords = data.history || [];
+      renderJobs();
+      renderHistory();
+      updateProgressUI(data.progress);
+    }
+
+    function renderJobs() {
+      const grid = document.getElementById("jobsGrid");
+      if (!jobs.length) {
+        grid.innerHTML = `<div class="empty-msg">No backup profiles yet. Click "New Backup Profile".</div>`;
+        return;
+      }
+      grid.innerHTML = jobs.map(j => {
+        const drv = drives.find(d => d.id === j.driveId);
+        const drvName = drv ? drv.name : j.driveId;
+        let lastBadge = `<span class="badge">Never run</span>`;
+        if (j.lastStatus) {
+          const dot = j.lastStatus === "success" ? "ok" : (j.lastStatus === "cancelled" ? "warn" : "err");
+          lastBadge = `<span class="badge"><span class="dot ${dot}"></span>${esc(j.lastStatus)} · ${fmtDate(j.lastRunAt)}</span>`;
+        }
+        return `
+          <div class="job-card">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+              <div style="font-weight:700; font-size:15.5px;">🛡️ ${esc(j.name)}</div>
+              ${lastBadge}
+            </div>
+            <div class="job-route">
+              <div><span style="color:var(--muted);">FROM:</span> ${esc(j.sourceDir)}</div>
+              <div style="margin-top:4px;"><span style="color:var(--muted);">TO:  </span> <b>${esc(drvName)}</b> :: ${esc(j.share || "/")}/${esc(j.destDir)}</div>
+            </div>
+            ${j.lastSummary ? `<div style="font-size:12px; color:var(--muted);">Last result: ${esc(j.lastSummary)}</div>` : ""}
+            <div class="job-actions">
+              <button onclick="previewJob('${esc(j.id)}')">🔍 Preview (Dry Run)</button>
+              <button class="primary" onclick="runJob('${esc(j.id)}')">▶️ Backup Now</button>
+              <button style="margin-left:auto;" onclick="openJobModalById('${esc(j.id)}')">⚙️ Edit</button>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    function renderHistory() {
+      const tbody = document.getElementById("historyBody");
+      if (!historyRecords.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="empty-msg">No backup runs recorded yet.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = historyRecords.map(r => {
+        const dot = r.status === "success" ? "ok" : (r.status === "cancelled" ? "warn" : "err");
+        return `
+          <tr>
+            <td style="color:var(--muted); white-space:nowrap;">${fmtDate(r.finishedAt)}</td>
+            <td style="font-weight:600;">${esc(r.jobName)}</td>
+            <td>${esc(r.driveName)}</td>
+            <td><span class="badge"><span class="dot ${dot}"></span>${esc(r.status)}</span></td>
+            <td style="color:var(--muted);">${esc(r.message || "")}</td>
+          </tr>`;
+      }).join("");
+    }
+
+    async function previewJob(jobId) {
+      const modal = document.getElementById("previewModal");
+      const body = document.getElementById("pmBody");
+      const runBtn = document.getElementById("pmRunBtn");
+      modal.classList.add("open");
+      body.innerHTML = `<div class="empty-msg">Scanning local source and comparing against NAS destination...</div>`;
+      runBtn.disabled = true;
+
+      try {
+        const plan = await api("/api/jobs/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: jobId })
+        });
+        document.getElementById("pmTitle").textContent = `Dry-Run Preview: ${plan.jobName}`;
+        runBtn.disabled = plan.totalFilesToCopy === 0;
+        runBtn.onclick = () => {
+          closeModal("previewModal");
+          runJob(jobId);
+        };
+
+        let rows = "";
+        if (plan.items && plan.items.length) {
+          rows = `
+            <div style="max-height:290px; overflow-y:auto; margin-top:12px; border:1px solid var(--border); border-radius:7px;">
+              <table>
+                <thead><tr><th>Action</th><th>Relative Path</th><th style="width:100px;">Size</th></tr></thead>
+                <tbody>
+                  ${plan.items.map(it => `
+                    <tr>
+                      <td><span class="badge" style="color:${it.action === "new" ? "#86efac" : "#fde047"}">${esc(it.action.toUpperCase())}</span></td>
+                      <td style="font-family:monospace; font-size:12px;">${esc(it.relPath)}</td>
+                      <td style="color:var(--muted);">${fmtBytes(it.size)}</td>
+                    </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+            ${plan.itemsTruncated ? `<div style="font-size:12px; color:var(--muted); margin-top:6px;">Showing first ${plan.items.length} of ${plan.totalFilesToCopy} files to copy.</div>` : ""}`;
+        } else {
+          rows = `<div class="empty-msg" style="padding:20px;">✅ Destination is completely up to date! No files need copying.</div>`;
+        }
+
+        body.innerHTML = `
+          <div style="display:flex; flex-wrap:wrap; gap:10px;">
+            <span class="badge">🆕 New: <b>${plan.newCount}</b></span>
+            <span class="badge">♻️ Updated: <b>${plan.updateCount}</b></span>
+            <span class="badge">✅ Unchanged (skipped): <b>${plan.unchangedCount}</b></span>
+            <span class="badge">📦 To Copy: <b>${fmtBytes(plan.totalBytesToCopy)}</b></span>
+            <span class="badge">⏱️ Scan time: ${plan.durationMs}ms</span>
+          </div>
+          ${rows}`;
+      } catch (e) {
+        body.innerHTML = `<div style="color:#fca5a5; padding:14px;">Preview failed: ${esc(e.message)}</div>`;
+      }
+    }
+
+    async function runJob(jobId) {
+      try {
+        const snap = await api("/api/jobs/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: jobId })
+        });
+        updateProgressUI(snap);
+        startProgressPolling();
+      } catch (e) {
+        showToast("Could not start backup: " + e.message, true);
+      }
+    }
+
+    async function cancelRunningJob() {
+      try {
+        await api("/api/jobs/cancel", { method: "POST" });
+        showToast("Cancelling backup...");
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+    function startProgressPolling() {
+      if (pollTimer) return;
+      pollTimer = setInterval(async () => {
+        try {
+          const snap = await api("/api/jobs/progress");
+          updateProgressUI(snap);
+          if (!snap.running) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            loadJobs();
+            refreshDriveStatuses();
+          }
+        } catch (_) {}
+      }, 600);
+    }
+
+    function updateProgressUI(snap) {
+      const banner = document.getElementById("progressBanner");
+      if (!snap || snap.phase === "idle") {
+        banner.style.display = "none";
+        return;
+      }
+      if (!snap.running && (snap.phase === "completed" || snap.phase === "cancelled" || snap.phase === "error")) {
+        banner.style.display = "block";
+        const color = snap.phase === "completed" ? "#86efac" : (snap.phase === "cancelled" ? "#fde047" : "#fca5a5");
+        banner.innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+            <div>
+              <b style="color:${color};">${esc(snap.jobName || "Backup")} — ${esc(snap.phase.toUpperCase())}</b>
+              <span style="margin-left:8px; color:var(--text);">${esc(snap.message || "")}</span>
+            </div>
+            <button class="sm" onclick="document.getElementById('progressBanner').style.display='none'">Dismiss</button>
+          </div>
+          ${(snap.recentErrors && snap.recentErrors.length)
+            ? `<div style="margin-top:6px; font-size:12px; color:#fca5a5;">${snap.recentErrors.map(esc).join("<br>")}</div>`
+            : ""}`;
+        return;
+      }
+
+      banner.style.display = "block";
+      if (!pollTimer) startProgressPolling();
+
+      let pct = 0;
+      if (snap.bytesTotal > 0) {
+        pct = Math.min(100, Math.round((snap.bytesDone / snap.bytesTotal) * 100));
+      } else if (snap.filesTotal > 0) {
+        pct = Math.min(100, Math.round((snap.filesDone / snap.filesTotal) * 100));
+      }
+      const speed = snap.speedBytesPerSec > 0 ? `${fmtBytes(snap.speedBytesPerSec)}/s` : "calculating...";
+
+      banner.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div>
+            <b>🛡️ Running: ${esc(snap.jobName)} → ${esc(snap.driveName)}</b>
+            <span class="badge" style="margin-left:8px;">${esc(snap.phase)}</span>
+          </div>
+          <button class="sm danger" onclick="cancelRunningJob()">⏹ Cancel</button>
+        </div>
+        <div class="progress-bar-outer"><div class="progress-bar-inner" style="width:${pct}%"></div></div>
+        <div style="display:flex; justify-content:space-between; font-size:12.5px; color:var(--muted); gap:12px;">
+          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(snap.currentFile || snap.message || "")}</span>
+          <span style="white-space:nowrap;">${snap.filesDone} / ${snap.filesTotal} files · ${fmtBytes(snap.bytesDone)} / ${fmtBytes(snap.bytesTotal)} (${pct}%) · ${speed}</span>
+        </div>`;
+    }
+
+    /* JOB MODAL & LOCAL FOLDER PICKER */
+    function openJobModalById(id) {
+      const j = jobs.find(x => x.id === id);
+      if (j) openJobModal(j);
+    }
+
+    function openJobModal(job) {
+      document.getElementById("jobModalTitle").textContent = (job && job.id) ? "Edit Backup Profile" : "New Backup Profile";
+      document.getElementById("jmId").value = job ? (job.id || "") : "";
+      document.getElementById("jmName").value = job ? (job.name || "") : "";
+      document.getElementById("jmSource").value = job ? (job.sourceDir || "/home/markvasey/Dropbox") : "/home/markvasey/Dropbox";
+
+      const sel = document.getElementById("jmDrive");
+      sel.innerHTML = drives.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(d.host)})</option>`).join("");
+      if (job && job.driveId) sel.value = job.driveId;
+
+      const selectedDrv = drives.find(d => d.id === sel.value);
+      document.getElementById("jmShare").value = job ? (job.share || (selectedDrv ? selectedDrv.defaultShare : "Public")) : (selectedDrv ? selectedDrv.defaultShare : "Public");
+      document.getElementById("jmDest").value = job ? (job.destDir || "Backups/Dropbox") : "Backups/Dropbox";
+      document.getElementById("jmExcludes").value = job && job.excludes
+        ? job.excludes.join(", ")
+        : ".dropbox, .dropbox.cache, *.tmp, .DS_Store";
+      document.getElementById("jmDeleteBtn").style.display = (job && job.id) ? "" : "none";
+      document.getElementById("localPickerBox").style.display = "none";
+      document.getElementById("jobModal").classList.add("open");
+    }
+
+    async function toggleLocalPicker() {
+      const box = document.getElementById("localPickerBox");
+      if (box.style.display === "none") {
+        box.style.display = "block";
+        await browseLocalDir(document.getElementById("jmSource").value || "");
+      } else {
+        box.style.display = "none";
+      }
+    }
+
+    async function browseLocalDir(dir) {
+      try {
+        const data = await api("/api/local/dirs?path=" + encodeURIComponent(dir || ""));
+        localPickerCurrent = data.path;
+        localPickerParent = data.parent;
+        localPickerHome = data.home || "/home/markvasey";
+        document.getElementById("localPickerCur").textContent = data.path;
+        const list = document.getElementById("localPickerList");
+        const dirs = data.dirs || [];
+        if (!dirs.length) {
+          list.innerHTML = `<div style="padding:10px; color:var(--muted);">No subfolders inside this folder.</div>`;
+          return;
+        }
+        list.innerHTML = dirs.map((name, i) =>
+          `<div class="dir-picker-item" data-idx="${i}">📁 ${esc(name)}</div>`
+        ).join("");
+        list.querySelectorAll(".dir-picker-item").forEach((el, i) => {
+          el.onclick = () => {
+            const sep = localPickerCurrent.endsWith("/") ? "" : "/";
+            browseLocalDir(localPickerCurrent + sep + dirs[i]);
+          };
+        });
+      } catch (e) {
+        showToast("Cannot browse local path: " + e.message, true);
+      }
+    }
+
+    function selectLocalPickerCurrent() {
+      if (localPickerCurrent) {
+        document.getElementById("jmSource").value = localPickerCurrent;
+        document.getElementById("localPickerBox").style.display = "none";
+      }
+    }
+
+    async function saveJobFromModal() {
+      const excludes = document.getElementById("jmExcludes").value
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean);
+      const payload = {
+        id: document.getElementById("jmId").value,
+        name: document.getElementById("jmName").value,
+        sourceDir: document.getElementById("jmSource").value,
+        driveId: document.getElementById("jmDrive").value,
+        share: document.getElementById("jmShare").value,
+        destDir: document.getElementById("jmDest").value,
+        excludes
+      };
+      try {
+        const res = await api("/api/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        closeModal("jobModal");
+        showToast(`Saved profile "${res.job.name}"`);
+        switchTab("backup");
+        loadJobs();
+      } catch (e) {
+        showToast("Save failed: " + e.message, true);
+      }
+    }
+
+    async function deleteJobFromModal() {
+      const id = document.getElementById("jmId").value;
+      if (!id || !confirm("Delete this backup profile? (Backed-up files on the NAS will NOT be deleted.)")) return;
+      try {
+        await api("/api/jobs/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id })
+        });
+        closeModal("jobModal");
+        loadJobs();
+      } catch (e) {
+        showToast("Delete failed: " + e.message, true);
+      }
+    }
+
+    function closeModal(id) {
+      document.getElementById(id).classList.remove("open");
+    }
+
+    init();
+  </script>
+</body>
+</html>
