@@ -64,6 +64,7 @@ public final class DarkTheme {
             UIManager.put("SplitPane.background", BG_DARKEST);
             UIManager.put("ToolTip.background", BG_ELEVATED);
             UIManager.put("ToolTip.foreground", TEXT_PRIMARY);
+            UIManager.put("ToolTipManager.enableToolTipMode", "allWindows");
         } catch (Exception ignored) {
             // Fall back gracefully to default Look & Feel
         }

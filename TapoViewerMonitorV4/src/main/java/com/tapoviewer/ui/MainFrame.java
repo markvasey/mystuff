@@ -118,11 +118,18 @@ public class MainFrame extends JFrame {
 
     private int lastDividerLocation = 1040;
     private final javax.swing.Timer snoozeDisplayTimer;
+    private final boolean liveSession;
     private volatile boolean shuttingDown = false;
 
     public MainFrame() {
+        this(true);
+    }
+
+    MainFrame(boolean liveSession) {
+        this.liveSession = liveSession;
         setTitle("TapoViewerMonitor V4 — eGPU Seizure Monitor");
         setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        setAutoRequestFocus(false);
         setSize(1380, 860);
         setMinimumSize(new Dimension(980, 640));
         setLayout(new BorderLayout());
@@ -145,7 +152,9 @@ public class MainFrame extends JFrame {
         statusReporter.setHeartbeatIntervalMinutes(appConfigStore.getWhatsAppStatusIntervalMinutes());
         statusReporter.setQuietHoursEnabled(appConfigStore.isWhatsAppQuietHoursEnabled());
         alarmManager.setStatusReporter(statusReporter);
-        statusReporter.start();
+        if (liveSession) {
+            statusReporter.start();
+        }
 
         telemetryMonitor.addListener(snap -> SwingUtilities.invokeLater(() -> {
             sysTelemetryBadge.setText(snap.toCompactBadge());
@@ -153,12 +162,16 @@ public class MainFrame extends JFrame {
             sysTelemetryBadge.setForeground(peak >= 88.0 ? DarkTheme.STATUS_ALARM
                     : (peak >= 70.0 ? DarkTheme.STATUS_WARN : DarkTheme.TEXT_MUTED));
         }));
-        telemetryMonitor.start();
+        if (liveSession) {
+            telemetryMonitor.start();
+        }
 
         screenLockMonitor.addListener(locked -> SwingUtilities.invokeLater(() -> {
             videoGridPanel.setScreenLocked(locked);
         }));
-        screenLockMonitor.start();
+        if (liveSession) {
+            screenLockMonitor.start();
+        }
 
         // Load saved dock preferences (applied after window opens if saved as docked)
         DockManager.DockEdge savedDockEdge = DockManager.DockEdge.fromName(appConfigStore.getDockEdge());
@@ -167,6 +180,7 @@ public class MainFrame extends JFrame {
         if (savedDockEdge.isDocked()) {
             lastDockedEdge = savedDockEdge;
             dockRestorePending = true;
+            setFocusableWindowState(false);
         }
 
         // Left pane: Grid/Pagination bar + VideoGridPanel + Offline camera bar
@@ -218,7 +232,7 @@ public class MainFrame extends JFrame {
             latestAiSummary = statusText;
             aiStatusLabel.setText(statusText);
             aiStatusLabel.setForeground(statusText.contains("Error") ? DarkTheme.STATUS_ALARM : DarkTheme.STATUS_OK);
-            if (!statusText.contains("Error") && !initialConnectTriggered[0]) {
+            if (liveSession && !statusText.contains("Error") && !initialConnectTriggered[0]) {
                 initialConnectTriggered[0] = true;
                 controlPanel.onModelsReady();
             }
@@ -268,26 +282,8 @@ public class MainFrame extends JFrame {
             }
         }));
 
-        // Wire live alarm banner + auto-jump to off-page alarm camera
-        alarmManager.setUiAlertListener((cam, reason) -> SwingUtilities.invokeLater(() -> {
-            alarmActive = true;
-            lastAlarmCamera = cam;
-            lastAlarmReason = reason;
-            alarmBannerLabel.setText("  SEIZURE ALERT: " + cam + " (" + reason + ")  ");
-            alarmBannerLabel.setBackground(DarkTheme.STATUS_ALARM);
-            alarmBannerLabel.setForeground(Color.WHITE);
-            ackBtn.setVisible(true);
-            videoGridPanel.jumpToCamera(cam);
-            updateDockHeaderState();
-            if (activeDockEdge.isDocked()) {
-                dockFlashBright = true;
-                getRootPane().setBorder(BorderFactory.createLineBorder(DarkTheme.STATUS_ALARM, 3));
-                if (!dockAlertFlashTimer.isRunning()) {
-                    dockAlertFlashTimer.start();
-                }
-                toFront();
-            }
-        }));
+        // Wire live alarm banner + auto-jump to off-page alarm camera (never steals window focus)
+        alarmManager.setUiAlertListener((cam, reason) -> SwingUtilities.invokeLater(() -> handleUiAlert(cam, reason)));
 
         snoozeDisplayTimer = new javax.swing.Timer(1000, e -> updateSnoozeButtonText());
         snoozeDisplayTimer.start();
@@ -319,6 +315,21 @@ public class MainFrame extends JFrame {
                 initiateFastShutdown();
             }
         });
+    }
+
+    /** Releases timers, background workers, and window peer without exiting the JVM (for unit tests). */
+    void releaseForTest() {
+        shuttingDown = true;
+        dockAlertFlashTimer.stop();
+        snoozeDisplayTimer.stop();
+        dispose();
+        statusReporter.shutdown();
+        dockManager.shutdown();
+        screenLockMonitor.stop();
+        telemetryMonitor.shutdown();
+        controlPanel.release();
+        alarmManager.shutdown();
+        videoGridPanel.release();
     }
 
     private void initiateFastShutdown() {
@@ -395,6 +406,7 @@ public class MainFrame extends JFrame {
         alarmBannerLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
         alarmBannerLabel.setBorder(BorderFactory.createEmptyBorder(4, 10, 4, 10));
 
+        ackBtn.setFocusable(false);
         ackBtn.setVisible(false);
         ackBtn.addActionListener(e -> resetAlarmBanner());
         centerPanel.add(alarmBannerLabel);
@@ -404,6 +416,7 @@ public class MainFrame extends JFrame {
         JPanel rightPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
         rightPanel.setOpaque(false);
 
+        muteBtn.setFocusable(false);
         muteBtn.setToolTipText("Mute or unmute audible seizure alarms");
         muteBtn.addActionListener(e -> setMutedState(muteBtn.isSelected()));
 
@@ -428,6 +441,7 @@ public class MainFrame extends JFrame {
         whatsAppAlertsCheck.setToolTipText("Send WhatsApp seizure alerts (Monitor Alerts) and status feed (Monitor Status) via GOWA; saved across restarts");
         whatsAppAlertsCheck.addActionListener(e -> applyWhatsAppToggle(whatsAppAlertsCheck.isSelected(), true));
 
+        snoozeBtn.setFocusable(false);
         snoozeBtn.setToolTipText("Temporarily silence audible alarms for 2 minutes");
         snoozeBtn.addActionListener(e -> {
             if (alarmManager.isSnoozed()) {
@@ -438,6 +452,7 @@ public class MainFrame extends JFrame {
             updateSnoozeButtonText();
         });
 
+        testAlarmBtn.setFocusable(false);
         testAlarmBtn.setToolTipText("Play a test alarm chime to verify speaker volume");
         testAlarmBtn.addActionListener(e -> alarmManager.playTestAlarm());
 
@@ -834,6 +849,35 @@ public class MainFrame extends JFrame {
         return idx >= 0 ? ip.substring(idx) : ip;
     }
 
+    /**
+     * Updates the in-window seizure alarm banner, jumps to the alerting camera, and flashes the
+     * docked border without ever raising or requesting keyboard focus (preserving active typing
+     * in other applications).
+     */
+    void handleUiAlert(String cam, String reason) {
+        alarmActive = true;
+        lastAlarmCamera = cam;
+        lastAlarmReason = reason;
+        alarmBannerLabel.setText("  SEIZURE ALERT: " + cam + " (" + reason + ")  ");
+        alarmBannerLabel.setBackground(DarkTheme.STATUS_ALARM);
+        alarmBannerLabel.setForeground(Color.WHITE);
+        ackBtn.setVisible(true);
+        videoGridPanel.jumpToCamera(cam);
+        updateDockHeaderState();
+        if (activeDockEdge.isDocked()) {
+            dockFlashBright = true;
+            getRootPane().setBorder(BorderFactory.createLineBorder(DarkTheme.STATUS_ALARM, 3));
+            if (!dockAlertFlashTimer.isRunning()) {
+                dockAlertFlashTimer.start();
+            }
+        }
+    }
+
+    /** Returns whether {@link MainFrame} should accept OS keyboard focus for the given dock state. */
+    static boolean shouldAllowWindowFocus(DockManager.DockEdge edge) {
+        return edge == null || !edge.isDocked();
+    }
+
     private void resetAlarmBanner() {
         alarmActive = false;
         lastAlarmCamera = null;
@@ -987,7 +1031,7 @@ public class MainFrame extends JFrame {
             baseScreenInsets = Toolkit.getDefaultToolkit().getScreenInsets(gc);
         }
 
-        if (wasDocked) {
+        if (wasDocked && liveSession) {
             // Clear prior X11 strut before repositioning, resizing, or undocking.
             // Only restore _NET_WM_WINDOW_TYPE_NORMAL when staying on the same undecorated window;
             // on undock, dispose() destroys the old X11 window immediately (avoids duplicate dock icon).
@@ -1035,6 +1079,8 @@ public class MainFrame extends JFrame {
                     : VideoGridPanel.StripOrientation.HORIZONTAL);
 
             setMinimumSize(new Dimension(180, 140));
+            setAutoRequestFocus(false);
+            setFocusableWindowState(shouldAllowWindowFocus(activeDockEdge));
             setAlwaysOnTop(true);
             getRootPane().setBorder(BorderFactory.createLineBorder(
                     alarmActive ? DarkTheme.STATUS_ALARM : DarkTheme.BORDER_SUBTLE,
@@ -1061,7 +1107,9 @@ public class MainFrame extends JFrame {
                 setBounds(dockBounds);
             }
 
-            dockManager.applyX11StrutAsync(getTitle(), activeDockEdge, dockReserveSpace, dockBounds, screenBounds);
+            if (liveSession) {
+                dockManager.applyX11StrutAsync(getTitle(), activeDockEdge, dockReserveSpace, dockBounds, screenBounds);
+            }
         } else {
             dockAlertFlashTimer.stop();
             getRootPane().setBorder(null);
@@ -1075,6 +1123,8 @@ public class MainFrame extends JFrame {
             toggleSidebar(savedNormalSidebarVisible);
 
             setMinimumSize(new Dimension(980, 640));
+            setAutoRequestFocus(false);
+            setFocusableWindowState(shouldAllowWindowFocus(activeDockEdge));
             setAlwaysOnTop(false);
 
             if (isUndecorated()) {

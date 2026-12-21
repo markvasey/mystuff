@@ -1,6 +1,7 @@
 package com.tapoviewer.ui;
 
 import com.tapoviewer.model.PersonSnapshot;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import javax.swing.*;
@@ -8,6 +9,8 @@ import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.lang.reflect.Field;
 import java.time.LocalDateTime;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -23,6 +26,7 @@ public class UiPanelsCoverageTest {
         assertEquals(DarkTheme.BG_SURFACE, UIManager.get("Panel.background"));
         assertEquals(DarkTheme.TEXT_PRIMARY, UIManager.get("Label.foreground"));
         assertEquals(DarkTheme.ACCENT_SKY, UIManager.get("TitledBorder.titleColor"));
+        assertEquals("allWindows", UIManager.get("ToolTipManager.enableToolTipMode"));
     }
 
     @Test
@@ -103,5 +107,97 @@ public class UiPanelsCoverageTest {
     public void testMainFrameStaticHelpers() {
         assertEquals(">>", MainFrame.chevronSymbol(true));
         assertEquals("<<", MainFrame.chevronSymbol(false));
+
+        assertTrue(MainFrame.shouldAllowWindowFocus(null));
+        assertTrue(MainFrame.shouldAllowWindowFocus(DockManager.DockEdge.OFF));
+        assertFalse(MainFrame.shouldAllowWindowFocus(DockManager.DockEdge.LEFT));
+        assertFalse(MainFrame.shouldAllowWindowFocus(DockManager.DockEdge.RIGHT));
+        assertFalse(MainFrame.shouldAllowWindowFocus(DockManager.DockEdge.TOP));
+        assertFalse(MainFrame.shouldAllowWindowFocus(DockManager.DockEdge.BOTTOM));
+    }
+
+    @Test
+    public void testMainFrameAlertsNeverStealWindowFocus() throws Exception {
+        Assumptions.assumeFalse(GraphicsEnvironment.isHeadless(), "Requires display for JFrame instantiation");
+
+        AtomicInteger toFrontCalls = new AtomicInteger();
+        AtomicInteger requestFocusCalls = new AtomicInteger();
+        AtomicInteger requestFocusInWindowCalls = new AtomicInteger();
+        AtomicReference<MainFrame> frameRef = new AtomicReference<>();
+
+        SwingUtilities.invokeAndWait(() -> {
+            MainFrame frame = new MainFrame(false) {
+                @Override
+                public void toFront() {
+                    toFrontCalls.incrementAndGet();
+                    super.toFront();
+                }
+
+                @Override
+                public void requestFocus() {
+                    requestFocusCalls.incrementAndGet();
+                    super.requestFocus();
+                }
+
+                @Override
+                public boolean requestFocusInWindow() {
+                    requestFocusInWindowCalls.incrementAndGet();
+                    return super.requestFocusInWindow();
+                }
+            };
+            frameRef.set(frame);
+        });
+
+        MainFrame frame = frameRef.get();
+        assertNotNull(frame);
+        try {
+            Field bannerField = MainFrame.class.getDeclaredField("alarmBannerLabel");
+            Field ackBtnField = MainFrame.class.getDeclaredField("ackBtn");
+            Field flashTimerField = MainFrame.class.getDeclaredField("dockAlertFlashTimer");
+            Field dockStatusField = MainFrame.class.getDeclaredField("dockStatusLabel");
+            bannerField.setAccessible(true);
+            ackBtnField.setAccessible(true);
+            flashTimerField.setAccessible(true);
+            dockStatusField.setAccessible(true);
+
+            JLabel banner = (JLabel) bannerField.get(frame);
+            JButton ackBtn = (JButton) ackBtnField.get(frame);
+            javax.swing.Timer flashTimer = (javax.swing.Timer) flashTimerField.get(frame);
+            JLabel dockStatus = (JLabel) dockStatusField.get(frame);
+
+            // 1. Undocked mode: autoRequestFocus is disabled and alert updates banner without stealing focus
+            SwingUtilities.invokeAndWait(() -> {
+                frame.applyDockMode(DockManager.DockEdge.OFF, DockManager.StripSize.MEDIUM, true, false);
+                assertFalse(frame.isAutoRequestFocus(), "MainFrame must never auto-request focus.");
+                assertTrue(frame.getFocusableWindowState());
+
+                frame.handleUiAlert("Ollie's Room", "FFT 3.2Hz");
+                assertTrue(banner.getText().contains("SEIZURE ALERT: Ollie's Room"));
+                assertTrue(ackBtn.isVisible());
+                assertFalse(ackBtn.isFocusable());
+                assertFalse(flashTimer.isRunning(), "Border flash timer runs only when docked.");
+            });
+            assertEquals(0, toFrontCalls.get(), "Undocked alert must never call toFront().");
+            assertEquals(0, requestFocusCalls.get(), "Undocked alert must never call requestFocus().");
+            assertEquals(0, requestFocusInWindowCalls.get());
+
+            // 2. Docked mode: window becomes non-focusable, flashes border on alert, and never calls toFront()
+            SwingUtilities.invokeAndWait(() -> {
+                ackBtn.doClick(); // reset banner
+                frame.applyDockMode(DockManager.DockEdge.LEFT, DockManager.StripSize.MEDIUM, true, false);
+                assertFalse(frame.isAutoRequestFocus(), "Docked MainFrame must never auto-request focus.");
+                assertFalse(frame.getFocusableWindowState(), "Docked strip must not accept keyboard focus.");
+
+                frame.handleUiAlert("Ollie's Room", "Corroborated FFT + TX");
+                assertEquals("ALERT!", dockStatus.getText());
+                assertTrue(flashTimer.isRunning(), "Docked alert must still flash the red border.");
+                assertNotNull(frame.getRootPane().getBorder());
+            });
+            assertEquals(0, toFrontCalls.get(), "Docked alert must never call toFront().");
+            assertEquals(0, requestFocusCalls.get(), "Docked alert must never call requestFocus().");
+            assertEquals(0, requestFocusInWindowCalls.get());
+        } finally {
+            SwingUtilities.invokeAndWait(frame::releaseForTest);
+        }
     }
 }
