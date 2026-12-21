@@ -118,6 +118,18 @@ func (s *sftpSession) Close() error {
 	return err
 }
 
+func (s *sftpSession) resolveShare(share string) string {
+	share = strings.Trim(strings.TrimSpace(share), "/\\")
+	def := strings.Trim(strings.TrimSpace(s.cfg.DefaultShare), "/\\")
+	if share == "" {
+		return def
+	}
+	if strings.EqualFold(share, "Public") && strings.EqualFold(def, "Data/Public") {
+		return "Data/Public"
+	}
+	return share
+}
+
 func toSFTPPath(share, relPath string) (string, string, error) {
 	cleanRel, err := CleanRelPath(relPath)
 	if err != nil {
@@ -174,7 +186,7 @@ func (s *sftpSession) ListShares(_ context.Context) ([]ShareInfo, error) {
 }
 
 func (s *sftpSession) DiskUsage(_ context.Context, share string) (*DiskUsage, error) {
-	full, _, err := toSFTPPath(share, "")
+	full, _, err := toSFTPPath(s.resolveShare(share), "")
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +284,7 @@ func (s *sftpSession) listDirFastSSH(full, cleanRel string) ([]Entry, bool) {
 }
 
 func (s *sftpSession) ListDir(_ context.Context, share, relPath string) ([]Entry, error) {
-	full, cleanRel, err := toSFTPPath(share, relPath)
+	full, cleanRel, err := toSFTPPath(s.resolveShare(share), relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +320,7 @@ func (s *sftpSession) ListDir(_ context.Context, share, relPath string) ([]Entry
 }
 
 func (s *sftpSession) Stat(_ context.Context, share, relPath string) (*Entry, error) {
-	full, cleanRel, err := toSFTPPath(share, relPath)
+	full, cleanRel, err := toSFTPPath(s.resolveShare(share), relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +338,7 @@ func (s *sftpSession) Stat(_ context.Context, share, relPath string) (*Entry, er
 }
 
 func (s *sftpSession) MkdirAll(_ context.Context, share, relPath string) error {
-	full, cleanRel, err := toSFTPPath(share, relPath)
+	full, cleanRel, err := toSFTPPath(s.resolveShare(share), relPath)
 	if err != nil {
 		return err
 	}
@@ -337,7 +349,7 @@ func (s *sftpSession) MkdirAll(_ context.Context, share, relPath string) error {
 }
 
 func (s *sftpSession) OpenRead(_ context.Context, share, relPath string) (io.ReadCloser, *Entry, error) {
-	full, cleanRel, err := toSFTPPath(share, relPath)
+	full, cleanRel, err := toSFTPPath(s.resolveShare(share), relPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -360,7 +372,7 @@ func (s *sftpSession) OpenRead(_ context.Context, share, relPath string) (io.Rea
 }
 
 func (s *sftpSession) WriteFile(ctx context.Context, share, relPath string, r io.Reader, modTime time.Time, onProgress func(written int64)) (int64, error) {
-	full, cleanRel, err := toSFTPPath(share, relPath)
+	full, cleanRel, err := toSFTPPath(s.resolveShare(share), relPath)
 	if err != nil {
 		return 0, err
 	}
@@ -389,7 +401,7 @@ func (s *sftpSession) WriteFile(ctx context.Context, share, relPath string, r io
 }
 
 func (s *sftpSession) Remove(ctx context.Context, share, relPath string, recursive bool) error {
-	full, cleanRel, err := toSFTPPath(share, relPath)
+	full, cleanRel, err := toSFTPPath(s.resolveShare(share), relPath)
 	if err != nil {
 		return err
 	}
@@ -432,11 +444,12 @@ func (s *sftpSession) removeRecursive(ctx context.Context, full string) error {
 }
 
 func (s *sftpSession) Rename(_ context.Context, share, oldRelPath, newRelPath string) error {
-	oldFull, oldClean, err := toSFTPPath(share, oldRelPath)
+	resolved := s.resolveShare(share)
+	oldFull, oldClean, err := toSFTPPath(resolved, oldRelPath)
 	if err != nil {
 		return err
 	}
-	newFull, newClean, err := toSFTPPath(share, newRelPath)
+	newFull, newClean, err := toSFTPPath(resolved, newRelPath)
 	if err != nil {
 		return err
 	}

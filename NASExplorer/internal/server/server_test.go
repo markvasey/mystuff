@@ -102,14 +102,14 @@ func TestServerEndpointsExactAndCaseInsensitive(t *testing.T) {
 		t.Fatalf("uploaded file mismatch: %q, err=%v", gotUploaded, err)
 	}
 
-	// 4. Create backup job and run preview via mixed-case URL
+	// 4. Create multi-drive backup job and run preview via mixed-case URL
 	jobPayload, _ := json.Marshal(config.BackupJob{
 		ID:        "ci-job",
-		Name:      "CI Backup",
+		Name:      "CI Multi-Drive Additive Backup",
 		SourceDir: srcDir,
-		DriveID:   "wdmycloud",
+		DriveIDs:  []string{"mycloud", "wdmycloud"},
 		Share:     "Public",
-		DestDir:   "Backups/CI",
+		DestDir:   "MyBook/Data/Dropbox",
 	})
 	jResp, err := http.Post(ts.URL+"/api/jobs", "application/json", bytes.NewReader(jobPayload))
 	if err != nil || jResp.StatusCode != http.StatusOK {
@@ -124,10 +124,14 @@ func TestServerEndpointsExactAndCaseInsensitive(t *testing.T) {
 	}
 	var plan struct {
 		NewCount int `json:"newCount"`
+		Drives   []struct {
+			DriveID  string `json:"driveId"`
+			NewCount int    `json:"newCount"`
+		} `json:"drives"`
 	}
 	_ = json.NewDecoder(pResp.Body).Decode(&plan)
 	pResp.Body.Close()
-	if plan.NewCount != 1 {
-		t.Fatalf("expected 1 new file in preview, got %+v", plan)
+	if plan.NewCount != 2 || len(plan.Drives) != 2 {
+		t.Fatalf("expected 1 new file per drive across 2 drives (total 2), got %+v", plan)
 	}
 }

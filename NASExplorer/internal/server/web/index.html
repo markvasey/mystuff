@@ -334,11 +334,43 @@
       border-radius: 999px;
       overflow: hidden;
       margin: 9px 0;
+      position: relative;
     }
     .progress-bar-inner {
       height: 100%;
       background: linear-gradient(90deg, #0284c7, #22c55e);
       transition: width 0.2s;
+    }
+    .progress-bar-inner.indeterminate {
+      width: 35% !important;
+      position: absolute;
+      border-radius: 999px;
+      background: linear-gradient(90deg, transparent, #38bdf8, #22c55e, transparent);
+      animation: slideBar 1.35s infinite ease-in-out;
+    }
+    @keyframes slideBar {
+      0% { left: -35%; }
+      100% { left: 100%; }
+    }
+    .spinner {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border: 2px solid rgba(56, 189, 248, 0.28);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+      vertical-align: -2px;
+      flex-shrink: 0;
+    }
+    .spinner.lg {
+      width: 20px;
+      height: 20px;
+      border-width: 2.5px;
+      vertical-align: -4px;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
     }
     .jobs-grid {
       display: grid;
@@ -483,11 +515,12 @@
     <!-- Navigation Tabs -->
     <div class="tabs">
       <button id="tabBrowserBtn" class="tab-btn active" onclick="switchTab('browser')">📂 Browse NAS Files</button>
-      <button id="tabBackupBtn" class="tab-btn" onclick="switchTab('backup')">🛡️ Predefined Backups (Dropbox)</button>
+      <button id="tabBackupBtn" class="tab-btn" onclick="switchTab('backup')">🛡️ Additive Backups (Dropbox)</button>
     </div>
 
     <!-- TAB 1: FILE BROWSER -->
     <div id="tabBrowser">
+      <div id="uploadBanner" class="progress-banner" style="display:none;"></div>
       <div id="browserPanel" class="panel-box">
         <div class="toolbar">
           <div class="toolbar-left">
@@ -527,8 +560,8 @@
     <!-- TAB 2: BACKUPS -->
     <div id="tabBackup" style="display:none;">
       <div class="section-head">
-        <div class="section-title">Backup Profiles (Local Source is Read-Only)</div>
-        <button class="primary" onclick="openJobModal(null)">➕ New Backup Profile</button>
+        <div class="section-title">Additive Backup Profiles — Copies New &amp; Updated Files Only (Never Deletes from NAS)</div>
+        <button class="primary" onclick="openJobModal(null)">➕ New Additive Profile</button>
       </div>
       <div id="jobsGrid" class="jobs-grid"></div>
 
@@ -647,17 +680,23 @@
             <div id="localPickerList" class="dir-picker-list"></div>
           </div>
         </div>
-        <div class="form-field">
-          <label>Target NAS Drive</label>
-          <select id="jmDrive"></select>
-        </div>
-        <div class="form-field">
-          <label>Target Share</label>
-          <input type="text" id="jmShare" placeholder="Public" />
-        </div>
         <div class="form-field full">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <label>Target NAS Drives (checked = backed up)</label>
+            <div style="font-size:12px;">
+              <a href="#" style="color:var(--accent);" onclick="event.preventDefault(); setAllJobDriveChecks(true)">Select all 3</a> ·
+              <a href="#" style="color:var(--muted);" onclick="event.preventDefault(); setAllJobDriveChecks(false)">Clear</a>
+            </div>
+          </div>
+          <div id="jmDrivesBox" style="display:flex; flex-wrap:wrap; gap:10px; background:#0b1220; border:1px solid var(--border); border-radius:7px; padding:9px 11px;"></div>
+        </div>
+        <div class="form-field">
           <label>Destination Path inside Share</label>
-          <input type="text" id="jmDest" placeholder="Backups/Dropbox" />
+          <input type="text" id="jmDest" placeholder="MyBook/Data/Dropbox" />
+        </div>
+        <div class="form-field">
+          <label>Share Override (blank = each drive's default Public)</label>
+          <input type="text" id="jmShare" placeholder="Default (Public / Data/Public)" />
         </div>
         <div class="form-field full">
           <label>Exclude Patterns (comma-separated)</label>
@@ -679,13 +718,13 @@
   <!-- DRY-RUN PREVIEW MODAL -->
   <div id="previewModal" class="modal-backdrop">
     <div class="modal wide">
-      <h3 id="pmTitle">Backup Preview (Dry Run)</h3>
+      <h3 id="pmTitle">Additive Backup Preview (Dry Run)</h3>
       <div id="pmBody"></div>
       <div class="modal-footer">
-        <span style="font-size:12px; color:var(--muted);">Source files are strictly read-only; existing unchanged NAS files are skipped.</span>
+        <span style="font-size:12px; color:var(--muted);">Strictly additive &amp; read-only on source: copies new/modified files only; never deletes existing NAS files.</span>
         <div style="display:flex; gap:8px;">
           <button onclick="closeModal('previewModal')">Close</button>
-          <button id="pmRunBtn" class="primary">▶️ Run Backup Now</button>
+          <button id="pmRunBtn" class="primary">▶️ Run Additive Backup Now</button>
         </div>
       </div>
     </div>
@@ -705,6 +744,9 @@
     let jobs = [];
     let historyRecords = [];
     let pollTimer = null;
+    let isBackupRunning = false;
+    let previewTickTimer = null;
+    let activeUploadXhr = null;
 
     let localPickerCurrent = "";
     let localPickerParent = "";
@@ -745,6 +787,18 @@
       return d.toLocaleString();
     }
 
+    function fmtDuration(sec) {
+      if (!sec || sec < 0) return "0s";
+      const s = Math.floor(sec);
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60);
+      const rs = s % 60;
+      if (m < 60) return `${m}m ${rs < 10 ? "0" : ""}${rs}s`;
+      const h = Math.floor(m / 60);
+      const rm = m % 60;
+      return `${h}h ${rm}m`;
+    }
+
     function esc(s) {
       const div = document.createElement("div");
       div.textContent = s ?? "";
@@ -776,7 +830,7 @@
     }
 
     async function refreshDriveStatuses() {
-      document.getElementById("statusSummary").textContent = "Probing drives on LAN...";
+      document.getElementById("statusSummary").innerHTML = `<span class="spinner"></span> Probing drives on LAN...`;
       try {
         const data = await api("/api/drives/status");
         let onlineCount = 0;
@@ -900,7 +954,7 @@
       const notice = document.getElementById("browserNotice");
       notice.style.display = "none";
       const tbody = document.getElementById("entriesBody");
-      tbody.innerHTML = `<tr><td colspan="4" class="empty-msg">Loading folder...</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-msg"><span class="spinner"></span> Loading folder...</td></tr>`;
 
       try {
         const qs = new URLSearchParams({
@@ -1081,28 +1135,97 @@
       }
     }
 
-    async function uploadFiles(fileList) {
+    function uploadFiles(fileList) {
       if (!activeDriveId || !fileList || !fileList.length) return;
-      const fd = new FormData();
-      for (const f of fileList) {
-        fd.append("files", f, f.name);
+      if (activeUploadXhr) {
+        showToast("An upload is already in progress.", true);
+        return;
       }
-      showToast(`Uploading ${fileList.length} file(s)...`);
-      try {
-        const qs = new URLSearchParams({
-          driveId: activeDriveId,
-          share: activeShare,
-          dir: activePath
-        });
-        const res = await api("/api/browse/upload?" + qs.toString(), {
-          method: "POST",
-          body: fd
-        });
-        showToast(`Uploaded ${(res.uploaded || []).length} file(s) (${fmtBytes(res.totalBytes)})`);
+      const files = Array.from(fileList);
+      const fd = new FormData();
+      let totalExpected = 0;
+      for (const f of files) {
+        fd.append("files", f, f.name);
+        totalExpected += f.size || 0;
+      }
+      const qs = new URLSearchParams({
+        driveId: activeDriveId,
+        share: activeShare,
+        dir: activePath
+      });
+      const banner = document.getElementById("uploadBanner");
+      const startedAt = Date.now();
+      banner.style.display = "block";
+
+      const renderUpload = (loaded, total, savingToNas) => {
+        const elapsed = (Date.now() - startedAt) / 1000;
+        const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+        const speed = elapsed > 0.2 && loaded > 0 ? `${fmtBytes(loaded / elapsed)}/s` : "starting...";
+        const phaseTxt = savingToNas
+          ? "Finalizing write on NAS drive..."
+          : `${fmtBytes(loaded)} / ${fmtBytes(total)} (${pct}%) · ${speed} · ${fmtDuration(elapsed)}`;
+        banner.innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span class="spinner"></span>
+              <b>⬆️ Uploading ${files.length} file${files.length === 1 ? "" : "s"} to ${esc(activeShare)}/${esc(activePath)}</b>
+            </div>
+            <button class="sm danger" onclick="cancelActiveUpload()">⏹ Cancel</button>
+          </div>
+          <div class="progress-bar-outer">
+            <div class="progress-bar-inner ${savingToNas ? "indeterminate" : ""}" style="width:${pct}%"></div>
+          </div>
+          <div style="display:flex; justify-content:space-between; font-size:12.5px; color:var(--muted);">
+            <span>${esc(files.map(f => f.name).slice(0, 3).join(", "))}${files.length > 3 ? ` (+${files.length - 3} more)` : ""}</span>
+            <span>${esc(phaseTxt)}</span>
+          </div>`;
+      };
+
+      renderUpload(0, totalExpected, false);
+
+      const xhr = new XMLHttpRequest();
+      activeUploadXhr = xhr;
+      xhr.open("POST", "/api/browse/upload?" + qs.toString(), true);
+
+      xhr.upload.onprogress = e => {
+        if (e.lengthComputable) {
+          const done = e.loaded >= e.total;
+          renderUpload(e.loaded, e.total, done);
+        }
+      };
+
+      xhr.onload = () => {
+        activeUploadXhr = null;
+        banner.style.display = "none";
         document.getElementById("uploadInput").value = "";
-        reloadCurrentDir();
-      } catch (err) {
-        showToast("Upload failed: " + err.message, true);
+        let res = {};
+        try { res = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          showToast(`Uploaded ${(res.uploaded || []).length} file(s) (${fmtBytes(res.totalBytes)})`);
+          reloadCurrentDir();
+        } else {
+          showToast("Upload failed: " + (res.error || `HTTP ${xhr.status}`), true);
+        }
+      };
+
+      xhr.onerror = () => {
+        activeUploadXhr = null;
+        banner.style.display = "none";
+        showToast("Upload failed due to network error.", true);
+      };
+
+      xhr.onabort = () => {
+        activeUploadXhr = null;
+        banner.style.display = "none";
+        showToast("Upload cancelled.");
+      };
+
+      xhr.send(fd);
+    }
+
+    function cancelActiveUpload() {
+      if (activeUploadXhr) {
+        activeUploadXhr.abort();
       }
     }
 
@@ -1126,11 +1249,11 @@
       if (!activeDriveId) return;
       openJobModal({
         id: "",
-        name: `Dropbox → ${activeDriveId} (${activePath || activeShare})`,
+        name: `Dropbox → ${activePath || activeShare} (Additive)`,
         sourceDir: "/home/markvasey/Dropbox",
-        driveId: activeDriveId,
-        share: activeShare,
-        destDir: activePath || "Backups/Dropbox",
+        driveIds: drives.map(d => d.id),
+        share: "",
+        destDir: activePath || "MyBook/Data/Dropbox",
         excludes: [".dropbox", ".dropbox.cache", "*.tmp", ".DS_Store"]
       });
     }
@@ -1187,7 +1310,7 @@
       const out = document.getElementById("dmTestOutput");
       out.style.display = "block";
       out.style.color = "var(--muted)";
-      out.textContent = "Testing connection...";
+      out.innerHTML = `<span class="spinner"></span> Testing connection &amp; querying shares...`;
       try {
         const st = await api("/api/drives/test", {
           method: "POST",
@@ -1265,20 +1388,62 @@
       updateProgressUI(data.progress);
     }
 
+    function getJobDriveIds(j) {
+      if (j && Array.isArray(j.driveIds) && j.driveIds.length > 0) return j.driveIds;
+      if (j && j.driveId) return [j.driveId];
+      return [];
+    }
+
+    async function toggleJobDriveOnCard(jobId, driveId, checked) {
+      const j = jobs.find(x => x.id === jobId);
+      if (!j) return;
+      let ids = getJobDriveIds(j).slice();
+      if (checked) {
+        if (!ids.includes(driveId)) ids.push(driveId);
+      } else {
+        ids = ids.filter(id => id !== driveId);
+      }
+      if (ids.length === 0) {
+        showToast("At least one target drive must remain selected.", true);
+        renderJobs();
+        return;
+      }
+      try {
+        await api("/api/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.assign({}, j, { driveIds: ids }))
+        });
+        await loadJobs();
+      } catch (e) {
+        showToast("Failed updating drives: " + e.message, true);
+        renderJobs();
+      }
+    }
+
     function renderJobs() {
       const grid = document.getElementById("jobsGrid");
       if (!jobs.length) {
-        grid.innerHTML = `<div class="empty-msg">No backup profiles yet. Click "New Backup Profile".</div>`;
+        grid.innerHTML = `<div class="empty-msg">No backup profiles yet. Click "New Additive Profile".</div>`;
         return;
       }
       grid.innerHTML = jobs.map(j => {
-        const drv = drives.find(d => d.id === j.driveId);
-        const drvName = drv ? drv.name : j.driveId;
+        const selectedIds = getJobDriveIds(j);
         let lastBadge = `<span class="badge">Never run</span>`;
         if (j.lastStatus) {
           const dot = j.lastStatus === "success" ? "ok" : (j.lastStatus === "cancelled" ? "warn" : "err");
           lastBadge = `<span class="badge"><span class="dot ${dot}"></span>${esc(j.lastStatus)} · ${fmtDate(j.lastRunAt)}</span>`;
         }
+        const driveChecks = drives.map(d => {
+          const isChecked = selectedIds.includes(d.id);
+          return `
+            <label class="badge" style="cursor:pointer; padding:4px 9px; border-color:${isChecked ? "var(--accent)" : "var(--border)"}; opacity:${isChecked ? "1" : "0.6"};">
+              <input type="checkbox" ${isChecked ? "checked" : ""} style="margin:0; cursor:pointer;"
+                onchange="toggleJobDriveOnCard('${esc(j.id)}','${esc(d.id)}', this.checked)" />
+              <span>🖴 ${esc(d.name)}</span>
+            </label>`;
+        }).join("");
+        const shareLabel = j.share ? esc(j.share) : "Public";
         return `
           <div class="job-card">
             <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
@@ -1286,13 +1451,19 @@
               ${lastBadge}
             </div>
             <div class="job-route">
-              <div><span style="color:var(--muted);">FROM:</span> ${esc(j.sourceDir)}</div>
-              <div style="margin-top:4px;"><span style="color:var(--muted);">TO:  </span> <b>${esc(drvName)}</b> :: ${esc(j.share || "/")}/${esc(j.destDir)}</div>
+              <div><span style="color:var(--muted);">FROM (read-only):</span> ${esc(j.sourceDir)}</div>
+              <div style="margin-top:4px;"><span style="color:var(--muted);">TO (${selectedIds.length} drive${selectedIds.length === 1 ? "" : "s"}):</span> ${shareLabel}/${esc(j.destDir)}</div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+              <span style="font-size:12px; color:var(--muted); margin-right:2px;">Targets:</span>
+              ${driveChecks}
             </div>
             ${j.lastSummary ? `<div style="font-size:12px; color:var(--muted);">Last result: ${esc(j.lastSummary)}</div>` : ""}
             <div class="job-actions">
-              <button onclick="previewJob('${esc(j.id)}')">🔍 Preview (Dry Run)</button>
-              <button class="primary" onclick="runJob('${esc(j.id)}')">▶️ Backup Now</button>
+              <button onclick="previewJob('${esc(j.id)}')" ${isBackupRunning ? "disabled" : ""}>🔍 Preview Changes (Dry Run)</button>
+              <button class="primary" onclick="runJob('${esc(j.id)}')" ${isBackupRunning ? "disabled" : ""}>
+                ${isBackupRunning ? `<span class="spinner"></span> Running...` : `▶️ Additive Backup Now`}
+              </button>
               <button style="margin-left:auto;" onclick="openJobModalById('${esc(j.id)}')">⚙️ Edit</button>
             </div>
           </div>`;
@@ -1323,8 +1494,25 @@
       const body = document.getElementById("pmBody");
       const runBtn = document.getElementById("pmRunBtn");
       modal.classList.add("open");
-      body.innerHTML = `<div class="empty-msg">Scanning local source and comparing against NAS destination...</div>`;
       runBtn.disabled = true;
+
+      const t0 = Date.now();
+      clearInterval(previewTickTimer);
+      const renderScanning = () => {
+        const sec = Math.floor((Date.now() - t0) / 1000);
+        body.innerHTML = `
+          <div style="padding:18px 8px;">
+            <div style="display:flex; align-items:center; justify-content:center; gap:10px; font-weight:600;">
+              <span class="spinner lg"></span>
+              <span>Scanning local Dropbox source &amp; comparing against selected NAS drives... (${fmtDuration(sec)})</span>
+            </div>
+            <div class="progress-bar-outer" style="max-width:460px; margin:14px auto 4px;">
+              <div class="progress-bar-inner indeterminate"></div>
+            </div>
+          </div>`;
+      };
+      renderScanning();
+      previewTickTimer = setInterval(renderScanning, 1000);
 
       try {
         const plan = await api("/api/jobs/preview", {
@@ -1332,44 +1520,73 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: jobId })
         });
-        document.getElementById("pmTitle").textContent = `Dry-Run Preview: ${plan.jobName}`;
+        clearInterval(previewTickTimer);
+        document.getElementById("pmTitle").textContent = `Additive Dry-Run Preview: ${plan.jobName}`;
         runBtn.disabled = plan.totalFilesToCopy === 0;
         runBtn.onclick = () => {
           closeModal("previewModal");
           runJob(jobId);
         };
 
-        let rows = "";
-        if (plan.items && plan.items.length) {
-          rows = `
-            <div style="max-height:290px; overflow-y:auto; margin-top:12px; border:1px solid var(--border); border-radius:7px;">
-              <table>
-                <thead><tr><th>Action</th><th>Relative Path</th><th style="width:100px;">Size</th></tr></thead>
-                <tbody>
-                  ${plan.items.map(it => `
-                    <tr>
-                      <td><span class="badge" style="color:${it.action === "new" ? "#86efac" : "#fde047"}">${esc(it.action.toUpperCase())}</span></td>
-                      <td style="font-family:monospace; font-size:12px;">${esc(it.relPath)}</td>
-                      <td style="color:var(--muted);">${fmtBytes(it.size)}</td>
-                    </tr>`).join("")}
-                </tbody>
-              </table>
-            </div>
-            ${plan.itemsTruncated ? `<div style="font-size:12px; color:var(--muted); margin-top:6px;">Showing first ${plan.items.length} of ${plan.totalFilesToCopy} files to copy.</div>` : ""}`;
-        } else {
-          rows = `<div class="empty-msg" style="padding:20px;">✅ Destination is completely up to date! No files need copying.</div>`;
-        }
+        const perDriveCards = (plan.drives || []).map(dp => {
+          if (dp.error) {
+            return `
+              <div style="margin-top:12px; padding:11px 13px; border-radius:8px; background:#2a1215; border:1px solid #7f1d1d;">
+                <b>🖴 ${esc(dp.driveName)}</b> — <span style="color:#fca5a5;">Connection failed: ${esc(dp.error)}</span>
+              </div>`;
+          }
+          let fileListHTML = "";
+          if (dp.items && dp.items.length) {
+            fileListHTML = `
+              <details style="margin-top:8px;">
+                <summary style="cursor:pointer; color:var(--accent); font-size:12.5px;">
+                  View ${dp.items.length}${dp.itemsTruncated ? "+" : ""} new/updated files for ${esc(dp.driveName)}
+                </summary>
+                <div style="max-height:210px; overflow-y:auto; margin-top:8px; border:1px solid var(--border); border-radius:7px;">
+                  <table>
+                    <thead><tr><th style="width:90px;">Action</th><th>Relative Path</th><th style="width:95px;">Size</th></tr></thead>
+                    <tbody>
+                      ${dp.items.map(it => `
+                        <tr>
+                          <td><span class="badge" style="color:${it.action === "new" ? "#86efac" : "#fde047"}">${esc(it.action.toUpperCase())}</span></td>
+                          <td style="font-family:monospace; font-size:12px;">${esc(it.relPath)}</td>
+                          <td style="color:var(--muted);">${fmtBytes(it.size)}</td>
+                        </tr>`).join("")}
+                    </tbody>
+                  </table>
+                </div>
+                ${dp.itemsTruncated ? `<div style="font-size:11.5px; color:var(--muted); margin-top:4px;">Showing first ${dp.items.length} of ${dp.totalFilesToCopy} files to copy on this drive.</div>` : ""}
+              </details>`;
+          }
+          return `
+            <div style="margin-top:11px; padding:11px 13px; border-radius:8px; background:#0b1220; border:1px solid var(--border);">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div>
+                  <b>🖴 ${esc(dp.driveName)}</b>
+                  <span style="font-family:monospace; font-size:12px; color:var(--muted); margin-left:6px;">${esc(dp.share)}/${esc(dp.destDir)}</span>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                  <span class="badge">🆕 New: <b>${dp.newCount}</b></span>
+                  <span class="badge">♻️ Updated: <b>${dp.updateCount}</b></span>
+                  <span class="badge">✅ Unchanged: <b>${dp.unchangedCount}</b></span>
+                  <span class="badge">📦 To Copy: <b>${fmtBytes(dp.totalBytesToCopy)}</b></span>
+                </div>
+              </div>
+              ${dp.totalFilesToCopy === 0
+                ? `<div style="font-size:12px; color:#86efac; margin-top:6px;">✅ Already completely up to date with local source.</div>`
+                : fileListHTML}
+            </div>`;
+        }).join("");
 
         body.innerHTML = `
-          <div style="display:flex; flex-wrap:wrap; gap:10px;">
-            <span class="badge">🆕 New: <b>${plan.newCount}</b></span>
-            <span class="badge">♻️ Updated: <b>${plan.updateCount}</b></span>
-            <span class="badge">✅ Unchanged (skipped): <b>${plan.unchangedCount}</b></span>
-            <span class="badge">📦 To Copy: <b>${fmtBytes(plan.totalBytesToCopy)}</b></span>
+          <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+            <span class="badge">📂 Local files scanned: <b>${plan.totalSourceFiles ?? "—"}</b> (${fmtBytes(plan.totalSourceBytes)})</span>
+            <span class="badge">📦 Total transfers queued across drives: <b>${plan.totalFilesToCopy}</b> (${fmtBytes(plan.totalBytesToCopy)})</span>
             <span class="badge">⏱️ Scan time: ${plan.durationMs}ms</span>
           </div>
-          ${rows}`;
+          ${perDriveCards}`;
       } catch (e) {
+        clearInterval(previewTickTimer);
         body.innerHTML = `<div style="color:#fca5a5; padding:14px;">Preview failed: ${esc(e.message)}</div>`;
       }
     }
@@ -1415,6 +1632,12 @@
 
     function updateProgressUI(snap) {
       const banner = document.getElementById("progressBanner");
+      const wasRunning = isBackupRunning;
+      isBackupRunning = Boolean(snap && snap.running);
+      if (wasRunning !== isBackupRunning) {
+        renderJobs();
+      }
+
       if (!snap || snap.phase === "idle") {
         banner.style.display = "none";
         return;
@@ -1427,6 +1650,7 @@
             <div>
               <b style="color:${color};">${esc(snap.jobName || "Backup")} — ${esc(snap.phase.toUpperCase())}</b>
               <span style="margin-left:8px; color:var(--text);">${esc(snap.message || "")}</span>
+              ${snap.elapsedSec ? `<span style="margin-left:8px; color:var(--muted); font-size:12px;">(${fmtDuration(snap.elapsedSec)})</span>` : ""}
             </div>
             <button class="sm" onclick="document.getElementById('progressBanner').style.display='none'">Dismiss</button>
           </div>
@@ -1439,27 +1663,50 @@
       banner.style.display = "block";
       if (!pollTimer) startProgressPolling();
 
+      const isIndeterminate = snap.phase === "scanning" || (snap.bytesTotal <= 0 && snap.filesTotal <= 0);
       let pct = 0;
       if (snap.bytesTotal > 0) {
         pct = Math.min(100, Math.round((snap.bytesDone / snap.bytesTotal) * 100));
       } else if (snap.filesTotal > 0) {
         pct = Math.min(100, Math.round((snap.filesDone / snap.filesTotal) * 100));
       }
+
+      let etaTxt = "";
+      if (!isIndeterminate && snap.speedBytesPerSec > 0 && snap.bytesTotal > snap.bytesDone) {
+        const remSec = (snap.bytesTotal - snap.bytesDone) / snap.speedBytesPerSec;
+        etaTxt = ` · ETA ${fmtDuration(remSec)}`;
+      }
       const speed = snap.speedBytesPerSec > 0 ? `${fmtBytes(snap.speedBytesPerSec)}/s` : "calculating...";
+      const elapsedTxt = fmtDuration(snap.elapsedSec || 0);
+
+      const drivePills = (snap.drives || []).map(dp => {
+        const active = dp.phase === "copying" || dp.phase === "scanning";
+        const dot = dp.phase === "completed" ? "ok" : (dp.phase === "error" ? "err" : (active ? "warn" : ""));
+        const detail = dp.filesTotal > 0 ? `${dp.filesDone}/${dp.filesTotal}` : dp.phase;
+        return `<span class="badge">${active ? `<span class="spinner" style="width:11px;height:11px;border-width:1.8px;"></span>` : `<span class="dot ${dot}"></span>`}${esc(dp.driveName)}: ${esc(detail)}</span>`;
+      }).join(" ");
+
+      const rightStats = isIndeterminate
+        ? `Elapsed ${elapsedTxt}`
+        : `${snap.filesDone} / ${snap.filesTotal} files · ${fmtBytes(snap.bytesDone)} / ${fmtBytes(snap.bytesTotal)} (${pct}%) · ${speed} · ${elapsedTxt}${etaTxt}`;
 
       banner.innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <div>
-            <b>🛡️ Running: ${esc(snap.jobName)} → ${esc(snap.driveName)}</b>
-            <span class="badge" style="margin-left:8px;">${esc(snap.phase)}</span>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span class="spinner"></span>
+            <b>🛡️ Additive Backup Running: ${esc(snap.jobName)} → ${esc(snap.driveName)}</b>
+            <span class="badge">${esc(snap.phase)}</span>
           </div>
           <button class="sm danger" onclick="cancelRunningJob()">⏹ Cancel</button>
         </div>
-        <div class="progress-bar-outer"><div class="progress-bar-inner" style="width:${pct}%"></div></div>
+        <div class="progress-bar-outer">
+          <div class="progress-bar-inner ${isIndeterminate ? "indeterminate" : ""}" style="width:${pct}%"></div>
+        </div>
         <div style="display:flex; justify-content:space-between; font-size:12.5px; color:var(--muted); gap:12px;">
           <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(snap.currentFile || snap.message || "")}</span>
-          <span style="white-space:nowrap;">${snap.filesDone} / ${snap.filesTotal} files · ${fmtBytes(snap.bytesDone)} / ${fmtBytes(snap.bytesTotal)} (${pct}%) · ${speed}</span>
-        </div>`;
+          <span style="white-space:nowrap;">${esc(rightStats)}</span>
+        </div>
+        ${drivePills ? `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">${drivePills}</div>` : ""}`;
     }
 
     /* JOB MODAL & LOCAL FOLDER PICKER */
@@ -1468,19 +1715,33 @@
       if (j) openJobModal(j);
     }
 
+    function setAllJobDriveChecks(checked) {
+      document.querySelectorAll("#jmDrivesBox input[type=checkbox]").forEach(cb => {
+        cb.checked = checked;
+      });
+    }
+
     function openJobModal(job) {
-      document.getElementById("jobModalTitle").textContent = (job && job.id) ? "Edit Backup Profile" : "New Backup Profile";
+      document.getElementById("jobModalTitle").textContent = (job && job.id) ? "Edit Additive Backup Profile" : "New Additive Backup Profile";
       document.getElementById("jmId").value = job ? (job.id || "") : "";
       document.getElementById("jmName").value = job ? (job.name || "") : "";
       document.getElementById("jmSource").value = job ? (job.sourceDir || "/home/markvasey/Dropbox") : "/home/markvasey/Dropbox";
 
-      const sel = document.getElementById("jmDrive");
-      sel.innerHTML = drives.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(d.host)})</option>`).join("");
-      if (job && job.driveId) sel.value = job.driveId;
+      // Default to ALL configured drives when creating a new profile!
+      const selectedIds = job ? getJobDriveIds(job) : drives.map(d => d.id);
+      const defaultSelected = selectedIds.length > 0 ? selectedIds : drives.map(d => d.id);
+      const box = document.getElementById("jmDrivesBox");
+      box.innerHTML = drives.map(d => {
+        const isChecked = defaultSelected.includes(d.id);
+        return `
+          <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--text); font-weight:500;">
+            <input type="checkbox" value="${esc(d.id)}" ${isChecked ? "checked" : ""} />
+            <span>🖴 ${esc(d.name)} <span style="color:var(--muted); font-size:12px;">(${esc(d.defaultShare || "Public")})</span></span>
+          </label>`;
+      }).join("");
 
-      const selectedDrv = drives.find(d => d.id === sel.value);
-      document.getElementById("jmShare").value = job ? (job.share || (selectedDrv ? selectedDrv.defaultShare : "Public")) : (selectedDrv ? selectedDrv.defaultShare : "Public");
-      document.getElementById("jmDest").value = job ? (job.destDir || "Backups/Dropbox") : "Backups/Dropbox";
+      document.getElementById("jmShare").value = job ? (job.share || "") : "";
+      document.getElementById("jmDest").value = job ? (job.destDir || "MyBook/Data/Dropbox") : "MyBook/Data/Dropbox";
       document.getElementById("jmExcludes").value = job && job.excludes
         ? job.excludes.join(", ")
         : ".dropbox, .dropbox.cache, *.tmp, .DS_Store";
@@ -1534,6 +1795,12 @@
     }
 
     async function saveJobFromModal() {
+      const driveIds = Array.from(document.querySelectorAll("#jmDrivesBox input[type=checkbox]:checked"))
+        .map(cb => cb.value);
+      if (driveIds.length === 0) {
+        showToast("Please select at least one target NAS drive.", true);
+        return;
+      }
       const excludes = document.getElementById("jmExcludes").value
         .split(",")
         .map(s => s.trim())
@@ -1542,7 +1809,7 @@
         id: document.getElementById("jmId").value,
         name: document.getElementById("jmName").value,
         sourceDir: document.getElementById("jmSource").value,
-        driveId: document.getElementById("jmDrive").value,
+        driveIds,
         share: document.getElementById("jmShare").value,
         destDir: document.getElementById("jmDest").value,
         excludes
@@ -1579,6 +1846,9 @@
     }
 
     function closeModal(id) {
+      if (id === "previewModal") {
+        clearInterval(previewTickTimer);
+      }
       document.getElementById(id).classList.remove("open");
     }
 

@@ -57,18 +57,40 @@ type DriveUpdateInput struct {
 	Notes         string `json:"notes"`
 }
 
-// BackupJob defines a repeatable one-way incremental backup from a local directory to a NAS drive.
+// BackupJob defines a repeatable one-way additive backup from a local directory to one or more NAS drives.
 type BackupJob struct {
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
 	SourceDir   string     `json:"sourceDir"`
-	DriveID     string     `json:"driveId"`
-	Share       string     `json:"share"`
+	DriveIDs    []string   `json:"driveIds"`
+	DriveID     string     `json:"driveId,omitempty"` // legacy single-drive field migrated into DriveIDs
+	Share       string     `json:"share"`             // empty = use each target drive's DefaultShare
 	DestDir     string     `json:"destDir"`
 	Excludes    []string   `json:"excludes"`
 	LastRunAt   *time.Time `json:"lastRunAt,omitempty"`
 	LastStatus  string     `json:"lastStatus,omitempty"`
 	LastSummary string     `json:"lastSummary,omitempty"`
+}
+
+// TargetDriveIDs returns the deduplicated list of target drive IDs for this job.
+func (j BackupJob) TargetDriveIDs() []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, id := range j.DriveIDs {
+		id = strings.TrimSpace(id)
+		key := strings.ToLower(id)
+		if id != "" && !seen[key] {
+			seen[key] = true
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		id := strings.TrimSpace(j.DriveID)
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // BackupRunRecord stores an audit entry of a completed or failed backup run.
@@ -194,29 +216,30 @@ func defaultSeedConfig() AppConfig {
 				ID:           "seagate",
 				Name:         "Seagate Central",
 				Host:         "192.168.1.188",
-				Port:         445,
-				Protocol:     ProtocolSMB1,
-				DefaultShare: "Public",
-				Notes:        "Seagate-415D93.local (SMBv1 via libsmbclient — supports SMB password & disk usage)",
+				Port:         22,
+				Protocol:     ProtocolSFTP,
+				Username:     "admin",
+				DefaultShare: "Data/Public",
+				Notes:        "Seagate-415D93.local (SFTP port 22 as admin — fast browsing & disk space)",
 			},
 		},
 		Jobs: []BackupJob{
 			{
 				ID:        "dropbox-backups",
-				Name:      "Dropbox — Backups Folder",
+				Name:      "Dropbox — Backups Folder (Additive)",
 				SourceDir: filepath.Join(home, "Dropbox", "Backups"),
-				DriveID:   "wdmycloud",
-				Share:     "Public",
-				DestDir:   "Backups/Dropbox-Backups",
+				DriveIDs:  []string{"mycloud", "wdmycloud", "seagate"},
+				Share:     "",
+				DestDir:   "MyBook/Data/Dropbox/Backups",
 				Excludes:  []string{".dropbox", ".dropbox.cache", "*.tmp", ".DS_Store"},
 			},
 			{
 				ID:        "dropbox-full",
-				Name:      "Dropbox — Full Mirror Copy",
+				Name:      "Dropbox — Full Copy (Additive)",
 				SourceDir: filepath.Join(home, "Dropbox"),
-				DriveID:   "mycloud",
-				Share:     "Public",
-				DestDir:   "Backups/Dropbox",
+				DriveIDs:  []string{"mycloud", "wdmycloud", "seagate"},
+				Share:     "",
+				DestDir:   "MyBook/Data/Dropbox",
 				Excludes:  []string{".dropbox", ".dropbox.cache", "*.tmp", ".DS_Store"},
 			},
 		},
@@ -295,6 +318,10 @@ func (s *Store) loadLocked() error {
 	}
 	if cfg.Jobs == nil {
 		cfg.Jobs = []BackupJob{}
+	}
+	for i := range cfg.Jobs {
+		cfg.Jobs[i].DriveIDs = cfg.Jobs[i].TargetDriveIDs()
+		cfg.Jobs[i].DriveID = ""
 	}
 	if cfg.History == nil {
 		cfg.History = []BackupRunRecord{}
@@ -480,12 +507,13 @@ func (s *Store) UpsertJob(job BackupJob) (BackupJob, error) {
 
 	job.Name = strings.TrimSpace(job.Name)
 	job.SourceDir = strings.TrimSpace(job.SourceDir)
-	job.DriveID = strings.TrimSpace(job.DriveID)
+	job.DriveIDs = job.TargetDriveIDs()
+	job.DriveID = ""
 	job.Share = strings.Trim(strings.TrimSpace(job.Share), "/\\")
 	job.DestDir = strings.Trim(strings.TrimSpace(job.DestDir), "/\\")
 
-	if job.Name == "" || job.SourceDir == "" || job.DriveID == "" {
-		return BackupJob{}, errors.New("job name, source directory, and target drive are required")
+	if job.Name == "" || job.SourceDir == "" || len(job.DriveIDs) == 0 {
+		return BackupJob{}, errors.New("job name, source directory, and at least one target drive are required")
 	}
 	if job.ID == "" {
 		job.ID = slugify(job.Name) + "-" + fmt.Sprintf("%d", time.Now().Unix()%10000)

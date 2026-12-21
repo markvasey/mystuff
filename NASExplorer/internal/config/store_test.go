@@ -117,4 +117,19 @@ func TestStoreEncryptionAndPersistence(t *testing.T) {
 	if err != nil || sg.Port != 445 || sg.Protocol != ProtocolSMB1 || !sg.HasPassword {
 		t.Fatalf("expected ProtocolSMB1 on port 445 with saved password, got %+v err=%v", sg, err)
 	}
+
+	// Verify multi-drive BackupJob defaults and TargetDriveIDs normalization
+	multiJob, err := reloaded.UpsertJob(BackupJob{
+		ID:        "multi-test",
+		Name:      "Multi-Drive Dropbox Backup",
+		SourceDir: "/home/markvasey/Dropbox/Backups",
+		DriveIDs:  []string{"mycloud", "wdmycloud", "seagate", "mycloud"},
+		DestDir:   "MyBook/Data/Dropbox/Backups",
+	})
+	if err != nil {
+		t.Fatalf("UpsertJob multi-drive failed: %v", err)
+	}
+	if len(multiJob.DriveIDs) != 3 {
+		t.Fatalf("expected 3 deduplicated DriveIDs, got %+v", multiJob.DriveIDs)
+	}
 }
