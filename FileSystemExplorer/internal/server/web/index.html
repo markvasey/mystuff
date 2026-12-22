@@ -1,0 +1,957 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>File System Explorer</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-hover: #263449;
+      --panel-alt: #162032;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-strong: #0284c7;
+      --purple: #a78bfa;
+      --success: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 22px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand span.sub {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      background: var(--panel);
+      padding: 2px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+    }
+    .header-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 9px;
+    }
+    .container {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 18px 22px 44px;
+    }
+    button, select, input {
+      font: inherit;
+      color: var(--text);
+    }
+    button {
+      cursor: pointer;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 7px 13px;
+      border-radius: 7px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover:not(:disabled) {
+      background: var(--panel-hover);
+      border-color: #475569;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--accent-strong);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: #0369a1;
+    }
+    button.sm {
+      padding: 5px 10px;
+      font-size: 12.5px;
+    }
+    button.active-pill {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.1);
+    }
+    select, input {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 11px;
+      outline: none;
+    }
+    select:focus, input:focus {
+      border-color: var(--accent);
+    }
+
+    /* Drive Summary Tile */
+    .drive-tile {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 20px;
+      margin-bottom: 18px;
+    }
+    .tile-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .tile-title {
+      font-size: 16.5px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+      margin-top: 13px;
+    }
+    .stat-card {
+      background: #0b1220;
+      border: 1px solid rgba(51, 65, 85, 0.75);
+      border-radius: 8px;
+      padding: 10px 13px;
+    }
+    .stat-label {
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .stat-val {
+      font-size: 19px;
+      font-weight: 700;
+      margin-top: 3px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .capacity-bar-outer {
+      height: 11px;
+      background: #0b1220;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid rgba(51, 65, 85, 0.7);
+      position: relative;
+    }
+    .capacity-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #0284c7, #38bdf8, #22c55e);
+      transition: width 0.25s;
+    }
+    .capacity-bar-fill.indeterminate {
+      width: 32% !important;
+      position: absolute;
+      background: linear-gradient(90deg, transparent, #38bdf8, #22c55e, transparent);
+      animation: slideBar 1.3s infinite ease-in-out;
+    }
+    @keyframes slideBar {
+      0% { left: -32%; }
+      100% { left: 100%; }
+    }
+    .spinner {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border: 2px solid rgba(56, 189, 248, 0.28);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+      vertical-align: -2px;
+      flex-shrink: 0;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    /* Hotspots / Search Drawer */
+    .drawer-box {
+      background: var(--panel);
+      border: 1px solid var(--accent-strong);
+      border-radius: var(--radius);
+      margin-bottom: 16px;
+      overflow: hidden;
+      display: none;
+    }
+    .drawer-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 15px;
+      background: #0c2438;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+    }
+    .drawer-list {
+      max-height: 270px;
+      overflow-y: auto;
+    }
+
+    /* Tree Table Panel */
+    .panel-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 11px 15px;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .toolbar-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+    th, td {
+      padding: 8px 12px;
+      border-bottom: 1px solid rgba(51, 65, 85, 0.5);
+      font-variant-numeric: tabular-nums;
+    }
+    th {
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      background: rgba(15, 23, 42, 0.45);
+      user-select: none;
+    }
+    th.sortable {
+      cursor: pointer;
+    }
+    th.sortable:hover {
+      color: var(--text);
+    }
+    th.sorted {
+      color: var(--accent);
+    }
+    th.num, td.num {
+      text-align: right;
+    }
+    col.col-tree { width: auto; }
+    col.col-imm-files { width: 135px; }
+    col.col-rec-files { width: 170px; }
+    col.col-imm-size { width: 135px; }
+    col.col-rec-size { width: 185px; }
+
+    tr.tree-row:hover {
+      background: var(--panel-hover);
+    }
+    tr.tree-row.highlight {
+      background: rgba(56, 189, 248, 0.18);
+      outline: 1px solid var(--accent);
+    }
+
+    .tree-cell {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      overflow: hidden;
+    }
+    .exp-btn {
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      justify-content: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+      font-weight: 700;
+      line-height: 1;
+      border-radius: 5px;
+      background: #0b1220;
+      border: 1px solid #475569;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .exp-btn:hover:not(:disabled) {
+      background: var(--accent-strong);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .exp-placeholder {
+      width: 22px;
+      height: 22px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #475569;
+      flex-shrink: 0;
+      font-weight: 700;
+    }
+    .folder-label {
+      cursor: pointer;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .folder-label:hover {
+      color: var(--accent);
+      text-decoration: underline;
+    }
+    .subdir-hint {
+      font-size: 11px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .metric-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 3px;
+    }
+    .mini-bar {
+      width: 100%;
+      max-width: 115px;
+      height: 4px;
+      background: #0b1220;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .mini-fill-size {
+      height: 100%;
+      background: linear-gradient(90deg, #0284c7, #38bdf8);
+    }
+    .mini-fill-files {
+      height: 100%;
+      background: linear-gradient(90deg, #7c3aed, #a78bfa);
+    }
+    .muted-zero {
+      color: #475569;
+    }
+    .empty-msg {
+      padding: 34px 18px;
+      text-align: center;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>💽 File System Explorer</span>
+      <span class="sub">Local Disk Space &amp; File Count Tree</span>
+    </div>
+    <div class="header-controls">
+      <label for="driveSelect" style="font-size:12.5px; color:var(--muted); font-weight:600;">Drive:</label>
+      <select id="driveSelect" onchange="onDriveChange()" style="min-width:290px;"></select>
+      <button id="rescanBtn" onclick="triggerRescan()">🔄 Rescan Drive</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <!-- TOP DRIVE SUMMARY TILE -->
+    <div class="drive-tile">
+      <div class="tile-header">
+        <div class="tile-title">
+          <span id="tileMountTitle">Main Disk (/)</span>
+          <span id="tileDeviceBadge" class="badge">—</span>
+          <span id="tileFSBadge" class="badge">—</span>
+        </div>
+        <div id="tileScanStatus" style="font-size:12.5px; color:var(--muted);">Initializing...</div>
+      </div>
+
+      <div class="capacity-bar-outer">
+        <div id="tileBarFill" class="capacity-bar-fill" style="width:0%"></div>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">Total Space</div>
+          <div id="stTotalSpace" class="stat-val">—</div>
+          <div id="stInodesTotal" class="stat-sub">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Used Space</div>
+          <div id="stUsedSpace" class="stat-val" style="color:#38bdf8;">—</div>
+          <div id="stUsedPct" class="stat-sub">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Free Space</div>
+          <div id="stFreeSpace" class="stat-val" style="color:#4ade80;">—</div>
+          <div id="stRawFree" class="stat-sub">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Total Files (Scanned)</div>
+          <div id="stTotalFiles" class="stat-val" style="color:#c4b5fd;">—</div>
+          <div id="stTotalDirs" class="stat-sub">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Scanned File Size</div>
+          <div id="stScannedBytes" class="stat-val">—</div>
+          <div id="stDeniedNote" class="stat-sub">—</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- OPTIONAL HOTSPOTS / SEARCH DRAWER -->
+    <div id="drawerBox" class="drawer-box">
+      <div class="drawer-head">
+        <span id="drawerTitle">Top Folders</span>
+        <button class="sm" onclick="closeDrawer()">✕ Close</button>
+      </div>
+      <div id="drawerList" class="drawer-list"></div>
+    </div>
+
+    <!-- FOLDER TREE PANEL -->
+    <div class="panel-box">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <span style="font-size:12px; color:var(--muted); font-weight:600;">Order folders by:</span>
+          <button id="sortBtn_recSize" class="sm active-pill" onclick="setSort('recSize')">Recursive Size ↓</button>
+          <button id="sortBtn_recFiles" class="sm" onclick="setSort('recFiles')">Recursive Files ↓</button>
+          <button id="sortBtn_immFiles" class="sm" onclick="setSort('immFiles')">Immediate Files ↓</button>
+          <button id="sortBtn_immSize" class="sm" onclick="setSort('immSize')">Immediate Size ↓</button>
+          <button id="sortBtn_name" class="sm" onclick="setSort('name')">Name A–Z</button>
+        </div>
+        <div class="toolbar-group">
+          <input id="searchInput" type="text" placeholder="Find folder path..." style="width:200px;"
+            onkeydown="if(event.key==='Enter') runSearch()" />
+          <button class="sm" onclick="runSearch()">🔍 Find</button>
+          <button class="sm" onclick="showHotspots()" title="Show top 30 folders across the entire drive by current sort metric">🔥 Top 30 Hotspots</button>
+          <button class="sm" onclick="collapseAll()">⊟ Collapse All</button>
+        </div>
+      </div>
+
+      <div id="rootDirectFilesNote" style="display:none; padding:8px 15px; font-size:12.5px; color:var(--muted); background:rgba(15,23,42,0.3); border-bottom:1px solid var(--border);"></div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <colgroup>
+            <col class="col-tree" />
+            <col class="col-imm-files" />
+            <col class="col-rec-files" />
+            <col class="col-imm-size" />
+            <col class="col-rec-size" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th class="sortable" id="th_name" onclick="setSort('name')">Folder (+ to expand)</th>
+              <th class="num sortable" id="th_immFiles" onclick="setSort('immFiles')">Immediate Files</th>
+              <th class="num sortable" id="th_recFiles" onclick="setSort('recFiles')">Recursive Files</th>
+              <th class="num sortable" id="th_immSize" onclick="setSort('immSize')">Immediate Size</th>
+              <th class="num sortable sorted" id="th_recSize" onclick="setSort('recSize')">Recursive Size ↓</th>
+            </tr>
+          </thead>
+          <tbody id="treeBody">
+            <tr><td colspan="5" class="empty-msg"><span class="spinner"></span> Scanning drive...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let drives = [];
+    let activeMount = "/";
+    let currentSort = "recSize";
+    let pollTimer = null;
+
+    // Tree state:
+    // expandedPaths: Set of folder paths currently expanded (top-level starts UNEXPANDED!)
+    // childrenCache: Map(parentPath -> Array of sorted DirNode)
+    let expandedPaths = new Set();
+    let childrenCache = new Map();
+    let rootNodeMeta = null;
+    let rootTotalBytes = 0;
+    let rootTotalFiles = 0;
+    let highlightedPath = "";
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return { status: res.status, data };
+    }
+
+    function fmtBytes(bytes) {
+      if (bytes === null || bytes === undefined || isNaN(bytes)) return "—";
+      const b = Number(bytes);
+      if (b === 0) return "0 B";
+      if (b < 1024) return b + " B";
+      const units = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+      let u = -1, v = b;
+      do { v /= 1024; u++; } while (v >= 1024 && u < units.length - 1);
+      return v.toFixed(v >= 100 ? 0 : (v >= 10 ? 1 : 2)) + " " + units[u];
+    }
+
+    function fmtInt(n) {
+      if (n === null || n === undefined || isNaN(n)) return "—";
+      return Number(n).toLocaleString();
+    }
+
+    function esc(s) {
+      const d = document.createElement("div");
+      d.textContent = s ?? "";
+      return d.innerHTML;
+    }
+
+    async function init() {
+      const { data } = await api("/api/drives");
+      drives = data.drives || [];
+      const sel = document.getElementById("driveSelect");
+      sel.innerHTML = drives.map(d => {
+        const label = d.mountPoint === "/"
+          ? `Main Disk (/) — ${d.device} (${d.fsType}, ${fmtBytes(d.totalBytes)})`
+          : `${d.mountPoint} — ${d.device} (${d.fsType}, ${fmtBytes(d.totalBytes)})`;
+        return `<option value="${esc(d.mountPoint)}">${esc(label)}</option>`;
+      }).join("");
+
+      if (drives.length > 0) {
+        activeMount = drives[0].mountPoint;
+        sel.value = activeMount;
+      }
+      await selectMount(activeMount);
+    }
+
+    async function onDriveChange() {
+      const mp = document.getElementById("driveSelect").value;
+      await selectMount(mp);
+    }
+
+    async function selectMount(mp) {
+      activeMount = mp;
+      expandedPaths.clear();
+      childrenCache.clear();
+      highlightedPath = "";
+      closeDrawer();
+      document.getElementById("treeBody").innerHTML =
+        `<tr><td colspan="5" class="empty-msg"><span class="spinner"></span> Scanning ${esc(mp)}...</td></tr>`;
+      await pollScanStatus();
+    }
+
+    async function triggerRescan() {
+      expandedPaths.clear();
+      childrenCache.clear();
+      highlightedPath = "";
+      closeDrawer();
+      document.getElementById("treeBody").innerHTML =
+        `<tr><td colspan="5" class="empty-msg"><span class="spinner"></span> Rescanning ${esc(activeMount)}...</td></tr>`;
+      await api("/api/scan/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mount: activeMount })
+      });
+      await pollScanStatus();
+    }
+
+    async function pollScanStatus() {
+      clearTimeout(pollTimer);
+      try {
+        const { data } = await api("/api/scan/status?mount=" + encodeURIComponent(activeMount));
+        renderDriveTile(data.drive, data.scan);
+
+        if (data.scan.running || data.scan.phase === "scanning") {
+          document.getElementById("rescanBtn").disabled = true;
+          document.getElementById("treeBody").innerHTML = `
+            <tr><td colspan="5" class="empty-msg">
+              <div style="display:flex; align-items:center; justify-content:center; gap:10px; font-weight:600; color:var(--text);">
+                <span class="spinner"></span>
+                <span>Indexing ${esc(activeMount)}... ${fmtInt(data.scan.scannedFiles)} files across ${fmtInt(data.scan.scannedDirs)} folders (${(data.scan.elapsedMs / 1000).toFixed(1)}s)</span>
+              </div>
+            </td></tr>`;
+          pollTimer = setTimeout(pollScanStatus, 350);
+          return;
+        }
+
+        document.getElementById("rescanBtn").disabled = false;
+        if (data.scan.phase === "ready") {
+          await loadFolderChildren(activeMount);
+          renderTree();
+        } else if (data.scan.phase === "error") {
+          document.getElementById("treeBody").innerHTML =
+            `<tr><td colspan="5" class="empty-msg" style="color:#fca5a5;">Scan failed: ${esc(data.scan.error)}</td></tr>`;
+        }
+      } catch (e) {
+        document.getElementById("rescanBtn").disabled = false;
+        document.getElementById("treeBody").innerHTML =
+          `<tr><td colspan="5" class="empty-msg" style="color:#fca5a5;">Error: ${esc(e.message)}</td></tr>`;
+      }
+    }
+
+    function renderDriveTile(drv, scan) {
+      if (!drv) return;
+      document.getElementById("tileMountTitle").textContent =
+        drv.mountPoint === "/" ? "Main Disk (/)" : `Drive (${drv.mountPoint})`;
+      document.getElementById("tileDeviceBadge").textContent = drv.device || "—";
+      document.getElementById("tileFSBadge").textContent = (drv.fsType || "local").toUpperCase();
+
+      const usedPct = drv.totalBytes > 0 ? ((drv.usedBytes / drv.totalBytes) * 100) : 0;
+      const bar = document.getElementById("tileBarFill");
+
+      document.getElementById("stTotalSpace").textContent = fmtBytes(drv.totalBytes);
+      document.getElementById("stInodesTotal").textContent = drv.totalInodes > 0
+        ? `${fmtInt(drv.usedInodes)} / ${fmtInt(drv.totalInodes)} filesystem inodes`
+        : "Block storage";
+
+      document.getElementById("stUsedSpace").textContent = fmtBytes(drv.usedBytes);
+      document.getElementById("stUsedPct").textContent = `${usedPct.toFixed(1)}% of capacity used`;
+
+      document.getElementById("stFreeSpace").textContent = fmtBytes(drv.freeBytes);
+      const reserved = drv.rawFreeBytes > drv.freeBytes ? (drv.rawFreeBytes - drv.freeBytes) : 0;
+      document.getElementById("stRawFree").textContent = reserved > 0
+        ? `Available to user (+${fmtBytes(reserved)} root-reserved)`
+        : "Available space";
+
+      if (scan) {
+        document.getElementById("stTotalFiles").textContent = fmtInt(scan.scannedFiles);
+        document.getElementById("stTotalDirs").textContent = `${fmtInt(scan.scannedDirs)} folders on this filesystem`;
+        document.getElementById("stScannedBytes").textContent = fmtBytes(scan.scannedBytes);
+        document.getElementById("stDeniedNote").textContent = scan.deniedDirs > 0
+          ? `${fmtInt(scan.deniedDirs)} root-only system dirs skipped (🔒)`
+          : "All folders readable";
+
+        const statusEl = document.getElementById("tileScanStatus");
+        if (scan.running || scan.phase === "scanning") {
+          bar.classList.add("indeterminate");
+          statusEl.innerHTML = `<span class="spinner"></span> Scanning... ${(scan.elapsedMs / 1000).toFixed(1)}s`;
+        } else if (scan.phase === "ready") {
+          bar.classList.remove("indeterminate");
+          bar.style.width = `${Math.min(100, usedPct).toFixed(1)}%`;
+          statusEl.textContent = `Scanned in ${(scan.elapsedMs / 1000).toFixed(2)}s · Stayed strictly on ${drv.device}`;
+        } else {
+          bar.classList.remove("indeterminate");
+          bar.style.width = `${Math.min(100, usedPct).toFixed(1)}%`;
+          statusEl.textContent = scan.error || "";
+        }
+      }
+    }
+
+    async function loadFolderChildren(folderPath) {
+      const qs = new URLSearchParams({
+        mount: activeMount,
+        path: folderPath,
+        sort: currentSort
+      });
+      const { status, data } = await api("/api/tree?" + qs.toString());
+      if (status === 202 || !data.ready) return false;
+
+      rootTotalBytes = data.rootBytes || 0;
+      rootTotalFiles = data.rootFiles || 0;
+      if (folderPath === activeMount) {
+        rootNodeMeta = data.node;
+      }
+      childrenCache.set(folderPath, data.children || []);
+      return true;
+    }
+
+    async function toggleExpand(folderPath) {
+      if (expandedPaths.has(folderPath)) {
+        expandedPaths.delete(folderPath);
+        renderTree();
+        return;
+      }
+      if (!childrenCache.has(folderPath)) {
+        await loadFolderChildren(folderPath);
+      }
+      expandedPaths.add(folderPath);
+      renderTree();
+    }
+
+    async function collapseAll() {
+      expandedPaths.clear();
+      highlightedPath = "";
+      renderTree();
+    }
+
+    async function setSort(sortBy) {
+      currentSort = sortBy;
+      for (const key of ["recSize", "recFiles", "immFiles", "immSize", "name"]) {
+        const btn = document.getElementById("sortBtn_" + key);
+        if (btn) btn.classList.toggle("active-pill", key === sortBy);
+        const th = document.getElementById("th_" + key);
+        if (th) {
+          th.classList.toggle("sorted", key === sortBy);
+          const baseLabels = {
+            name: "Folder (+ to expand)",
+            immFiles: "Immediate Files",
+            recFiles: "Recursive Files",
+            immSize: "Immediate Size",
+            recSize: "Recursive Size"
+          };
+          th.textContent = baseLabels[key] + (key === sortBy ? (key === "name" ? " ↑" : " ↓") : "");
+        }
+      }
+      // Reload root + all currently expanded folders in parallel so open branches stay open in the new order!
+      const pathsToRefresh = [activeMount, ...Array.from(expandedPaths)];
+      await Promise.all(pathsToRefresh.map(p => loadFolderChildren(p)));
+      renderTree();
+
+      // If hotspots drawer is open, refresh it with the new sort metric too
+      if (document.getElementById("drawerBox").style.display === "block" &&
+          document.getElementById("drawerBox").dataset.mode === "hotspots") {
+        showHotspots();
+      }
+    }
+
+    function renderTree() {
+      const tbody = document.getElementById("treeBody");
+      const rootChildren = childrenCache.get(activeMount) || [];
+
+      const noteEl = document.getElementById("rootDirectFilesNote");
+      if (rootNodeMeta && (rootNodeMeta.immediateFiles > 0 || rootNodeMeta.immediateBytes > 0)) {
+        noteEl.style.display = "block";
+        noteEl.textContent = `Direct files in ${activeMount} root (outside subfolders): ${fmtInt(rootNodeMeta.immediateFiles)} file(s), ${fmtBytes(rootNodeMeta.immediateBytes)}`;
+      } else {
+        noteEl.style.display = "none";
+      }
+
+      if (!rootChildren.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="empty-msg">No subfolders found in ${esc(activeMount)}.</td></tr>`;
+        return;
+      }
+
+      const rows = [];
+      const appendLevel = (nodes, depth) => {
+        for (const n of nodes) {
+          const isExp = expandedPaths.has(n.path);
+          const isHi = highlightedPath === n.path;
+          const indentPx = depth * 22;
+
+          const sizeShare = rootTotalBytes > 0 ? Math.min(100, (n.recursiveBytes / rootTotalBytes) * 100) : 0;
+          const fileShare = rootTotalFiles > 0 ? Math.min(100, (n.recursiveFiles / rootTotalFiles) * 100) : 0;
+
+          const lockBadge = n.accessDenied
+            ? ` <span title="Permission denied (root-only)" style="font-size:11px;">🔒</span>`
+            : (n.deniedSubdirs > 0 ? ` <span title="${n.deniedSubdirs} restricted subfolder(s) inside" style="font-size:11px; opacity:0.65;">🔒</span>` : "");
+
+          const subHint = n.subdirCount > 0
+            ? `<span class="subdir-hint">(${fmtInt(n.subdirCount)} dir${n.subdirCount === 1 ? "" : "s"})</span>`
+            : "";
+
+          rows.push(`
+            <tr class="tree-row ${isHi ? "highlight" : ""}" data-path="${esc(n.path)}">
+              <td>
+                <div class="tree-cell" style="padding-left:${indentPx}px;">
+                  ${n.hasChildren
+                    ? `<button class="exp-btn" data-toggle="${esc(n.path)}" title="${isExp ? "Collapse" : "Expand"}">${isExp ? "−" : "+"}</button>`
+                    : `<span class="exp-placeholder">·</span>`}
+                  <span>📁</span>
+                  <span class="folder-label" data-toggle="${n.hasChildren ? esc(n.path) : ""}" title="${esc(n.path)}">${esc(n.name)}</span>
+                  ${subHint}${lockBadge}
+                </div>
+              </td>
+              <td class="num ${n.immediateFiles === 0 ? "muted-zero" : ""}">${fmtInt(n.immediateFiles)}</td>
+              <td class="num">
+                <div class="metric-wrap">
+                  <span style="font-weight:${currentSort === "recFiles" ? "700" : "500"}; color:${currentSort === "recFiles" ? "#c4b5fd" : "var(--text)"};">${fmtInt(n.recursiveFiles)}</span>
+                  <div class="mini-bar"><div class="mini-fill-files" style="width:${fileShare.toFixed(1)}%"></div></div>
+                </div>
+              </td>
+              <td class="num ${n.immediateBytes === 0 ? "muted-zero" : ""}">${fmtBytes(n.immediateBytes)}</td>
+              <td class="num">
+                <div class="metric-wrap">
+                  <span style="font-weight:700; color:${currentSort === "recSize" ? "#7dd3fc" : "var(--text)"};">${fmtBytes(n.recursiveBytes)}</span>
+                  <div class="mini-bar"><div class="mini-fill-size" style="width:${sizeShare.toFixed(1)}%"></div></div>
+                </div>
+              </td>
+            </tr>`);
+
+          if (isExp) {
+            const kids = childrenCache.get(n.path) || [];
+            appendLevel(kids, depth + 1);
+          }
+        }
+      };
+
+      appendLevel(rootChildren, 0);
+      tbody.innerHTML = rows.join("");
+
+      // Event delegation for + / - buttons and folder names
+      tbody.querySelectorAll("[data-toggle]").forEach(el => {
+        const p = el.getAttribute("data-toggle");
+        if (p) {
+          el.onclick = e => {
+            e.stopPropagation();
+            toggleExpand(p);
+          };
+        }
+      });
+    }
+
+    async function showHotspots() {
+      const box = document.getElementById("drawerBox");
+      const list = document.getElementById("drawerList");
+      box.style.display = "block";
+      box.dataset.mode = "hotspots";
+      const sortNames = {
+        recSize: "Recursive Size",
+        recFiles: "Recursive File Count",
+        immFiles: "Immediate File Count",
+        immSize: "Immediate Size",
+        name: "Name"
+      };
+      document.getElementById("drawerTitle").textContent =
+        `🔥 Top 30 Folders across ${activeMount} by ${sortNames[currentSort] || currentSort} (click any row to reveal in tree)`;
+      list.innerHTML = `<div class="empty-msg"><span class="spinner"></span> Loading...</div>`;
+
+      const qs = new URLSearchParams({ mount: activeMount, sort: currentSort, limit: "30" });
+      const { data } = await api("/api/hotspots?" + qs.toString());
+      renderDrawerItems(data.items || []);
+    }
+
+    async function runSearch() {
+      const q = (document.getElementById("searchInput").value || "").trim();
+      if (!q) return;
+      const box = document.getElementById("drawerBox");
+      const list = document.getElementById("drawerList");
+      box.style.display = "block";
+      box.dataset.mode = "search";
+      document.getElementById("drawerTitle").textContent =
+        `🔍 Matching Folders for "${q}" (click any row to reveal in tree)`;
+      list.innerHTML = `<div class="empty-msg"><span class="spinner"></span> Searching...</div>`;
+
+      const qs = new URLSearchParams({ mount: activeMount, q, sort: currentSort, limit: "40" });
+      const { data } = await api("/api/search?" + qs.toString());
+      renderDrawerItems(data.items || []);
+    }
+
+    function renderDrawerItems(items) {
+      const list = document.getElementById("drawerList");
+      if (!items.length) {
+        list.innerHTML = `<div class="empty-msg" style="padding:18px;">No matching folders found.</div>`;
+        return;
+      }
+      list.innerHTML = `
+        <table>
+          <colgroup>
+            <col class="col-tree" />
+            <col class="col-imm-files" />
+            <col class="col-rec-files" />
+            <col class="col-imm-size" />
+            <col class="col-rec-size" />
+          </colgroup>
+          <tbody>
+            ${items.map(n => `
+              <tr class="tree-row" style="cursor:pointer;" data-jump="${esc(n.path)}">
+                <td style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(n.path)}">
+                  📁 ${esc(n.path)}
+                </td>
+                <td class="num">${fmtInt(n.immediateFiles)}</td>
+                <td class="num" style="color:#c4b5fd; font-weight:600;">${fmtInt(n.recursiveFiles)}</td>
+                <td class="num">${fmtBytes(n.immediateBytes)}</td>
+                <td class="num" style="color:#7dd3fc; font-weight:700;">${fmtBytes(n.recursiveBytes)}</td>
+              </tr>`).join("")}
+          </tbody>
+        </table>`;
+      list.querySelectorAll("[data-jump]").forEach(row => {
+        row.onclick = () => jumpToPathInTree(row.getAttribute("data-jump"));
+      });
+    }
+
+    async function jumpToPathInTree(targetPath) {
+      if (!targetPath) return;
+      // Compute every ancestor directory from activeMount down to targetPath's parent
+      const ancestors = [];
+      const prefix = activeMount === "/" ? "" : activeMount;
+      const rel = targetPath.startsWith(prefix) ? targetPath.slice(prefix.length) : targetPath;
+      const parts = rel.split("/").filter(Boolean);
+
+      let cur = activeMount === "/" ? "" : activeMount;
+      for (let i = 0; i < parts.length - 1; i++) {
+        cur = cur + "/" + parts[i];
+        ancestors.push(cur);
+      }
+
+      for (const anc of ancestors) {
+        if (!childrenCache.has(anc)) {
+          await loadFolderChildren(anc);
+        }
+        expandedPaths.add(anc);
+      }
+      highlightedPath = targetPath;
+      renderTree();
+
+      // Scroll target row smoothly into view
+      const rows = document.querySelectorAll("#treeBody tr[data-path]");
+      for (const r of rows) {
+        if (r.getAttribute("data-path") === targetPath) {
+          r.scrollIntoView({ behavior: "smooth", block: "center" });
+          break;
+        }
+      }
+    }
+
+    function closeDrawer() {
+      document.getElementById("drawerBox").style.display = "none";
+    }
+
+    init();
+  </script>
+</body>
+</html>

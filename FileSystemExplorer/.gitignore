@@ -1,0 +1,5 @@
+# Compiled binary
+/fsexplorer
+*.exe
+coverage.out
+*.log
