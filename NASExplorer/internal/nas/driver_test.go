@@ -100,4 +100,20 @@ func TestShellQuoteSingle(t *testing.T) {
 	}
 }
 
+func TestToSMBRelPreservesPosixSpecialChars(t *testing.T) {
+	in := `Ross House/Order <noreply@boxt.co.uk> | Receipt: 1.eml`
+	smbPath, cleanRel, err := toSMBRel(in)
+	if err != nil {
+		t.Fatalf("toSMBRel returned unexpected error: %v", err)
+	}
+	if cleanRel != in {
+		t.Fatalf("cleanRel = %q, want %q", cleanRel, in)
+	}
+	wantSMB := `Ross House\Order <noreply@boxt.co.uk> | Receipt: 1.eml`
+	if smbPath != wantSMB {
+		t.Fatalf("smbPath = %q, want %q", smbPath, wantSMB)
+	}
+}
+
+
 

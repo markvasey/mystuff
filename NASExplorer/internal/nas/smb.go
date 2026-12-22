@@ -90,9 +90,10 @@ func (s *smbSession) mountShare(ctx context.Context, share string) (*smb2.Share,
 	if existing, ok := s.shares[key]; ok {
 		return existing.WithContext(ctx), nil
 	}
-	// Pass clean UNC \\host\share without :port so Samba servers accept TREE_CONNECT.
+	// Pass clean UNC \\host\share without :port and enable POSIX character mapping (mapposix)
+	// so Linux filenames containing <, >, |, :, ?, *, ", or trailing spaces/dots work seamlessly over SMB.
 	unc := fmt.Sprintf(`\\%s\%s`, s.cfg.Host, share)
-	sh, err := s.session.WithContext(ctx).Mount(unc)
+	sh, err := s.session.WithContext(ctx).Mount(unc, smb2.WithMapPosix())
 	if err != nil {
 		return nil, fmt.Errorf("mounting share %q: %w", share, err)
 	}
