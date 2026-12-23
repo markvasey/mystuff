@@ -6,7 +6,7 @@ Archive of older learning projects, language experiments, and utility prototypes
 
 | Folder | Language(s) | Description |
 | :--- | :--- | :--- |
-| [`FindPrimes/`](./FindPrimes/) | C++, Python, Rust | Prime-number generation experiments ranging from $\sqrt{n}$ trial division to multi-threaded segmented sieves. |
+| [`FindPrimes/`](./FindPrimes/) | C++, Python, Rust | Prime-number generation experiments ranging from $\sqrt{n}$ trial division to multi-process wheel-accelerated segmented sieves. |
 | [`HelloWorld/`](./HelloWorld/) | Java, Python, Rust, Scala | Standalone single-file "Hello, World!" snippets plus minimal Maven and Cargo starter projects. |
 | [`Hikari/`](./Hikari/) | Java (Maven) | Reference snippets for HikariCP SQL Server configuration, JDBC `CallableStatement` stored-procedure calls, and timed Java `HttpClient` streaming reads. |
 | [`gs-serving-web-content/`](./gs-serving-web-content/) | Java (Spring Boot) | Completed Spring Guides *Serving Web Content* tutorial using Spring MVC and Thymeleaf on port `8080` (upgraded to Spring Boot `3.5.16`). |

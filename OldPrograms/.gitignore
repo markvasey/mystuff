@@ -6,6 +6,8 @@ target/
 *.class
 *.exe
 *.log
+__pycache__/
+*.py[cod]
 HelloWorld/rust/main
 
 data/
