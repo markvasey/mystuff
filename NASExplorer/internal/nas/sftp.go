@@ -135,10 +135,13 @@ func toSFTPPath(share, relPath string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	share = strings.Trim(strings.TrimSpace(share), "/\\")
+	cleanShare, err := CleanRelPath(share)
+	if err != nil {
+		return "", "", err
+	}
 	base := "/"
-	if share != "" && share != "." {
-		base = "/" + share
+	if cleanShare != "" {
+		base = "/" + cleanShare
 	}
 	if cleanRel == "" {
 		return base, "", nil
@@ -215,8 +218,9 @@ func (s *sftpSession) DiskUsage(_ context.Context, share string) (*DiskUsage, er
 	}, nil
 }
 
-const fastListPerlScript = `
-my $d = $ARGV[0];
+const fastListPerlCmd = `/usr/bin/perl -e '
+my $d = do { local $/; <STDIN> };
+exit 2 unless defined $d && length($d);
 opendir(my $dh, $d) or exit 2;
 my %seen;
 while (defined(my $n = readdir($dh))) {
@@ -228,7 +232,7 @@ while (defined(my $n = readdir($dh))) {
   my $isdir = (-d _) ? 1 : 0;
   print "$isdir\t$s[7]\t$s[9]\t$n\0";
 }
-`
+'`
 
 func shellQuoteSingle(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
@@ -244,8 +248,9 @@ func (s *sftpSession) listDirFastSSH(full, cleanRel string) ([]Entry, bool) {
 	}
 	defer sess.Close()
 
-	cmd := "/usr/bin/perl -e " + shellQuoteSingle(fastListPerlScript) + " -- " + shellQuoteSingle(full)
-	out, err := sess.Output(cmd)
+	// Pass the target directory path over STDIN rather than interpolating it into the remote shell command.
+	sess.Stdin = strings.NewReader(full)
+	out, err := sess.Output(fastListPerlCmd)
 	if err != nil {
 		return nil, false
 	}

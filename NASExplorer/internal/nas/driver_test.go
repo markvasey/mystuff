@@ -5,7 +5,9 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -112,6 +114,86 @@ func TestToSMBRelPreservesPosixSpecialChars(t *testing.T) {
 	wantSMB := `Ross House\Order <noreply@boxt.co.uk> | Receipt: 1.eml`
 	if smbPath != wantSMB {
 		t.Fatalf("smbPath = %q, want %q", smbPath, wantSMB)
+	}
+}
+
+func TestToSFTPPathAndFastListPerlCmd(t *testing.T) {
+	cases := []struct {
+		share    string
+		rel      string
+		wantFull string
+		wantRel  string
+		wantErr  bool
+	}{
+		{"", "", "/", "", false},
+		{"/", "", "/", "", false},
+		{"Data/Public", "Photos/2026", "/Data/Public/Photos/2026", "Photos/2026", false},
+		{"/Data/Public/", "/Docs/", "/Data/Public/Docs", "Docs", false},
+		{"../etc", "passwd", "", "", true},
+		{"Data/../../etc", "", "", "", true},
+		{"Data/Public", "../../etc/passwd", "", "", true},
+	}
+	for _, tc := range cases {
+		full, cleanRel, err := toSFTPPath(tc.share, tc.rel)
+		if tc.wantErr && err == nil {
+			t.Fatalf("toSFTPPath(%q, %q) expected error, got full=%q", tc.share, tc.rel, full)
+		}
+		if !tc.wantErr && (err != nil || full != tc.wantFull || cleanRel != tc.wantRel) {
+			t.Fatalf("toSFTPPath(%q, %q) = (%q, %q, %v), want (%q, %q, nil)",
+				tc.share, tc.rel, full, cleanRel, err, tc.wantFull, tc.wantRel)
+		}
+	}
+
+	if _, err := exec.LookPath("/usr/bin/perl"); err == nil {
+		dir := filepath.Join(t.TempDir(), "Mark's Folder")
+		if err := os.MkdirAll(filepath.Join(dir, "SubDir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, ".AppleDouble"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.Command("/bin/sh", "-c", fastListPerlCmd)
+		cmd.Stdin = strings.NewReader(dir)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("fastListPerlCmd failed: %v", err)
+		}
+		text := string(out)
+		if !strings.Contains(text, "\tSubDir\x00") || !strings.Contains(text, "\tnote.txt\x00") {
+			t.Fatalf("fastListPerlCmd output missing expected entries: %q", text)
+		}
+		if strings.Contains(text, ".AppleDouble") {
+			t.Fatalf("fastListPerlCmd failed to filter .AppleDouble: %q", text)
+		}
+	}
+}
+
+func TestLocalDirSessionRejectsShareAndPathTraversal(t *testing.T) {
+	root := t.TempDir()
+	sess := &LocalDirSession{Root: root}
+	ctx := context.Background()
+
+	if _, err := sess.ListDir(ctx, "../outside", ""); err == nil {
+		t.Fatal("expected ListDir to reject share traversal")
+	}
+	if _, err := sess.ListDir(ctx, "Public/../../outside", ""); err == nil {
+		t.Fatal("expected ListDir to reject nested share traversal")
+	}
+	if _, _, err := sess.OpenRead(ctx, "Public", "../../etc/passwd"); err == nil {
+		t.Fatal("expected OpenRead to reject relPath traversal")
+	}
+	if _, err := sess.WriteFile(ctx, "../outside", "pwn.txt", strings.NewReader("x"), time.Time{}, nil); err == nil {
+		t.Fatal("expected WriteFile to reject share traversal")
+	}
+	if err := sess.Remove(ctx, "../outside", "file.txt", false); err == nil {
+		t.Fatal("expected Remove to reject share traversal")
+	}
+	if err := sess.Rename(ctx, "../outside", "a.txt", "b.txt"); err == nil {
+		t.Fatal("expected Rename to reject share traversal")
 	}
 }
 

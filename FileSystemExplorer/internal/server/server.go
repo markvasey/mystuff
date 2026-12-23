@@ -103,7 +103,7 @@ func (s *Server) getQueryCI(r *http.Request, key string) string {
 	return ""
 }
 
-func (s *Server) resolveDrive(mount string) (mounts.DriveInfo, error) {
+func (s *Server) matchDiscoveredDrive(mount string) (mounts.DriveInfo, error) {
 	mount = strings.TrimSpace(mount)
 	if mount == "" {
 		mount = "/"
@@ -111,18 +111,29 @@ func (s *Server) resolveDrive(mount string) (mounts.DriveInfo, error) {
 	mount = filepath.Clean(mount)
 
 	drives, err := s.discover()
-	if err == nil {
-		for _, d := range drives {
-			if filepath.Clean(d.MountPoint) == mount {
-				// Refresh live block free/used stats
-				if live, serr := mounts.StatMount(d.MountPoint, d.Device, d.FSType); serr == nil {
-					return live, nil
-				}
-				return d, nil
-			}
+	if err != nil {
+		return mounts.DriveInfo{}, err
+	}
+	for _, d := range drives {
+		cleanMP := filepath.Clean(d.MountPoint)
+		if cleanMP == mount {
+			d.MountPoint = cleanMP
+			return d, nil
 		}
 	}
-	return mounts.StatMount(mount, mount, "local")
+	return mounts.DriveInfo{}, fmt.Errorf("mount point %q is not a discovered drive", mount)
+}
+
+func (s *Server) resolveDrive(mount string) (mounts.DriveInfo, error) {
+	d, err := s.matchDiscoveredDrive(mount)
+	if err != nil {
+		return mounts.DriveInfo{}, err
+	}
+	// Refresh live block free/used stats using the untainted discovered mount point
+	if live, serr := mounts.StatMount(d.MountPoint, d.Device, d.FSType); serr == nil {
+		return live, nil
+	}
+	return d, nil
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -147,18 +158,12 @@ func (s *Server) handleScanStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	mp := strings.TrimSpace(s.getQueryCI(r, "mount"))
-	if mp == "" {
-		mp = "/"
-	}
-	mp = filepath.Clean(mp)
-
-	drv, err := s.resolveDrive(mp)
+	drv, err := s.resolveDrive(s.getQueryCI(r, "mount"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	prog, _ := s.manager.GetStatus(mp, true)
+	prog, _ := s.manager.GetStatus(drv.MountPoint, true)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"drive": drv,
 		"scan":  prog,
@@ -175,17 +180,12 @@ func (s *Server) handleScanStart(w http.ResponseWriter, r *http.Request) {
 		Mount string `json:"mount"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req)
-	mp := strings.TrimSpace(req.Mount)
-	if mp == "" {
-		mp = "/"
-	}
-	mp = filepath.Clean(mp)
-	drv, err := s.resolveDrive(mp)
+	drv, err := s.resolveDrive(req.Mount)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	prog := s.manager.StartScan(mp, true)
+	prog := s.manager.StartScan(drv.MountPoint, true)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"drive": drv,
 		"scan":  prog,
@@ -197,24 +197,25 @@ func (s *Server) handleTree(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	mp := strings.TrimSpace(s.getQueryCI(r, "mount"))
-	if mp == "" {
-		mp = "/"
+	drv, err := s.matchDiscoveredDrive(s.getQueryCI(r, "mount"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	mp = filepath.Clean(mp)
 
 	target := strings.TrimSpace(s.getQueryCI(r, "path"))
 	if target == "" {
-		target = mp
+		target = drv.MountPoint
+	} else {
+		target = filepath.Clean(target)
 	}
-	target = filepath.Clean(target)
 
 	sortBy := strings.TrimSpace(s.getQueryCI(r, "sort"))
 	if sortBy == "" {
 		sortBy = scanner.SortRecSize
 	}
 
-	prog, idx := s.manager.GetStatus(mp, true)
+	prog, idx := s.manager.GetStatus(drv.MountPoint, true)
 	if idx == nil {
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"ready": false,
@@ -247,11 +248,11 @@ func (s *Server) handleHotspots(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	mp := strings.TrimSpace(s.getQueryCI(r, "mount"))
-	if mp == "" {
-		mp = "/"
+	drv, err := s.matchDiscoveredDrive(s.getQueryCI(r, "mount"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	mp = filepath.Clean(mp)
 	sortBy := strings.TrimSpace(s.getQueryCI(r, "sort"))
 	if sortBy == "" {
 		sortBy = scanner.SortRecSize
@@ -261,7 +262,7 @@ func (s *Server) handleHotspots(w http.ResponseWriter, r *http.Request) {
 		limit = 30
 	}
 
-	prog, idx := s.manager.GetStatus(mp, true)
+	prog, idx := s.manager.GetStatus(drv.MountPoint, true)
 	if idx == nil {
 		writeJSON(w, http.StatusAccepted, map[string]any{"ready": false, "scan": prog})
 		return
@@ -279,11 +280,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	mp := strings.TrimSpace(s.getQueryCI(r, "mount"))
-	if mp == "" {
-		mp = "/"
+	drv, err := s.matchDiscoveredDrive(s.getQueryCI(r, "mount"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	mp = filepath.Clean(mp)
 	q := strings.ToLower(strings.TrimSpace(s.getQueryCI(r, "q")))
 	sortBy := strings.TrimSpace(s.getQueryCI(r, "sort"))
 	if sortBy == "" {
@@ -294,7 +295,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		limit = 40
 	}
 
-	prog, idx := s.manager.GetStatus(mp, true)
+	prog, idx := s.manager.GetStatus(drv.MountPoint, true)
 	if idx == nil {
 		writeJSON(w, http.StatusAccepted, map[string]any{"ready": false, "scan": prog})
 		return

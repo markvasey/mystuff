@@ -211,20 +211,44 @@ type LocalDirSession struct {
 func (l *LocalDirSession) Close() error { return nil }
 
 func (l *LocalDirSession) resolve(share, relPath string) (string, string, error) {
+	if strings.TrimSpace(l.Root) == "" {
+		return "", "", errors.New("local session root is not configured")
+	}
+	rootAbs, err := filepath.Abs(l.Root)
+	if err != nil {
+		return "", "", err
+	}
+	cleanShare, err := CleanRelPath(share)
+	if err != nil {
+		return "", "", err
+	}
 	cleanRel, err := CleanRelPath(relPath)
 	if err != nil {
 		return "", "", err
 	}
-	share = strings.Trim(strings.TrimSpace(share), "/\\")
-	base := l.Root
-	if share != "" {
-		base = filepath.Join(l.Root, share)
+	target := rootAbs
+	if cleanShare != "" {
+		target = filepath.Join(target, filepath.FromSlash(cleanShare))
 	}
-	full := base
 	if cleanRel != "" {
-		full = filepath.Join(base, filepath.FromSlash(cleanRel))
+		target = filepath.Join(target, filepath.FromSlash(cleanRel))
 	}
-	return full, cleanRel, nil
+	fullAbs, err := filepath.Abs(target)
+	if err != nil {
+		return "", "", err
+	}
+	fullAbs = filepath.Clean(fullAbs)
+	if fullAbs == rootAbs {
+		return rootAbs, cleanRel, nil
+	}
+	rootPrefix := rootAbs
+	if !strings.HasSuffix(rootPrefix, string(filepath.Separator)) {
+		rootPrefix += string(filepath.Separator)
+	}
+	if !strings.HasPrefix(fullAbs, rootPrefix) {
+		return "", "", errors.New("resolved path escapes local session root")
+	}
+	return fullAbs, cleanRel, nil
 }
 
 func (l *LocalDirSession) ListShares(_ context.Context) ([]ShareInfo, error) {

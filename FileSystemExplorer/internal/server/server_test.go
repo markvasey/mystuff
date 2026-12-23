@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,4 +126,48 @@ func TestServerExactAndCaseInsensitiveEndpoints(t *testing.T) {
 	if len(treeFiles.Children) != 2 || treeFiles.Children[0].Name != "ManyFiles" || treeFiles.Children[0].ImmediateFiles != 8 {
 		t.Fatalf("unexpected treeFiles: %+v", treeFiles)
 	}
+
+	// 4. Reject arbitrary unmounted/undiscovered paths across exact and case-insensitive endpoints
+	unmounted := t.TempDir()
+	q := url.QueryEscape(unmounted)
+	for _, ep := range []string{
+		"/api/scan/status?mount=" + q,
+		"/API/Scan/Status?Mount=" + q,
+		"/api/tree?mount=" + q,
+		"/API/Tree?Mount=" + q,
+		"/api/hotspots?mount=" + q,
+		"/API/Hotspots?Mount=" + q,
+		"/api/search?mount=" + q + "&q=test",
+		"/API/Search?Mount=" + q + "&Q=test",
+	} {
+		resp, err := http.Get(ts.URL + ep)
+		if err != nil {
+			t.Fatalf("GET %s: %v", ep, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET %s status=%d, want 400 Bad Request", ep, resp.StatusCode)
+		}
+	}
+
+	for _, ep := range []string{"/api/scan/start", "/API/Scan/Start"} {
+		body := strings.NewReader(`{"mount":` + mustJSONString(t, unmounted) + `}`)
+		resp, err := http.Post(ts.URL+ep, "application/json", body)
+		if err != nil {
+			t.Fatalf("POST %s: %v", ep, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST %s status=%d, want 400 Bad Request", ep, resp.StatusCode)
+		}
+	}
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
