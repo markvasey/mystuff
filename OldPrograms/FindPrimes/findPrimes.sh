@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PRIMES_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/primes"
+W30_FILE="$PRIMES_DIR/primes.w30"
 
 for arg in "$@"; do
     case "$arg" in
@@ -12,13 +13,8 @@ for arg in "$@"; do
     esac
 done
 
-shopt -s nullglob
-snapshots=("$PRIMES_DIR"/primes-*.txt)
-shopt -u nullglob
-
-if (( ${#snapshots[@]} > 0 )); then
-    latest_file="${snapshots[${#snapshots[@]}-1]}"
-    exec python3 "$SCRIPT_DIR/findPrimes6.py" "$latest_file" "$@"
+if [[ -f "$W30_FILE" ]]; then
+    exec python3 "$SCRIPT_DIR/findPrimes6.py" "$W30_FILE" "$@"
 else
     exec python3 "$SCRIPT_DIR/findPrimes6.py" "$@"
 fi

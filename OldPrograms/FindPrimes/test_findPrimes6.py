@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for FindPrimes/findPrimes6.py."""
+"""Unit and integration tests for Wheel-30 bit-packed FindPrimes/findPrimes6.py."""
 
-import array
-import json
+import bisect
+import ctypes
+import math
 import pathlib
 import sys
 import tempfile
@@ -25,129 +26,150 @@ def reference_primes(limit: int) -> list[int]:
     return [i for i, flag in enumerate(is_p) if flag]
 
 
-class FindPrimes6Tests(unittest.TestCase):
+class FindPrimes6Wheel30Tests(unittest.TestCase):
     def test_check_if_prime_excludes_1_and_9_and_includes_2_and_5(self) -> None:
         for composite in (0, 1, 4, 6, 8, 9, 15, 21, 25, 49, 121, 1_330_022, 72_629_945):
             self.assertFalse(fp6.check_if_prime(composite), f"{composite} should not be prime")
-        for prime in (2, 3, 5, 7, 11, 13, 17, 19, 99_991, 400_772_819):
+        for prime in (2, 3, 5, 7, 11, 13, 17, 19, 99_991, 400_772_819, 11_848_772_783):
             self.assertTrue(fp6.check_if_prime(prime), f"{prime} should be prime")
 
     def test_bootstrap_primes_exact(self) -> None:
         expected = reference_primes(100_000)
         actual = list(fp6.bootstrap_primes(100_000))
         self.assertEqual(actual, expected)
-        self.assertNotIn(1, actual)
-        self.assertNotIn(9, actual)
-        self.assertIn(2, actual)
-        self.assertIn(5, actual)
 
-    def test_wheel_segmented_sieve_arbitrary_odd_starts(self) -> None:
-        truth = reference_primes(1_500_000)
-        base = fp6.bootstrap_primes(2_000)
-        mega_tpl, zeros = fp6.build_wheel_buffers(300_000)
-        factors = base[fp6.FIRST_NON_WHEEL_PRIME_INDEX :]
+    def test_sieve_wheel30_python_and_native_parity_across_offsets(self) -> None:
+        truth = reference_primes(2_400_000)
+        factors_arr = fp6.bootstrap_primes(200_000)
+        factors_list = list(factors_arr)
+        mega_tpl, zeros = fp6.build_weighted_wheel_buffers(15 * 70_000)
+        mv_tpl = memoryview(mega_tpl)
+        mv_zeros = memoryview(zeros)
 
-        # Test every odd last-digit residue (1, 3, 5, 7, 9) and non-multiple-of-10 sizes.
-        for start_n in (19, 21, 23, 25, 27, 29, 100_001, 100_003, 100_005, 100_007, 100_009, 610_513):
-            for seg_size in (1_000, 510_510, 555_556):
-                end_n = start_n + seg_size
-                expected = [p for p in truth if start_n <= p < end_n]
-                actual = list(
-                    fp6._sieve_segment_local(start_n, seg_size, factors, mega_tpl, zeros)
-                )
-                self.assertEqual(
-                    actual,
-                    expected,
-                    f"Mismatch for segment [{start_n}, {end_n})",
-                )
+        so_path = fp6.get_or_compile_native_kernel()
+        self.assertIsNotNone(so_path, "Native C++ kernel should compile with g++")
+        lib = fp6.load_native_cdll(so_path)
+        factors_ctypes = (ctypes.c_uint64 * len(factors_arr)).from_buffer(factors_arr)
 
-    def test_load_repairs_legacy_9_and_truncated_json(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = pathlib.Path(tmpdir)
+        # Include multi-L1d-tile (70,000 > 2 * 32,768) and high 12B+ offsets!
+        test_cases = (
+            (0, 1, True),
+            (0, 500, True),
+            (1, 1_234, True),
+            (10_000, 70_000, True),
+            (400_080_000, 70_000, False),  # 12.0024B offset (> 32KiB L1d tile boundary)
+        )
+        for k_start, n_bytes, check_truth in test_cases:
+            lo = 30 * k_start
+            hi = 30 * (k_start + n_bytes)
+            max_pf = math.isqrt(hi)
+            num_pf = bisect.bisect_right(factors_list, max_pf)
 
-            # Case 1: Legacy format [3, 7, 9, 11, ...] missing closing ']' and cut off mid-token '2'
-            truncated_legacy = tmp / "primes-20250130_000001.txt"
-            truncated_legacy.write_bytes(b"[3, 7, 9, 11, 13, 17, 19, 23, 2")
-            loaded, is_clean = fp6.load_primes_snapshot(truncated_legacy)
-            self.assertFalse(is_clean)
-            self.assertEqual(list(loaded), [2, 3, 5, 7, 11, 13, 17, 19, 23])
-
-            # Case 2: Truncated right after a valid complete prime (like Jan 30 files)
-            truncated_complete_tok = tmp / "primes-20250130_000002.txt"
-            truncated_complete_tok.write_bytes(b"[3, 7, 9, 11, 13, 17, 19, 23, 29")
-            loaded2, is_clean2 = fp6.load_primes_snapshot(truncated_complete_tok)
-            self.assertFalse(is_clean2)
-            self.assertEqual(list(loaded2), [2, 3, 5, 7, 11, 13, 17, 19, 23, 29])
-
-            # Case 3: Corrupt mid-stream composites (like old data/primes.txt) are rejected
-            corrupt = tmp / "corrupt.txt"
-            corrupt.write_text(json.dumps([2, 3, 5, 7, 11, 13, 17, 19, 22, 24, 25]))
-            with self.assertRaises(ValueError):
-                fp6.load_primes_snapshot(corrupt)
-
-    def test_clean_start_and_resume_across_all_prime_endings(self) -> None:
-        expected_2m = reference_primes(2_000_000)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            pdir = pathlib.Path(tmpdir) / "primes"
-            pdir.mkdir()
-
-            # Test resuming from snapshots whose last prime ends in 1, 3, 7, and 9.
-            for cutoff in (150_001, 150_053, 150_007, 150_019):
-                seed = [p for p in expected_2m if p <= cutoff]
-                snap = pdir / "primes-20260101_000000.txt"
-                snap.write_text(json.dumps(seed))
-
-                args = fp6.parse_args(
-                    [
-                        str(snap),
-                        "--primes-dir",
-                        str(pdir),
-                        "--workers",
-                        "2",
-                        "--sieve-size",
-                        "200000",
-                        "--max-blocks",
-                        "4",
-                        "--no-save",
-                    ]
-                )
-                result = fp6.run_sieve(args)
-                max_val = result[-1]
-                expected_slice = [p for p in expected_2m if p <= max_val]
-                self.assertEqual(list(result), expected_slice)
-
-    def test_incremental_sendfile_saver_and_safe_pruning(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            pdir = pathlib.Path(tmpdir) / "primes"
-            pdir.mkdir()
-            # Subdirectory like primes/old must never cause an error or get deleted.
-            old_subdir = pdir / "old"
-            old_subdir.mkdir()
-
-            saver = fp6.SnapshotSaver(folder=pdir, keep_files=3)
-            data = array.array("Q", reference_primes(5_000))
-
-            first_path = saver.save_sync(data[:200])
-            self.assertIsNotNone(first_path)
-            self.assertEqual(json.loads(first_path.read_text()), list(data[:200]))
-
-            # Subsequent saves use os.sendfile incremental append + atomic os.replace
-            for end_idx in (350, 500, 600, len(data)):
-                saved_path = saver.save_sync(data[:end_idx])
-                self.assertIsNotNone(saved_path)
-                self.assertEqual(json.loads(saved_path.read_text()), list(data[:end_idx]))
-
-            kept_files = sorted(
-                p for p in pdir.iterdir() if p.is_file() and p.name.startswith("primes-")
+            reuse_buf = bytearray(15 * n_bytes)
+            py_cnt, py_last, py_raw = fp6.sieve_wheel30_blocks_python(
+                k_start,
+                n_bytes,
+                factors_list,
+                fp6.FIRST_NON_WHEEL_PRIME_INDEX,
+                num_pf,
+                mv_tpl,
+                mv_zeros,
+                reuse_buf,
             )
-            self.assertEqual(len(kept_files), 3)
-            self.assertTrue(old_subdir.is_dir())
-            # Largest/latest snapshot must contain the full dataset
-            latest = fp6.find_latest_snapshot(pdir)
-            self.assertIsNotNone(latest)
-            loaded, is_clean = fp6.load_primes_snapshot(latest)
-            self.assertTrue(is_clean)
-            self.assertEqual(list(loaded), list(data))
+            c_cnt, c_last, c_raw = fp6.sieve_wheel30_blocks_native(
+                lib, k_start, n_bytes, factors_ctypes, num_pf
+            )
+            self.assertEqual(c_raw, py_raw, f"Native vs Python byte mismatch at k_start={k_start}")
+            self.assertEqual((c_cnt, c_last), (py_cnt, py_last))
+
+            if check_truth:
+                expected = [p for p in truth if lo <= p < hi]
+                unpacked = fp6.unpack_wheel30_bytes(py_raw, k_start=k_start)
+                self.assertEqual(unpacked, expected, f"Truth mismatch for [{lo}, {hi})")
+
+    def test_cross_engine_start_and_resume_pure_python_and_native(self) -> None:
+        expected = reference_primes(1_800_000)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdir = pathlib.Path(tmpdir) / "primes"
+
+            # Step 1: Clean start using --pure-python for [0, 900,000)
+            args1 = fp6.parse_args(
+                [
+                    "--start",
+                    "--pure-python",
+                    "--primes-dir",
+                    str(pdir),
+                    "--workers",
+                    "3",
+                    "--sieve-size",
+                    "300000",
+                    "--max-blocks",
+                    "3",
+                ]
+            )
+            fp6.run_sieve(args1)
+            w30 = pdir / "primes.w30"
+            self.assertEqual(w30.stat().st_size, 900_000 // 30)
+
+            # Step 2: Resume using native C/ctypes engine for [900,000, 1,800,000)
+            args2 = fp6.parse_args(
+                [
+                    "--primes-dir",
+                    str(pdir),
+                    "--workers",
+                    "3",
+                    "--sieve-size",
+                    "300000",
+                    "--max-blocks",
+                    "3",
+                ]
+            )
+            collected = fp6.run_sieve(args2, collect_primes=True)
+            self.assertEqual(w30.stat().st_size, 1_800_000 // 30)
+            self.assertEqual(list(collected), [p for p in expected if p < 1_800_000])
+
+            expected_set = set(expected)
+            for test_n in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 15, 25, 29, 30, 31, 999_983, 1_799_999):
+                self.assertEqual(fp6.lookup_prime_in_w30(w30, test_n), test_n in expected_set)
+
+            self.assertEqual(
+                list(fp6.iter_primes_in_range(w30, 2, 200)),
+                [p for p in expected if 2 <= p <= 200],
+            )
+            self.assertEqual(fp6.tail_primes_from_w30(w30, 25), expected[-25:])
+
+    def test_crash_recovery_truncates_uncommitted_tail_and_rebuilds_missing_meta(self) -> None:
+        expected = [p for p in reference_primes(300_000) if p < 300_000]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdir = pathlib.Path(tmpdir) / "primes"
+            args = fp6.parse_args(
+                [
+                    "--start",
+                    "--primes-dir",
+                    str(pdir),
+                    "--workers",
+                    "1",
+                    "--sieve-size",
+                    "300000",
+                    "--max-blocks",
+                    "1",
+                ]
+            )
+            fp6.run_sieve(args)
+            w30 = pdir / "primes.w30"
+            mpath = fp6.meta_path_for(w30)
+            committed_size = w30.stat().st_size
+
+            with open(w30, "ab") as fh:
+                fh.write(b"\xff" * 123)
+
+            byte_len, cnt, last_p = fp6.open_or_recover_w30(w30)
+            self.assertEqual((byte_len, w30.stat().st_size, cnt, last_p), (committed_size, committed_size, len(expected), expected[-1]))
+
+            mpath.unlink()
+            byte_len2, cnt2, last_p2 = fp6.open_or_recover_w30(w30)
+            self.assertEqual((byte_len2, cnt2, last_p2), (committed_size, len(expected), expected[-1]))
+            self.assertTrue(mpath.is_file())
 
 
 if __name__ == "__main__":
