@@ -1,0 +1,52 @@
+#!/bin/sh
+# Apache Maven Wrapper (only-script compatible) with local cache resolution
+set -e
+
+if [ -d "$HOME/.sdkman/candidates/java/26.0.1-tem" ]; then
+  export JAVA_HOME="$HOME/.sdkman/candidates/java/26.0.1-tem"
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+
+BASE_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PROPS_FILE="$BASE_DIR/.mvn/wrapper/maven-wrapper.properties"
+
+DIST_URL="https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip"
+if [ -f "$PROPS_FILE" ]; then
+  PARSED_URL="$(sed -n 's/^distributionUrl=//p' "$PROPS_FILE" | tr -d '\r' | sed 's/\\:/:/g')"
+  if [ -n "$PARSED_URL" ]; then
+    DIST_URL="$PARSED_URL"
+  fi
+fi
+
+M2_WRAPPER_DISTS="${MAVEN_USER_HOME:-$HOME/.m2}/wrapper/dists"
+
+# Prefer existing cached Maven 3.9.9 wrapper distribution
+for CANDIDATE in \
+  "$M2_WRAPPER_DISTS/apache-maven-3.9.9/3477a4f1/bin/mvn" \
+  "$M2_WRAPPER_DISTS/apache-maven-3.9.9-bin/4nf9hui3q3djbarqar9g711ggc/apache-maven-3.9.9/bin/mvn"
+do
+  if [ -x "$CANDIDATE" ]; then
+    exec "$CANDIDATE" "$@"
+  fi
+done
+
+# Fallback: download and unpack distribution into ~/.m2/wrapper/dists
+HASH="custom"
+if command -v sha256sum >/dev/null 2>&1; then
+  HASH="$(printf '%s' "$DIST_URL" | sha256sum | cut -c1-8)"
+fi
+TARGET_DIR="$M2_WRAPPER_DISTS/apache-maven-3.9.9/$HASH"
+if [ ! -x "$TARGET_DIR/bin/mvn" ]; then
+  mkdir -p "$TARGET_DIR"
+  TMP_ZIP="$TARGET_DIR/maven.zip"
+  curl -fsSL "$DIST_URL" -o "$TMP_ZIP"
+  unzip -q "$TMP_ZIP" -d "$TARGET_DIR"
+  rm -f "$TMP_ZIP"
+  SUBDIR="$(find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  if [ -n "$SUBDIR" ] && [ -x "$SUBDIR/bin/mvn" ]; then
+    mv "$SUBDIR"/* "$TARGET_DIR"/
+    rmdir "$SUBDIR"
+  fi
+fi
+
+exec "$TARGET_DIR/bin/mvn" "$@"

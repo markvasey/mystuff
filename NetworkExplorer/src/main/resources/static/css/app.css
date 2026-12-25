@@ -1,0 +1,242 @@
+:root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-alt: #263349;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --orange: #f97316;
+    --red: #ef4444;
+    --purple: #a855f7;
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.container {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 1.5rem;
+}
+
+header.topbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding-bottom: 1.25rem;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 1.5rem;
+}
+
+.brand h1 {
+    margin: 0;
+    font-size: 1.5rem;
+    letter-spacing: -0.02em;
+}
+.brand p {
+    margin: 0.2rem 0 0;
+    color: var(--muted);
+    font-size: 0.9rem;
+}
+
+.scan-actions {
+    display: flex;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
+.btn {
+    display: inline-block;
+    padding: 0.55rem 1rem;
+    border-radius: 0.45rem;
+    border: 1px solid var(--border);
+    background: var(--panel-alt);
+    color: var(--text);
+    font-weight: 600;
+    font-size: 0.88rem;
+    cursor: pointer;
+}
+.btn:hover { filter: brightness(1.12); text-decoration: none; }
+.btn-primary { background: #0284c7; border-color: #0369a1; color: #fff; }
+.btn-safe { background: #15803d; border-color: #166534; color: #fff; }
+.btn-sm { padding: 0.3rem 0.65rem; font-size: 0.8rem; }
+
+.flash {
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid var(--accent);
+    padding: 0.75rem 1rem;
+    border-radius: 0.5rem;
+    margin-bottom: 1.25rem;
+    font-size: 0.92rem;
+}
+
+.grid-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+}
+
+.card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 0.6rem;
+    padding: 1.15rem;
+    margin-bottom: 1.5rem;
+}
+
+.stat-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 0.6rem;
+    padding: 1rem 1.15rem;
+}
+.stat-label { color: var(--muted); font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.stat-value { font-size: 1.85rem; font-weight: 700; margin-top: 0.2rem; }
+.stat-sub { color: var(--muted); font-size: 0.83rem; margin-top: 0.25rem; }
+
+.badge {
+    display: inline-block;
+    padding: 0.15rem 0.5rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+}
+.sev-CRITICAL, .trust-UNAUTHORIZED { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid var(--red); }
+.sev-HIGH { background: rgba(249, 115, 22, 0.2); color: #fdba74; border: 1px solid var(--orange); }
+.sev-MEDIUM, .trust-NEW { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid var(--amber); }
+.sev-LOW, .sev-INFO, .trust-GUEST { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; border: 1px solid var(--accent); }
+.trust-TRUSTED, .badge-ok { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid var(--green); }
+.trust-IOT_RESTRICTED, .badge-fragile { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border: 1px solid var(--purple); }
+.badge-muted { background: #334155; color: #cbd5e1; }
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+}
+th, td {
+    text-align: left;
+    padding: 0.65rem 0.75rem;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+}
+th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
+tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+.port-pill {
+    display: inline-block;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 0.3rem;
+    padding: 0.1rem 0.4rem;
+    margin: 0.1rem 0.2rem 0.1rem 0;
+    font-family: monospace;
+    font-size: 0.79rem;
+}
+
+.form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 1rem;
+}
+label { display: block; font-size: 0.84rem; color: var(--muted); margin-bottom: 0.3rem; }
+input[type="text"], select, textarea {
+    width: 100%;
+    padding: 0.5rem 0.65rem;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 0.4rem;
+    font-size: 0.9rem;
+}
+textarea { min-height: 75px; resize: vertical; }
+code {
+    background: rgba(15, 23, 42, 0.7);
+    padding: 0.15rem 0.35rem;
+    border-radius: 0.25rem;
+    font-size: 0.82rem;
+}
+ul.checklist { margin: 0.5rem 0 0; padding-left: 1.25rem; }
+ul.checklist li { margin-bottom: 0.35rem; }
+
+/* Tabbed Dashboard View */
+.tabs-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 1rem;
+    padding-bottom: 0;
+}
+
+.tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.65rem 1.05rem;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    border-radius: 0.5rem 0.5rem 0 0;
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+    margin-bottom: -1px;
+    transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.tab-btn:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.03);
+    text-decoration: none;
+}
+
+.tab-btn.active {
+    color: var(--accent);
+    background: var(--panel);
+    border-color: var(--border);
+    border-bottom-color: var(--accent);
+}
+
+.tab-count {
+    display: inline-block;
+    padding: 0.08rem 0.48rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    background: var(--panel-alt);
+    color: var(--text);
+    border: 1px solid var(--border);
+}
+
+.tab-btn.active .tab-count {
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+    border-color: var(--accent);
+}
+
+.tab-panel {
+    display: none;
+}
+
+.tab-panel.active {
+    display: block;
+}

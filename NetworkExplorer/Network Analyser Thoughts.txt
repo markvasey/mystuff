@@ -1,0 +1,17 @@
+Are there any safe/trustworthy open source product... Yes—there are several well-established, trustworthy open-source projects on Linux that cover everything from simple LAN discovery to deep vulnerability auditing and traffic inspection. Rather than one tool doing everything, the Linux ecosystem usually splits these into a few specialized categories:
+1. Network Discovery & Port Scanning
+Nmap — The standard, actively maintained Linux tool for host discovery, TCP/UDP port scanning, OS fingerprinting, and service version detection. Its Nmap Scripting Engine (NSE) lets you run targeted checks for misconfigurations and known vulnerabilities (for example, matching detected product versions against known CVEs via scripts like vulners).
+Angry IP Scanner — A lightweight, open-source cross-platform GUI option if you just want a quick sweep of IP ranges to identify live hosts.
+2. Full Network Vulnerability Scanners
+OpenVAS (Greenbone Community Edition) — The most widely used open-source network vulnerability scanner on Linux. It runs a regularly updated feed of Network Vulnerability Tests (NVTs) against hosts and services on your LAN and generates detailed compliance and remediation reports.
+Nuclei — A fast, template-driven scanner well suited for checking web interfaces, DNS, and network services for specific misconfigurations or known flaws.
+Tsunami — Google’s extensible, plugin-based open-source network scanner focused on detecting high-severity, high-confidence vulnerabilities.
+3. Traffic, Egress & Intrusion Monitoring
+To answer "what is talking to the internet or behaving oddly?", active scanners alone aren't enough—you need packet or flow visibility:
+Wireshark (GUI) and tcpdump (CLI) — Standard open-source tools for capturing and inspecting raw network traffic directly on Linux.
+Suricata and Snort — Established open-source IDS/IPS engines that monitor network traffic against rule sets to spot malicious or anomalous activity.
+4. Host-Level Auditing (For Machines You Manage)
+Lynis — An open-source security auditing tool for Linux/Unix systems that checks for misconfigurations, weak permissions, and hardening gaps with zero external dependencies.
+Vuls — An agentless open-source vulnerability scanner that connects to Linux/FreeBSD machines over SSH to check installed packages for unpatched CVEs.
+Practical Way to Combine Them
+For a home or lab network, a clean, local-first stack is Nmap (scheduled discovery, port/service baselines, and XML/JSON output you can diff), OpenVAS (occasional deep vulnerability sweeps of your LAN), and tcpdump/Wireshark or Suricata if you want to inspect actual outbound traffic. Just be cautious with aggressive OpenVAS or NSE scans against fragile IoT hardware, as heavy probing can occasionally knock older embedded devices offline.

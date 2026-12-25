@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Network Explorer
+GenericName=LAN Asset Audit & Security Hardening
+Comment=Fragile-safe local LAN device inventory, port baseline drift tracker, and security hardening console
+Exec=__APP_DIR__/run.sh
+Path=__APP_DIR__
+Icon=__APP_DIR__/assets/icon.svg
+Terminal=false
+Categories=System;Security;
+Keywords=network;lan;audit;security;devices;ports;sqlite;hardening;
+StartupNotify=true
+Actions=StopServer;
+
+[Desktop Action StopServer]
+Name=Stop Network Explorer Server
+Exec=__APP_DIR__/scripts/stop.sh

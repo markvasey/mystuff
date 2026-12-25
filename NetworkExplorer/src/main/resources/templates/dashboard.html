@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NetworkExplorer — LAN Audit &amp; Hardening Console</title>
+    <link rel="stylesheet" th:href="@{/css/app.css}">
+</head>
+<body>
+<div class="container">
+    <header class="topbar">
+        <div class="brand">
+            <h1>NetworkExplorer</h1>
+            <p>Local SQLite LAN Asset Transparency, Egress Domain Audit &amp; Fragile-Safe Security Hardening</p>
+        </div>
+        <div class="scan-actions">
+            <form th:action="@{/scans/passive}" method="post">
+                <button type="submit" class="btn btn-safe"
+                        title="Reads local ARP table, mDNS advertisements, and workstation sockets with zero remote port probes">
+                    Run Passive Discovery (Zero Port Probes)
+                </button>
+            </form>
+            <form th:action="@{/scans/safe-audit}" method="post">
+                <button type="submit" class="btn btn-primary"
+                        title="Polite, rate-limited check of curated ports; skips PASSIVE_ONLY devices and never probes printer crash ports 9100/515">
+                    Run Safe Gentle Audit (Fragile-Safe)
+                </button>
+            </form>
+        </div>
+    </header>
+
+    <div th:if="${bannerMessage}" class="flash" th:text="${bannerMessage}"></div>
+
+    <section class="grid-cards">
+        <div class="stat-card">
+            <div class="stat-label">LAN Hardening Score</div>
+            <div class="stat-value">
+                <span th:text="${posture.score}">100</span>/100
+                <span class="badge badge-ok" th:text="'Grade ' + ${posture.grade}">Grade A</span>
+            </div>
+            <div class="stat-sub">SQLite-backed baseline, egress &amp; protocol posture</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">Discovered Devices</div>
+            <div class="stat-value">
+                <span th:text="${posture.onlineDevices}">0</span>
+                <span style="font-size:1rem;color:var(--muted);" th:text="'/ ' + ${posture.totalDevices} + ' total'">/ 0</span>
+            </div>
+            <div class="stat-sub">
+                <span th:text="${posture.unclassifiedDevices}">0</span> unclassified (NEW) &bull;
+                <span th:text="${posture.fragileProtectedDevices}">0</span> fragile-protected
+            </div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">Port Baselines Approved</div>
+            <div class="stat-value">
+                <span th:text="${posture.baselinedDevices}">0</span>
+                <span style="font-size:1rem;color:var(--muted);" th:text="'/ ' + ${posture.totalDevices}">/ 0</span>
+            </div>
+            <div class="stat-sub">Alerts automatically on unexpected new ports</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">Open Security Findings</div>
+            <div class="stat-value" th:text="${posture.criticalFindings + posture.highFindings + posture.mediumFindings + posture.lowOrInfoFindings}">0</div>
+            <div class="stat-sub">
+                <span class="badge sev-CRITICAL" th:text="'Crit: ' + ${posture.criticalFindings}">Crit: 0</span>
+                <span class="badge sev-HIGH" th:text="'High: ' + ${posture.highFindings}">High: 0</span>
+                <span class="badge sev-MEDIUM" th:text="'Med: ' + ${posture.mediumFindings}">Med: 0</span>
+            </div>
+        </div>
+    </section>
+
+    <section class="card" style="padding:0.9rem 1.15rem;margin-bottom:1.15rem;">
+        <h2 style="margin:0 0 0.35rem;font-size:1rem;">Prioritized Network Hardening Checklist</h2>
+        <ul class="checklist" style="margin-top:0.25rem;">
+            <li th:each="action : ${posture.recommendedActions}" th:text="${action}"></li>
+        </ul>
+    </section>
+
+    <!-- Tab Navigation Bar -->
+    <nav class="tabs-bar" role="tablist" aria-label="Network Explorer Sections">
+        <button type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-btn-findings"
+                aria-controls="tab-panel-findings"
+                data-tab="findings"
+                th:classappend="${activeTab == 'findings'} ? 'active' : ''"
+                th:attr="aria-selected=${activeTab == 'findings'}">
+            <span>Security &amp; Drift Findings</span>
+            <span class="tab-count" th:text="${#lists.size(findings)}">0</span>
+        </button>
+
+        <button type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-btn-devices"
+                aria-controls="tab-panel-devices"
+                data-tab="devices"
+                th:classappend="${activeTab == 'devices'} ? 'active' : ''"
+                th:attr="aria-selected=${activeTab == 'devices'}">
+            <span>LAN Device Inventory</span>
+            <span class="tab-count" th:text="${#lists.size(devices)}">0</span>
+        </button>
+
+        <button type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-btn-egress"
+                aria-controls="tab-panel-egress"
+                data-tab="egress"
+                th:classappend="${activeTab == 'egress'} ? 'active' : ''"
+                th:attr="aria-selected=${activeTab == 'egress'}">
+            <span>External Domain Egress</span>
+            <span class="tab-count" th:text="${#lists.size(egressDomains)}">0</span>
+        </button>
+
+        <button type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-btn-logs"
+                aria-controls="tab-panel-logs"
+                data-tab="logs"
+                th:classappend="${activeTab == 'logs'} ? 'active' : ''"
+                th:attr="aria-selected=${activeTab == 'logs'}">
+            <span>Scan &amp; Sync Logs</span>
+            <span class="tab-count" th:text="${#lists.size(recentScans)}">0</span>
+        </button>
+
+        <button type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-btn-tools"
+                aria-controls="tab-panel-tools"
+                data-tab="tools"
+                th:classappend="${activeTab == 'tools'} ? 'active' : ''"
+                th:attr="aria-selected=${activeTab == 'tools'}">
+            <span>Tool Readiness</span>
+            <span class="tab-count" th:text="${installedToolsCount + '/' + #lists.size(tools)}">0/0</span>
+        </button>
+    </nav>
+
+    <!-- Tab 1: Security & Drift Findings Inbox -->
+    <div id="tab-panel-findings"
+         class="tab-panel"
+         role="tabpanel"
+         aria-labelledby="tab-btn-findings"
+         data-panel="findings"
+         th:classappend="${activeTab == 'findings'} ? ' active' : ''">
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.1rem;">Security &amp; Drift Findings Inbox</h2>
+            <p th:if="${#lists.isEmpty(findings)}" style="color:var(--muted);margin:0;">
+                No open or acknowledged security findings right now. Run a discovery scan or sync DNS/router logs to inspect your network.
+            </p>
+            <table th:if="${!#lists.isEmpty(findings)}">
+                <thead>
+                <tr>
+                    <th>Severity</th>
+                    <th>Category</th>
+                    <th>Device</th>
+                    <th>Finding &amp; Hardening Guidance</th>
+                    <th>Status / Action</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="f : ${findings}">
+                    <td><span class="badge" th:classappend="'sev-' + ${f.severity}" th:text="${f.severity}">HIGH</span></td>
+                    <td><code th:text="${f.category}">HARDENING</code></td>
+                    <td>
+                        <a th:if="${f.deviceId != null}"
+                           th:href="@{/devices/{id}(id=${f.deviceId})}"
+                           th:text="${deviceNames.getOrDefault(f.deviceId, 'Device #' + f.deviceId)}">Device</a>
+                        <span th:if="${f.deviceId == null}">LAN</span>
+                    </td>
+                    <td>
+                        <strong th:text="${f.title}">Title</strong>
+                        <div style="color:var(--muted);font-size:0.84rem;margin-top:0.15rem;" th:text="${f.description}"></div>
+                        <div style="font-size:0.84rem;margin-top:0.25rem;color:#bae6fd;">
+                            <strong>Hardening fix:</strong> <span th:text="${f.remediation}"></span>
+                        </div>
+                    </td>
+                    <td>
+                        <div style="margin-bottom:0.35rem;">
+                            <span class="badge badge-muted" th:text="${f.status}">OPEN</span>
+                        </div>
+                        <form th:if="${f.status.name() == 'OPEN'}"
+                              th:action="@{/findings/{id}/status(id=${f.id})}" method="post">
+                            <input type="hidden" name="status" value="ACKNOWLEDGED">
+                            <button type="submit" class="btn btn-sm">Acknowledge</button>
+                        </form>
+                        <form th:if="${f.status.name() == 'ACKNOWLEDGED'}"
+                              th:action="@{/findings/{id}/status(id=${f.id})}" method="post">
+                            <input type="hidden" name="status" value="OPEN">
+                            <button type="submit" class="btn btn-sm">Reopen</button>
+                        </form>
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+        </section>
+    </div>
+
+    <!-- Tab 2: LAN Device Inventory -->
+    <div id="tab-panel-devices"
+         class="tab-panel"
+         role="tabpanel"
+         aria-labelledby="tab-btn-devices"
+         data-panel="devices"
+         th:classappend="${activeTab == 'devices'} ? ' active' : ''">
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.1rem;">LAN Device Inventory (SQLite Asset Registry)</h2>
+            <p th:if="${#lists.isEmpty(devices)}" style="color:var(--muted);margin:0;">
+                No devices recorded in SQLite yet. Click <strong>Run Passive Discovery</strong> or <strong>Run Safe Gentle Audit</strong> to populate your inventory.
+            </p>
+            <table th:if="${!#lists.isEmpty(devices)}">
+                <thead>
+                <tr>
+                    <th>Status</th>
+                    <th>Device / Identity</th>
+                    <th>IP &amp; MAC</th>
+                    <th>Trust Tier</th>
+                    <th>Safety Profile</th>
+                    <th>Active Ports / Services</th>
+                    <th>Baseline</th>
+                    <th>Manage</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="d : ${devices}">
+                    <td>
+                        <span th:if="${d.online}" class="badge badge-ok">ONLINE</span>
+                        <span th:if="${!d.online}" class="badge badge-muted">OFFLINE</span>
+                    </td>
+                    <td>
+                        <strong><a th:href="@{/devices/{id}(id=${d.id})}" th:text="${d.effectiveName()}">Device</a></strong>
+                        <div style="color:var(--muted);font-size:0.8rem;">
+                            <span th:if="${d.vendor != null}" th:text="${d.vendor}"></span>
+                            <span th:if="${d.localHost}" class="badge badge-muted">This PC</span>
+                            <span th:if="${d.fragile}" class="badge badge-fragile" title="Protected against invasive port scans">Fragile Guard</span>
+                            <span th:if="${d.nucleiOptIn}" class="badge sev-LOW" title="Opted into safe Nuclei web-admin checks">Nuclei Opt-In</span>
+                            <span th:if="${d.randomizedMac}" class="badge sev-LOW" title="Locally-administered private MAC">Private MAC</span>
+                        </div>
+                    </td>
+                    <td>
+                        <div><code th:text="${d.currentIp != null ? d.currentIp : '—'}">192.168.1.1</code></div>
+                        <div style="color:var(--muted);font-size:0.78rem;" th:text="${d.macAddress != null ? d.macAddress : d.deviceKey}"></div>
+                    </td>
+                    <td>
+                        <span class="badge" th:classappend="'trust-' + ${d.trustState}" th:text="${d.trustState}">NEW</span>
+                    </td>
+                    <td>
+                        <code th:text="${d.scanProfile}">SAFE_GENTLE</code>
+                    </td>
+                    <td>
+                        <span th:if="${!servicesByDevice.containsKey(d.id)}" style="color:var(--muted);">None observed</span>
+                        <span th:each="s : ${servicesByDevice.get(d.id)}"
+                              class="port-pill"
+                              th:text="${s.port > 0 ? (s.port + '/' + s.transport + ' ' + s.serviceName) : s.serviceName}">
+                            22/TCP ssh
+                        </span>
+                    </td>
+                    <td>
+                        <span th:if="${d.baselined}" class="badge badge-ok">Approved</span>
+                        <span th:if="${!d.baselined}" class="badge badge-muted">Unbaselined</span>
+                    </td>
+                    <td>
+                        <a class="btn btn-sm" th:href="@{/devices/{id}(id=${d.id})}">Inspect &amp; Harden</a>
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+        </section>
+    </div>
+
+    <!-- Tab 3: External Domain Egress Visibility -->
+    <div id="tab-panel-egress"
+         class="tab-panel"
+         role="tabpanel"
+         aria-labelledby="tab-btn-egress"
+         data-panel="egress"
+         th:classappend="${activeTab == 'egress'} ? ' active' : ''">
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.1rem;">External Domain Egress Visibility (Pi-hole, AdGuard Home &amp; Router Syslog)</h2>
+            <p style="color:var(--muted);font-size:0.88rem;margin-top:0;">
+                Correlates DNS queries and router forward logs to individual LAN devices, automatically flagging DoH/DoT DNS bypasses,
+                unexpected cloud tunnels / Dynamic DNS, high-entropy beacons, and previously unseen LAN client IPs.
+            </p>
+
+            <table th:if="${!#lists.isEmpty(egressDomains)}" style="margin-bottom:1.25rem;">
+                <thead>
+                <tr>
+                    <th>Device</th>
+                    <th>Client IP</th>
+                    <th>External Domain / Flow</th>
+                    <th>Action</th>
+                    <th>Hits</th>
+                    <th>Risk Classification</th>
+                    <th>Source</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="eg : ${egressDomains}">
+                    <td>
+                        <a th:if="${eg.deviceId != null}"
+                           th:href="@{/devices/{id}(id=${eg.deviceId})}"
+                           th:text="${deviceNames.getOrDefault(eg.deviceId, eg.clientIp)}">Device</a>
+                        <span th:if="${eg.deviceId == null}" th:text="${eg.clientIp}"></span>
+                    </td>
+                    <td><code th:text="${eg.clientIp}"></code></td>
+                    <td><code th:text="${eg.domain}"></code></td>
+                    <td>
+                        <span th:if="${eg.actionTaken == 'ALLOWED'}" class="badge badge-ok">ALLOWED</span>
+                        <span th:if="${eg.actionTaken != 'ALLOWED'}" class="badge badge-muted" th:text="${eg.actionTaken}">BLOCKED</span>
+                    </td>
+                    <td th:text="${eg.hitCount}">1</td>
+                    <td>
+                        <span th:if="${eg.riskTag != null}" class="badge sev-HIGH" th:text="${eg.riskTag}"></span>
+                        <span th:if="${eg.riskTag == null}" style="color:var(--muted);">Normal</span>
+                    </td>
+                    <td><code th:text="${eg.sourceType}"></code></td>
+                </tr>
+                </tbody>
+            </table>
+
+            <div class="form-grid">
+                <div style="background:var(--panel-alt);padding:1rem;border-radius:0.5rem;border:1px solid var(--border);">
+                    <h3 style="margin-top:0;font-size:0.98rem;">Configured DNS / Router Log Connectors</h3>
+                    <table th:if="${!#lists.isEmpty(egressSources)}" style="margin-bottom:0.9rem;">
+                        <thead>
+                        <tr>
+                            <th>Name</th>
+                            <th>Endpoint / Path</th>
+                            <th>Status</th>
+                            <th>Actions</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        <tr th:each="src : ${egressSources}">
+                            <td>
+                                <strong th:text="${src.name}"></strong>
+                                <div style="font-size:0.75rem;color:var(--muted);" th:text="${src.sourceType}"></div>
+                            </td>
+                            <td><code th:text="${src.endpointOrPath}"></code></td>
+                            <td style="font-size:0.78rem;" th:text="${src.lastStatus != null ? src.lastStatus : 'Never synced'}"></td>
+                            <td style="display:flex;gap:0.35rem;">
+                                <form th:action="@{/egress/sources/{id}/sync(id=${src.id})}" method="post">
+                                    <button type="submit" class="btn btn-sm btn-primary">Sync</button>
+                                </form>
+                                <form th:action="@{/egress/sources/{id}/delete(id=${src.id})}" method="post">
+                                    <button type="submit" class="btn btn-sm">Remove</button>
+                                </form>
+                            </td>
+                        </tr>
+                        </tbody>
+                    </table>
+
+                    <form th:action="@{/egress/sources}" method="post">
+                        <div class="form-grid">
+                            <div>
+                                <label>Connector Name</label>
+                                <input type="text" name="name" required placeholder="e.g., Home Pi-hole or OpenWrt Syslog">
+                            </div>
+                            <div>
+                                <label>Connector Type</label>
+                                <select name="sourceType">
+                                    <option th:each="st : ${egressSourceTypes}"
+                                            th:value="${st.name()}"
+                                            th:text="${st.label}"></option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="form-grid" style="margin-top:0.65rem;">
+                            <div>
+                                <label>LAN URL or Local File Path</label>
+                                <input type="text" name="endpointOrPath" required
+                                       placeholder="http://192.168.1.2/admin or /var/log/pihole/pihole.log">
+                            </div>
+                            <div>
+                                <label>API Token or user:password (Optional)</label>
+                                <input type="password" name="authToken" autocomplete="off" placeholder="Pi-hole token/SID or AdGuard user:pass">
+                            </div>
+                        </div>
+                        <div style="margin-top:0.75rem;">
+                            <button type="submit" class="btn btn-sm btn-primary">Save Connector</button>
+                        </div>
+                    </form>
+                </div>
+
+                <div style="background:var(--panel-alt);padding:1rem;border-radius:0.5rem;border:1px solid var(--border);">
+                    <h3 style="margin-top:0;font-size:0.98rem;">Quick Paste / Import Resolver or Router Logs</h3>
+                    <p style="color:var(--muted);font-size:0.82rem;margin-top:0;">
+                        Auto-detects Pi-hole JSON (v5/v6), AdGuard Home querylog JSON, <code>dnsmasq</code> / Pi-hole FTL lines,
+                        <code>Unbound</code> query logs, and Linux netfilter <code>SRC=... DST=...</code> firewall logs.
+                    </p>
+                    <form th:action="@{/egress/ingest}" method="post">
+                        <div style="margin-bottom:0.55rem;">
+                            <label>Source Label</label>
+                            <input type="text" name="sourceLabel" value="ROUTER_OR_DNS_IMPORT">
+                        </div>
+                        <div>
+                            <label>Log Lines or JSON Payload</label>
+                            <textarea name="logContent" required
+                                      placeholder="Dec 25 16:05:12 router dnsmasq[999]: query[A] api.tplinkra.com from 192.168.1.45"></textarea>
+                        </div>
+                        <div style="margin-top:0.75rem;">
+                            <button type="submit" class="btn btn-sm btn-safe">Analyze &amp; Correlate Egress Logs</button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- Tab 4: Scan & Sync Logs -->
+    <div id="tab-panel-logs"
+         class="tab-panel"
+         role="tabpanel"
+         aria-labelledby="tab-btn-logs"
+         data-panel="logs"
+         th:classappend="${activeTab == 'logs'} ? 'active' : ''">
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.1rem;">Recent Scan &amp; Log Sync Audit Trail</h2>
+            <p th:if="${#lists.isEmpty(recentScans)}" style="color:var(--muted);margin:0;">No scan runs recorded yet.</p>
+            <table th:if="${!#lists.isEmpty(recentScans)}">
+                <thead>
+                <tr>
+                    <th>Type</th>
+                    <th>Safety Mode</th>
+                    <th>Started</th>
+                    <th>Finished</th>
+                    <th>Status</th>
+                    <th>Devices</th>
+                    <th>Open Findings</th>
+                    <th>Summary</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="r : ${recentScans}">
+                    <td><code th:text="${r.scanType}"></code></td>
+                    <td><code th:text="${r.safetyMode}"></code></td>
+                    <td style="font-size:0.8rem;color:var(--muted);" th:text="${r.startedAt}"></td>
+                    <td style="font-size:0.8rem;color:var(--muted);" th:text="${r.finishedAt != null ? r.finishedAt : '—'}"></td>
+                    <td><span class="badge badge-ok" th:text="${r.status}">COMPLETED</span></td>
+                    <td th:text="${r.devicesSeen}">0</td>
+                    <td th:text="${r.openFindings}">0</td>
+                    <td style="font-size:0.84rem;" th:text="${r.summary}"></td>
+                </tr>
+                </tbody>
+            </table>
+        </section>
+    </div>
+
+    <!-- Tab 5: Tool Readiness -->
+    <div id="tab-panel-tools"
+         class="tab-panel"
+         role="tabpanel"
+         aria-labelledby="tab-btn-tools"
+         data-panel="tools"
+         th:classappend="${activeTab == 'tools'} ? 'active' : ''">
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.1rem;">Linux Discovery &amp; Audit Tool Readiness</h2>
+            <table>
+                <thead>
+                <tr>
+                    <th>Tool</th>
+                    <th>State</th>
+                    <th>Detected Path</th>
+                    <th>Purpose / Optional Setup</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="t : ${tools}">
+                    <td><code th:text="${t.name}">nmap</code></td>
+                    <td>
+                        <span th:if="${t.installed}" class="badge badge-ok">Installed</span>
+                        <span th:if="${!t.installed}" class="badge badge-muted">Optional</span>
+                    </td>
+                    <td>
+                        <code th:if="${t.path != null}" th:text="${t.path}">/usr/bin/ip</code>
+                        <span th:if="${t.path == null}" style="color:var(--muted);">—</span>
+                    </td>
+                    <td>
+                        <div th:text="${t.role}"></div>
+                        <div th:if="${!t.installed}" style="margin-top:0.2rem;">
+                            <code th:text="${t.setupHint}"></code>
+                        </div>
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+        </section>
+    </div>
+</div>
+
+<script>
+    (function () {
+        const buttons = Array.from(document.querySelectorAll('.tab-btn[data-tab]'));
+        const panels = Array.from(document.querySelectorAll('.tab-panel[data-panel]'));
+        const validTabs = new Set(buttons.map(b => b.dataset.tab));
+
+        function activateTab(tabName, updateHistory) {
+            if (!validTabs.has(tabName)) {
+                tabName = 'findings';
+            }
+            buttons.forEach(btn => {
+                const isActive = btn.dataset.tab === tabName;
+                btn.classList.toggle('active', isActive);
+                btn.setAttribute('aria-selected', String(isActive));
+            });
+            panels.forEach(panel => {
+                panel.classList.toggle('active', panel.dataset.panel === tabName);
+            });
+            try {
+                sessionStorage.setItem('networkExplorerActiveTab', tabName);
+            } catch (_) {}
+            if (updateHistory && window.history && window.history.replaceState) {
+                const url = new URL(window.location.href);
+                url.searchParams.set('tab', tabName);
+                window.history.replaceState(null, '', url.toString());
+            }
+        }
+
+        buttons.forEach(btn => {
+            btn.addEventListener('click', () => activateTab(btn.dataset.tab, true));
+        });
+
+        const params = new URLSearchParams(window.location.search);
+        if (!params.has('tab')) {
+            try {
+                const saved = sessionStorage.getItem('networkExplorerActiveTab');
+                if (saved && validTabs.has(saved)) {
+                    activateTab(saved, false);
+                }
+            } catch (_) {}
+        }
+    })();
+</script>
+</body>
+</html>

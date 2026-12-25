@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title th:text="${device.effectiveName()} + ' — NetworkExplorer'">Device Detail</title>
+    <link rel="stylesheet" th:href="@{/css/app.css}">
+</head>
+<body>
+<div class="container">
+    <header class="topbar">
+        <div class="brand">
+            <p style="margin-bottom:0.35rem;"><a th:href="@{/dashboard}">&larr; Back to LAN Dashboard</a></p>
+            <h1 th:text="${device.effectiveName()}">Device Name</h1>
+            <p>
+                Key: <code th:text="${device.deviceKey}"></code> &bull;
+                IP: <code th:text="${device.currentIp != null ? device.currentIp : '—'}"></code> &bull;
+                First seen: <span th:text="${device.firstSeenAt}"></span> &bull;
+                Last seen: <span th:text="${device.lastSeenAt}"></span>
+            </p>
+        </div>
+        <div class="scan-actions">
+            <form th:action="@{/devices/{id}/baseline(id=${device.id})}" method="post">
+                <button type="submit" class="btn btn-safe">Approve Current Services as Baseline</button>
+            </form>
+            <form th:action="@{/devices/{id}/audit(id=${device.id})}" method="post">
+                <button type="submit" class="btn btn-primary"
+                        th:text="${device.scanProfile.name() == 'PASSIVE_ONLY' ? 'Refresh Passive Audit (Zero Probes)' : 'Audit This Device Safely'}">
+                    Audit This Device Safely
+                </button>
+            </form>
+            <form th:if="${device.eligibleForNuclei}"
+                  th:action="@{/devices/{id}/nuclei-audit(id=${device.id})}" method="post">
+                <button type="submit" class="btn"
+                        title="Runs rate-limited, non-destructive Nuclei web-admin misconfiguration checks">
+                    Run Opt-In Nuclei Web Check
+                </button>
+            </form>
+        </div>
+    </header>
+
+    <div th:if="${bannerMessage}" class="flash" th:text="${bannerMessage}"></div>
+
+    <section class="card">
+        <h2 style="margin-top:0;font-size:1.1rem;">Governance, Classification &amp; Device Safety Interlock</h2>
+        <form th:action="@{/devices/{id}/governance(id=${device.id})}" method="post">
+            <div class="form-grid">
+                <div>
+                    <label for="displayName">Friendly Label / Owner</label>
+                    <input id="displayName" type="text" name="displayName"
+                           th:value="${device.displayName}"
+                           placeholder="e.g., Office Brother Printer, Living Room TV, Main Router">
+                </div>
+                <div>
+                    <label for="trustState">Trust &amp; Access Classification</label>
+                    <select id="trustState" name="trustState">
+                        <option th:each="ts : ${trustStates}"
+                                th:value="${ts.name()}"
+                                th:selected="${ts == device.trustState}"
+                                th:text="${ts.name() + ' — ' + ts.label}">
+                        </option>
+                    </select>
+                </div>
+                <div>
+                    <label for="scanProfile">Scan Safety Profile</label>
+                    <select id="scanProfile" name="scanProfile">
+                        <option th:each="sp : ${scanProfiles}"
+                                th:value="${sp.name()}"
+                                th:selected="${sp == device.scanProfile}"
+                                th:text="${sp.label}">
+                        </option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="form-grid" style="margin-top:0.85rem;">
+                <div>
+                    <label style="display:flex;align-items:center;gap:0.5rem;color:var(--text);cursor:pointer;">
+                        <input type="checkbox" name="fragile" value="true" th:checked="${device.fragile}">
+                        <span><strong>Fragile / Legacy Hardware Guard</strong> (blocks Standard Audit, Nuclei &amp; printer crash ports 9100/515)</span>
+                    </label>
+                </div>
+                <div>
+                    <label style="display:flex;align-items:center;gap:0.5rem;color:var(--text);cursor:pointer;">
+                        <input type="checkbox" name="nucleiOptIn" value="true" th:checked="${device.nucleiOptIn}">
+                        <span><strong>Opt-In to On-Demand Nuclei Web-Admin Checks</strong> (requires <code>STANDARD_AUDIT</code> &amp; Fragile Guard off)</span>
+                    </label>
+                </div>
+            </div>
+
+            <div style="margin-top:1rem;">
+                <label for="notes">Security &amp; Audit Notes</label>
+                <textarea id="notes" name="notes"
+                          placeholder="Record VLAN assignment, firmware check date, static DHCP reservation, or why ports are needed..."
+                          th:text="${device.notes}"></textarea>
+            </div>
+            <div style="margin-top:1rem;">
+                <button type="submit" class="btn btn-primary">Save Governance Settings</button>
+            </div>
+        </form>
+    </section>
+
+    <section class="card">
+        <h2 style="margin-top:0;font-size:1.1rem;">Security Findings for This Device</h2>
+        <p th:if="${#lists.isEmpty(findings)}" style="color:var(--muted);margin:0;">No security findings recorded for this device.</p>
+        <table th:if="${!#lists.isEmpty(findings)}">
+            <thead>
+            <tr>
+                <th>Severity</th>
+                <th>Category</th>
+                <th>Status</th>
+                <th>Finding &amp; Remediation</th>
+                <th>Action</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr th:each="f : ${findings}">
+                <td><span class="badge" th:classappend="'sev-' + ${f.severity}" th:text="${f.severity}"></span></td>
+                <td><code th:text="${f.category}"></code></td>
+                <td><span class="badge badge-muted" th:text="${f.status}"></span></td>
+                <td>
+                    <strong th:text="${f.title}"></strong>
+                    <div style="color:var(--muted);font-size:0.84rem;" th:text="${f.description}"></div>
+                    <div style="color:#bae6fd;font-size:0.84rem;margin-top:0.2rem;">
+                        <strong>Fix:</strong> <span th:text="${f.remediation}"></span>
+                    </div>
+                </td>
+                <td>
+                    <form th:if="${f.status.name() == 'OPEN'}"
+                          th:action="@{/findings/{fid}/status(fid=${f.id})}" method="post">
+                        <input type="hidden" name="status" value="ACKNOWLEDGED">
+                        <input type="hidden" name="returnTo" th:value="'/devices/' + ${device.id}">
+                        <button type="submit" class="btn btn-sm">Acknowledge</button>
+                    </form>
+                </td>
+            </tr>
+            </tbody>
+        </table>
+    </section>
+
+    <div class="form-grid">
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.05rem;">Observed Ports &amp; Advertised Services</h2>
+            <p th:if="${#lists.isEmpty(services)}" style="color:var(--muted);margin:0;">
+                No open ports or mDNS services recorded yet.
+            </p>
+            <table th:if="${!#lists.isEmpty(services)}">
+                <thead>
+                <tr>
+                    <th>State</th>
+                    <th>Port</th>
+                    <th>Service</th>
+                    <th>Source / Scope</th>
+                    <th>Baseline</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="s : ${services}">
+                    <td>
+                        <span th:if="${s.active}" class="badge badge-ok">ACTIVE</span>
+                        <span th:if="${!s.active}" class="badge badge-muted">CLOSED</span>
+                    </td>
+                    <td><code th:text="${s.port + '/' + s.transport}"></code></td>
+                    <td>
+                        <strong th:text="${s.serviceName}"></strong>
+                        <div th:if="${s.detail != null}" style="color:var(--muted);font-size:0.78rem;" th:text="${s.detail}"></div>
+                    </td>
+                    <td>
+                        <code th:text="${s.source}"></code>
+                        <div th:if="${s.bindScope != null}" style="font-size:0.76rem;color:var(--muted);" th:text="${s.bindScope}"></div>
+                    </td>
+                    <td>
+                        <span th:if="${s.baselineApproved}" class="badge badge-ok">Approved</span>
+                        <span th:if="${!s.baselineApproved}" class="badge sev-MEDIUM">Unbaselined</span>
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+        </section>
+
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.05rem;">External Domains Contacted (DNS &amp; Router Logs)</h2>
+            <p th:if="${#lists.isEmpty(egressDomains)}" style="color:var(--muted);margin:0;">
+                No DNS or router egress activity recorded for this device yet. Sync or paste Pi-hole, AdGuard Home, or router syslog data on the Dashboard.
+            </p>
+            <table th:if="${!#lists.isEmpty(egressDomains)}">
+                <thead>
+                <tr>
+                    <th>Domain / Flow</th>
+                    <th>Action</th>
+                    <th>Hits</th>
+                    <th>Risk</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="eg : ${egressDomains}">
+                    <td><code th:text="${eg.domain}"></code></td>
+                    <td>
+                        <span th:if="${eg.actionTaken == 'ALLOWED'}" class="badge badge-ok">ALLOWED</span>
+                        <span th:if="${eg.actionTaken != 'ALLOWED'}" class="badge badge-muted" th:text="${eg.actionTaken}"></span>
+                    </td>
+                    <td th:text="${eg.hitCount}">1</td>
+                    <td>
+                        <span th:if="${eg.riskTag != null}" class="badge sev-HIGH" th:text="${eg.riskTag}"></span>
+                        <span th:if="${eg.riskTag == null}" style="color:var(--muted);">Normal</span>
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+        </section>
+    </div>
+
+    <div class="form-grid">
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.05rem;">Opt-In Nuclei Web-Admin Misconfiguration Audit</h2>
+            <p th:if="${!device.eligibleForNuclei}" style="color:var(--muted);font-size:0.86rem;">
+                <strong>Safety Interlock Active:</strong> On-demand Nuclei web checks are disabled for this device.
+                To run them on a server you manage, set <em>Scan Safety Profile</em> to <code>STANDARD_AUDIT</code>,
+                leave <em>Fragile Hardware Guard</em> unchecked, enable <em>Opt-In to On-Demand Nuclei Web-Admin Checks</em>, and save.
+            </p>
+            <p th:if="${device.eligibleForNuclei and !nucleiInstalled}" style="color:var(--muted);font-size:0.86rem;">
+                Device is opted in, and ready once the <code>nuclei</code> binary is installed at <code>~/.local/bin/nuclei</code> or <code>/usr/local/bin/nuclei</code>.
+            </p>
+            <table th:if="${!#lists.isEmpty(nucleiFindings)}">
+                <thead>
+                <tr>
+                    <th>Severity</th>
+                    <th>Template / Check</th>
+                    <th>Endpoint</th>
+                    <th>Remediation</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="nf : ${nucleiFindings}">
+                    <td><span class="badge" th:classappend="'sev-' + ${nf.severity}" th:text="${nf.severity}"></span></td>
+                    <td>
+                        <strong th:text="${nf.name}"></strong>
+                        <div style="font-size:0.76rem;color:var(--muted);" th:text="${nf.templateId}"></div>
+                    </td>
+                    <td><code th:text="${nf.matchedUrl}"></code></td>
+                    <td style="font-size:0.82rem;" th:text="${nf.remediation}"></td>
+                </tr>
+                </tbody>
+            </table>
+            <p th:if="${device.eligibleForNuclei and #lists.isEmpty(nucleiFindings)}" style="color:var(--muted);font-size:0.86rem;margin:0;">
+                No Nuclei misconfigurations recorded for this server yet.
+            </p>
+        </section>
+
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.05rem;">DHCP / IP Address History</h2>
+            <p th:if="${#lists.isEmpty(ipHistory)}" style="color:var(--muted);margin:0;">No IP history entries.</p>
+            <table th:if="${!#lists.isEmpty(ipHistory)}">
+                <thead>
+                <tr>
+                    <th>IP Address</th>
+                    <th>First Seen</th>
+                    <th>Last Seen</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="h : ${ipHistory}">
+                    <td><code th:text="${h.ipAddress}"></code></td>
+                    <td style="font-size:0.82rem;" th:text="${h.firstSeenAt}"></td>
+                    <td style="font-size:0.82rem;" th:text="${h.lastSeenAt}"></td>
+                </tr>
+                </tbody>
+            </table>
+        </section>
+    </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,866 @@
+package com.markvasey.networkexplorer.repository;
+
+import com.markvasey.networkexplorer.model.*;
+import com.markvasey.networkexplorer.service.ScanSafetyPolicy;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import org.springframework.jdbc.support.KeyHolder;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.*;
+
+@Repository
+public class NetworkRepository {
+
+    public record DiscoveredDeviceInput(
+            String macAddress,
+            String ipAddress,
+            String hostname,
+            String mdnsName,
+            String vendor,
+            boolean localHost,
+            boolean fragileHint,
+            boolean randomizedMac
+    ) {
+    }
+
+    public record ObservedServiceInput(
+            String source,
+            String transport,
+            int port,
+            String serviceName,
+            String detail,
+            String bindScope
+    ) {
+    }
+
+    public record FindingInput(
+            Long deviceId,
+            String findingKey,
+            String category,
+            String ruleId,
+            FindingSeverity severity,
+            String title,
+            String description,
+            String remediation
+    ) {
+    }
+
+    public record EgressObservationInput(
+            String clientIp,
+            String domain,
+            String queryType,
+            String actionTaken,
+            String sourceType,
+            String riskTag,
+            int count
+    ) {
+    }
+
+    public record NucleiFindingInput(
+            String templateId,
+            String name,
+            FindingSeverity severity,
+            String matchedUrl,
+            String description,
+            String remediation
+    ) {
+    }
+
+    private final JdbcClient jdbc;
+
+    public NetworkRepository(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    @Transactional
+    public DeviceRecord upsertDiscoveredDevice(DiscoveredDeviceInput input, Instant now) {
+        String nowIso = now.toString();
+        String normalizedMac = normalizeMac(input.macAddress());
+        String deviceKey = input.localHost()
+                ? "LOCAL:WORKSTATION"
+                : (normalizedMac != null
+                        ? normalizedMac
+                        : "IP:" + Objects.requireNonNull(input.ipAddress(), "Either MAC or IP is required"));
+
+        Optional<DeviceRecord> existing = findByDeviceKey(deviceKey);
+        if (existing.isEmpty() && normalizedMac != null && input.ipAddress() != null) {
+            Optional<DeviceRecord> ipPlaceholder = findByDeviceKey("IP:" + input.ipAddress());
+            if (ipPlaceholder.isPresent()) {
+                jdbc.sql("UPDATE devices SET device_key = :newKey, mac_address = :mac, randomized_mac = :rand WHERE id = :id")
+                        .param("newKey", deviceKey)
+                        .param("mac", normalizedMac)
+                        .param("rand", input.randomizedMac() ? 1 : 0)
+                        .param("id", ipPlaceholder.get().id())
+                        .update();
+                existing = findById(ipPlaceholder.get().id());
+            }
+        }
+
+        long deviceId;
+        if (existing.isEmpty()) {
+            TrustState initialTrust = input.localHost() ? TrustState.TRUSTED : TrustState.NEW;
+            ScanProfile initialProfile = input.fragileHint() ? ScanProfile.PASSIVE_ONLY : ScanProfile.SAFE_GENTLE;
+
+            KeyHolder keyHolder = new GeneratedKeyHolder();
+            jdbc.sql("""
+                    INSERT INTO devices (
+                        device_key, mac_address, current_ip, hostname, mdns_name, vendor,
+                        trust_state, scan_profile, fragile, nuclei_opt_in, randomized_mac, local_host,
+                        online, first_seen_at, last_seen_at
+                    ) VALUES (
+                        :deviceKey, :mac, :ip, :hostname, :mdnsName, :vendor,
+                        :trustState, :scanProfile, :fragile, 0, :randomizedMac, :localHost,
+                        1, :now, :now
+                    )
+                    """)
+                    .param("deviceKey", deviceKey)
+                    .param("mac", normalizedMac)
+                    .param("ip", blankToNull(input.ipAddress()))
+                    .param("hostname", blankToNull(input.hostname()))
+                    .param("mdnsName", blankToNull(input.mdnsName()))
+                    .param("vendor", blankToNull(input.vendor()))
+                    .param("trustState", initialTrust.name())
+                    .param("scanProfile", initialProfile.name())
+                    .param("fragile", input.fragileHint() ? 1 : 0)
+                    .param("randomizedMac", input.randomizedMac() ? 1 : 0)
+                    .param("localHost", input.localHost() ? 1 : 0)
+                    .param("now", nowIso)
+                    .update(keyHolder);
+            deviceId = Objects.requireNonNull(keyHolder.getKey()).longValue();
+        } else {
+            DeviceRecord prev = existing.get();
+            deviceId = prev.id();
+            boolean mergedFragile = prev.fragile() || input.fragileHint();
+            ScanProfile safeProfile = prev.scanProfile();
+            if (mergedFragile && safeProfile == ScanProfile.STANDARD_AUDIT) {
+                safeProfile = ScanProfile.SAFE_GENTLE;
+            }
+            boolean safeNucleiOptIn = prev.nucleiOptIn() && !mergedFragile && safeProfile == ScanProfile.STANDARD_AUDIT;
+
+            jdbc.sql("""
+                    UPDATE devices
+                       SET mac_address = COALESCE(:mac, mac_address),
+                           current_ip = COALESCE(:ip, current_ip),
+                           hostname = COALESCE(:hostname, hostname),
+                           mdns_name = COALESCE(:mdnsName, mdns_name),
+                           vendor = COALESCE(:vendor, vendor),
+                           fragile = :fragile,
+                           nuclei_opt_in = :nucleiOptIn,
+                           scan_profile = :scanProfile,
+                           randomized_mac = CASE WHEN :randomizedMac = 1 THEN 1 ELSE randomized_mac END,
+                           local_host = CASE WHEN :localHost = 1 THEN 1 ELSE local_host END,
+                           online = 1,
+                           last_seen_at = :now
+                     WHERE id = :id
+                    """)
+                    .param("mac", normalizedMac)
+                    .param("ip", blankToNull(input.ipAddress()))
+                    .param("hostname", blankToNull(input.hostname()))
+                    .param("mdnsName", blankToNull(input.mdnsName()))
+                    .param("vendor", blankToNull(input.vendor()))
+                    .param("fragile", mergedFragile ? 1 : 0)
+                    .param("nucleiOptIn", safeNucleiOptIn ? 1 : 0)
+                    .param("scanProfile", safeProfile.name())
+                    .param("randomizedMac", input.randomizedMac() ? 1 : 0)
+                    .param("localHost", input.localHost() ? 1 : 0)
+                    .param("now", nowIso)
+                    .param("id", deviceId)
+                    .update();
+        }
+
+        if (input.ipAddress() != null && !input.ipAddress().isBlank()) {
+            jdbc.sql("""
+                    INSERT INTO device_ip_history (device_id, ip_address, first_seen_at, last_seen_at)
+                    VALUES (:deviceId, :ip, :now, :now)
+                    ON CONFLICT(device_id, ip_address)
+                    DO UPDATE SET last_seen_at = excluded.last_seen_at
+                    """)
+                    .param("deviceId", deviceId)
+                    .param("ip", input.ipAddress().trim())
+                    .param("now", nowIso)
+                    .update();
+        }
+
+        return findById(deviceId).orElseThrow();
+    }
+
+    @Transactional
+    public void markUnseenDevicesOffline(Set<Long> seenDeviceIds) {
+        if (seenDeviceIds.isEmpty()) {
+            return;
+        }
+        List<DeviceRecord> all = findAllDevices();
+        for (DeviceRecord device : all) {
+            if (!seenDeviceIds.contains(device.id()) && !device.localHost()) {
+                jdbc.sql("UPDATE devices SET online = 0 WHERE id = :id")
+                        .param("id", device.id())
+                        .update();
+            }
+        }
+    }
+
+    @Transactional
+    public void syncDeviceServices(long deviceId, String source, List<ObservedServiceInput> services, Instant now) {
+        String nowIso = now.toString();
+        jdbc.sql("UPDATE device_services SET active = 0 WHERE device_id = :deviceId AND source = :source")
+                .param("deviceId", deviceId)
+                .param("source", source)
+                .update();
+
+        for (ObservedServiceInput svc : services) {
+            jdbc.sql("""
+                    INSERT INTO device_services (
+                        device_id, source, transport, port, service_name, detail, bind_scope,
+                        baseline_approved, active, first_seen_at, last_seen_at
+                    ) VALUES (
+                        :deviceId, :source, :transport, :port, :serviceName, :detail, :bindScope,
+                        0, 1, :now, :now
+                    )
+                    ON CONFLICT(device_id, transport, port, service_name)
+                    DO UPDATE SET
+                        source = excluded.source,
+                        detail = COALESCE(excluded.detail, device_services.detail),
+                        bind_scope = COALESCE(excluded.bind_scope, device_services.bind_scope),
+                        active = 1,
+                        last_seen_at = excluded.last_seen_at
+                    """)
+                    .param("deviceId", deviceId)
+                    .param("source", svc.source())
+                    .param("transport", svc.transport())
+                    .param("port", svc.port())
+                    .param("serviceName", svc.serviceName())
+                    .param("detail", blankToNull(svc.detail()))
+                    .param("bindScope", blankToNull(svc.bindScope()))
+                    .param("now", nowIso)
+                    .update();
+        }
+    }
+
+    @Transactional
+    public DeviceRecord updateDeviceGovernance(
+            long deviceId,
+            String displayName,
+            TrustState trustState,
+            ScanProfile requestedProfile,
+            boolean fragile,
+            boolean nucleiOptIn,
+            String notes
+    ) {
+        DeviceRecord existing = findById(deviceId)
+                .orElseThrow(() -> new NoSuchElementException("Device not found: " + deviceId));
+
+        ScanProfile effectiveProfile = requestedProfile != null ? requestedProfile : existing.scanProfile();
+        if (fragile && effectiveProfile == ScanProfile.STANDARD_AUDIT) {
+            effectiveProfile = ScanProfile.SAFE_GENTLE;
+        }
+        // Hard interlock: Nuclei opt-in is ONLY permitted on non-fragile STANDARD_AUDIT hosts
+        boolean effectiveNucleiOptIn = nucleiOptIn && !fragile && effectiveProfile == ScanProfile.STANDARD_AUDIT;
+
+        jdbc.sql("""
+                UPDATE devices
+                   SET display_name = :displayName,
+                       trust_state = :trustState,
+                       scan_profile = :scanProfile,
+                       fragile = :fragile,
+                       nuclei_opt_in = :nucleiOptIn,
+                       notes = :notes
+                 WHERE id = :id
+                """)
+                .param("displayName", blankToNull(displayName))
+                .param("trustState", (trustState != null ? trustState : existing.trustState()).name())
+                .param("scanProfile", effectiveProfile.name())
+                .param("fragile", fragile ? 1 : 0)
+                .param("nucleiOptIn", effectiveNucleiOptIn ? 1 : 0)
+                .param("notes", blankToNull(notes))
+                .param("id", deviceId)
+                .update();
+
+        return findById(deviceId).orElseThrow();
+    }
+
+    @Transactional
+    public DeviceRecord approveDeviceBaseline(long deviceId, Instant now) {
+        findById(deviceId).orElseThrow(() -> new NoSuchElementException("Device not found: " + deviceId));
+        String nowIso = now.toString();
+
+        jdbc.sql("UPDATE devices SET baseline_approved_at = :now WHERE id = :id")
+                .param("now", nowIso)
+                .param("id", deviceId)
+                .update();
+
+        jdbc.sql("""
+                UPDATE device_services
+                   SET baseline_approved = CASE WHEN active = 1 THEN 1 ELSE 0 END
+                 WHERE device_id = :deviceId
+                """)
+                .param("deviceId", deviceId)
+                .update();
+
+        jdbc.sql("""
+                UPDATE security_findings
+                   SET status = 'RESOLVED', last_seen_at = :now
+                 WHERE device_id = :deviceId
+                   AND rule_id = 'BASELINE_DRIFT_PORT'
+                   AND status = 'OPEN'
+                """)
+                .param("now", nowIso)
+                .param("deviceId", deviceId)
+                .update();
+
+        return findById(deviceId).orElseThrow();
+    }
+
+    @Transactional
+    public int recordEgressBatch(List<EgressObservationInput> observations, Instant now) {
+        if (observations.isEmpty()) {
+            return 0;
+        }
+        String nowIso = now.toString();
+        Map<String, Long> ipToDeviceIdCache = new HashMap<>();
+        int stored = 0;
+
+        for (EgressObservationInput obs : observations) {
+            if (obs.clientIp() == null || obs.domain() == null || obs.domain().isBlank()) {
+                continue;
+            }
+            String ip = obs.clientIp().trim();
+            Long deviceId = ipToDeviceIdCache.computeIfAbsent(ip, this::resolveOrRegisterDeviceForClientIp);
+
+            jdbc.sql("""
+                    INSERT INTO device_egress_domains (
+                        device_id, client_ip, domain, query_type, action_taken,
+                        source_type, risk_tag, hit_count, first_seen_at, last_seen_at
+                    ) VALUES (
+                        :deviceId, :clientIp, :domain, :queryType, :actionTaken,
+                        :sourceType, :riskTag, :count, :now, :now
+                    )
+                    ON CONFLICT(client_ip, domain, action_taken)
+                    DO UPDATE SET
+                        device_id = COALESCE(excluded.device_id, device_egress_domains.device_id),
+                        query_type = excluded.query_type,
+                        source_type = excluded.source_type,
+                        risk_tag = COALESCE(excluded.risk_tag, device_egress_domains.risk_tag),
+                        hit_count = device_egress_domains.hit_count + excluded.hit_count,
+                        last_seen_at = excluded.last_seen_at
+                    """)
+                    .param("deviceId", deviceId)
+                    .param("clientIp", ip)
+                    .param("domain", obs.domain().trim().toLowerCase(Locale.ROOT))
+                    .param("queryType", obs.queryType() != null ? obs.queryType() : "A")
+                    .param("actionTaken", obs.actionTaken() != null ? obs.actionTaken() : "ALLOWED")
+                    .param("sourceType", obs.sourceType())
+                    .param("riskTag", blankToNull(obs.riskTag()))
+                    .param("count", Math.max(1, obs.count()))
+                    .param("now", nowIso)
+                    .update();
+            stored++;
+        }
+        return stored;
+    }
+
+    private Long resolveOrRegisterDeviceForClientIp(String ip) {
+        Optional<Long> currentMatch = jdbc.sql(
+                        "SELECT id FROM devices WHERE current_ip = :ip ORDER BY last_seen_at DESC LIMIT 1")
+                .param("ip", ip)
+                .query(Long.class)
+                .optional();
+        if (currentMatch.isPresent()) {
+            return currentMatch.get();
+        }
+        Optional<Long> historyMatch = jdbc.sql(
+                        "SELECT device_id FROM device_ip_history WHERE ip_address = :ip ORDER BY last_seen_at DESC LIMIT 1")
+                .param("ip", ip)
+                .query(Long.class)
+                .optional();
+        if (historyMatch.isPresent()) {
+            return historyMatch.get();
+        }
+        // Auto-register previously unseen private LAN IP discovered via DNS/router logs (safe PASSIVE_ONLY)
+        if (ScanSafetyPolicy.isPrivateLanIpv4(ip)) {
+            boolean isLoopback = ip.startsWith("127.");
+            DeviceRecord created = upsertDiscoveredDevice(
+                    new DiscoveredDeviceInput(
+                            null, ip, null, null,
+                            isLoopback ? "Local Linux Workstation" : "Discovered via DNS/Router Log",
+                            isLoopback, true, false
+                    ),
+                    Instant.now()
+            );
+            return created.id();
+        }
+        return null;
+    }
+
+    @Transactional
+    public EgressSourceRecord saveEgressSource(
+            String name,
+            EgressSourceType sourceType,
+            String endpointOrPath,
+            String authToken
+    ) {
+        KeyHolder keyHolder = new GeneratedKeyHolder();
+        jdbc.sql("""
+                INSERT INTO egress_sources (name, source_type, endpoint_or_path, auth_token, enabled)
+                VALUES (:name, :sourceType, :endpoint, :authToken, 1)
+                """)
+                .param("name", name.trim())
+                .param("sourceType", sourceType.name())
+                .param("endpoint", endpointOrPath.trim())
+                .param("authToken", blankToNull(authToken))
+                .update(keyHolder);
+        long id = Objects.requireNonNull(keyHolder.getKey()).longValue();
+        return findEgressSourceById(id).orElseThrow();
+    }
+
+    @Transactional
+    public void updateEgressSourceSyncStatus(long id, String status, Instant syncedAt) {
+        jdbc.sql("UPDATE egress_sources SET last_synced_at = :syncedAt, last_status = :status WHERE id = :id")
+                .param("syncedAt", syncedAt.toString())
+                .param("status", status)
+                .param("id", id)
+                .update();
+    }
+
+    @Transactional
+    public void deleteEgressSource(long id) {
+        jdbc.sql("DELETE FROM egress_sources WHERE id = :id")
+                .param("id", id)
+                .update();
+    }
+
+    public List<EgressSourceRecord> findAllEgressSources() {
+        return jdbc.sql("SELECT * FROM egress_sources ORDER BY id ASC")
+                .query(this::mapEgressSource)
+                .list();
+    }
+
+    public Optional<EgressSourceRecord> findEgressSourceById(long id) {
+        return jdbc.sql("SELECT * FROM egress_sources WHERE id = :id")
+                .param("id", id)
+                .query(this::mapEgressSource)
+                .optional();
+    }
+
+    public Optional<String> findEgressSourceAuthToken(long id) {
+        return jdbc.sql("SELECT auth_token FROM egress_sources WHERE id = :id")
+                .param("id", id)
+                .query((rs, rowNum) -> rs.getString("auth_token"))
+                .optional();
+    }
+
+    public List<DeviceEgressDomainRecord> findEgressDomainsForDevice(long deviceId, int limit) {
+        return jdbc.sql("""
+                SELECT * FROM device_egress_domains
+                 WHERE device_id = :deviceId
+                 ORDER BY CASE WHEN risk_tag IS NOT NULL THEN 0 ELSE 1 END, hit_count DESC, last_seen_at DESC
+                 LIMIT :limit
+                """)
+                .param("deviceId", deviceId)
+                .param("limit", limit)
+                .query(this::mapEgressDomain)
+                .list();
+    }
+
+    public List<DeviceEgressDomainRecord> findTopEgressDomains(int limit) {
+        return jdbc.sql("""
+                SELECT * FROM device_egress_domains
+                 ORDER BY CASE WHEN risk_tag IS NOT NULL THEN 0 ELSE 1 END, hit_count DESC, last_seen_at DESC
+                 LIMIT :limit
+                """)
+                .param("limit", limit)
+                .query(this::mapEgressDomain)
+                .list();
+    }
+
+    public List<DeviceEgressDomainRecord> findAllEgressDomains() {
+        return jdbc.sql("SELECT * FROM device_egress_domains ORDER BY hit_count DESC")
+                .query(this::mapEgressDomain)
+                .list();
+    }
+
+    @Transactional
+    public void replaceNucleiFindingsForDevice(long deviceId, List<NucleiFindingInput> findings, Instant scannedAt) {
+        String nowIso = scannedAt.toString();
+        jdbc.sql("DELETE FROM nuclei_findings WHERE device_id = :deviceId")
+                .param("deviceId", deviceId)
+                .update();
+
+        for (NucleiFindingInput f : findings) {
+            jdbc.sql("""
+                    INSERT INTO nuclei_findings (
+                        device_id, template_id, name, severity, matched_url,
+                        description, remediation, scanned_at
+                    ) VALUES (
+                        :deviceId, :templateId, :name, :severity, :matchedUrl,
+                        :description, :remediation, :scannedAt
+                    )
+                    ON CONFLICT(device_id, template_id, matched_url)
+                    DO UPDATE SET
+                        name = excluded.name,
+                        severity = excluded.severity,
+                        description = excluded.description,
+                        remediation = excluded.remediation,
+                        scanned_at = excluded.scanned_at
+                    """)
+                    .param("deviceId", deviceId)
+                    .param("templateId", f.templateId())
+                    .param("name", f.name())
+                    .param("severity", f.severity().name())
+                    .param("matchedUrl", f.matchedUrl())
+                    .param("description", blankToNull(f.description()))
+                    .param("remediation", blankToNull(f.remediation()))
+                    .param("scannedAt", nowIso)
+                    .update();
+        }
+    }
+
+    public List<NucleiFindingRecord> findNucleiFindingsForDevice(long deviceId) {
+        return jdbc.sql("SELECT * FROM nuclei_findings WHERE device_id = :deviceId ORDER BY id ASC")
+                .param("deviceId", deviceId)
+                .query(this::mapNucleiFinding)
+                .list();
+    }
+
+    public List<NucleiFindingRecord> findAllNucleiFindings() {
+        return jdbc.sql("SELECT * FROM nuclei_findings ORDER BY scanned_at DESC")
+                .query(this::mapNucleiFinding)
+                .list();
+    }
+
+    @Transactional
+    public void syncFindings(Set<String> activeFindingKeys, List<FindingInput> findings, Instant now) {
+        String nowIso = now.toString();
+        for (FindingInput f : findings) {
+            Optional<FindingStatus> existingStatus = jdbc.sql(
+                            "SELECT status FROM security_findings WHERE finding_key = :key")
+                    .param("key", f.findingKey())
+                    .query((rs, rowNum) -> FindingStatus.valueOf(rs.getString("status")))
+                    .optional();
+
+            if (existingStatus.isEmpty()) {
+                jdbc.sql("""
+                        INSERT INTO security_findings (
+                            device_id, finding_key, category, rule_id, severity,
+                            title, description, remediation, status, first_seen_at, last_seen_at
+                        ) VALUES (
+                            :deviceId, :key, :category, :ruleId, :severity,
+                            :title, :description, :remediation, 'OPEN', :now, :now
+                        )
+                        """)
+                        .param("deviceId", f.deviceId())
+                        .param("key", f.findingKey())
+                        .param("category", f.category())
+                        .param("ruleId", f.ruleId())
+                        .param("severity", f.severity().name())
+                        .param("title", f.title())
+                        .param("description", f.description())
+                        .param("remediation", f.remediation())
+                        .param("now", nowIso)
+                        .update();
+            } else {
+                FindingStatus nextStatus = existingStatus.get() == FindingStatus.ACKNOWLEDGED
+                        ? FindingStatus.ACKNOWLEDGED
+                        : FindingStatus.OPEN;
+                jdbc.sql("""
+                        UPDATE security_findings
+                           SET severity = :severity,
+                               title = :title,
+                               description = :description,
+                               remediation = :remediation,
+                               status = :status,
+                               last_seen_at = :now
+                         WHERE finding_key = :key
+                        """)
+                        .param("severity", f.severity().name())
+                        .param("title", f.title())
+                        .param("description", f.description())
+                        .param("remediation", f.remediation())
+                        .param("status", nextStatus.name())
+                        .param("now", nowIso)
+                        .param("key", f.findingKey())
+                        .update();
+            }
+        }
+
+        List<SecurityFinding> openFindings = findFindingsByStatus(FindingStatus.OPEN);
+        for (SecurityFinding open : openFindings) {
+            if (!activeFindingKeys.contains(open.findingKey())) {
+                jdbc.sql("UPDATE security_findings SET status = 'RESOLVED', last_seen_at = :now WHERE id = :id")
+                        .param("now", nowIso)
+                        .param("id", open.id())
+                        .update();
+            }
+        }
+    }
+
+    @Transactional
+    public SecurityFinding updateFindingStatus(long findingId, FindingStatus status, Instant now) {
+        int updated = jdbc.sql("UPDATE security_findings SET status = :status, last_seen_at = :now WHERE id = :id")
+                .param("status", status.name())
+                .param("now", now.toString())
+                .param("id", findingId)
+                .update();
+        if (updated == 0) {
+            throw new NoSuchElementException("Finding not found: " + findingId);
+        }
+        return jdbc.sql("SELECT * FROM security_findings WHERE id = :id")
+                .param("id", findingId)
+                .query(this::mapFinding)
+                .single();
+    }
+
+    @Transactional
+    public long startScanRun(String scanType, String safetyMode, Instant startedAt) {
+        KeyHolder keyHolder = new GeneratedKeyHolder();
+        jdbc.sql("""
+                INSERT INTO scan_runs (scan_type, safety_mode, started_at, status)
+                VALUES (:scanType, :safetyMode, :startedAt, 'RUNNING')
+                """)
+                .param("scanType", scanType)
+                .param("safetyMode", safetyMode)
+                .param("startedAt", startedAt.toString())
+                .update(keyHolder);
+        return Objects.requireNonNull(keyHolder.getKey()).longValue();
+    }
+
+    @Transactional
+    public void completeScanRun(long runId, String status, int devicesSeen, int openFindings, String summary, Instant finishedAt) {
+        jdbc.sql("""
+                UPDATE scan_runs
+                   SET finished_at = :finishedAt,
+                       status = :status,
+                       devices_seen = :devicesSeen,
+                       open_findings = :openFindings,
+                       summary = :summary
+                 WHERE id = :id
+                """)
+                .param("finishedAt", finishedAt.toString())
+                .param("status", status)
+                .param("devicesSeen", devicesSeen)
+                .param("openFindings", openFindings)
+                .param("summary", summary)
+                .param("id", runId)
+                .update();
+    }
+
+    public List<DeviceRecord> findAllDevices() {
+        return jdbc.sql("SELECT * FROM devices ORDER BY online DESC, local_host DESC, last_seen_at DESC")
+                .query(this::mapDevice)
+                .list();
+    }
+
+    public Optional<DeviceRecord> findById(long id) {
+        return jdbc.sql("SELECT * FROM devices WHERE id = :id")
+                .param("id", id)
+                .query(this::mapDevice)
+                .optional();
+    }
+
+    public Optional<DeviceRecord> findByDeviceKey(String key) {
+        return jdbc.sql("SELECT * FROM devices WHERE device_key = :key")
+                .param("key", key)
+                .query(this::mapDevice)
+                .optional();
+    }
+
+    public List<DeviceServiceRecord> findServicesForDevice(long deviceId) {
+        return jdbc.sql("""
+                SELECT * FROM device_services
+                 WHERE device_id = :deviceId
+                 ORDER BY active DESC, port ASC, service_name ASC
+                """)
+                .param("deviceId", deviceId)
+                .query(this::mapService)
+                .list();
+    }
+
+    public List<DeviceServiceRecord> findAllActiveServices() {
+        return jdbc.sql("SELECT * FROM device_services WHERE active = 1 ORDER BY device_id ASC, port ASC")
+                .query(this::mapService)
+                .list();
+    }
+
+    public List<IpHistoryEntry> findIpHistoryForDevice(long deviceId) {
+        return jdbc.sql("SELECT * FROM device_ip_history WHERE device_id = :deviceId ORDER BY last_seen_at DESC")
+                .param("deviceId", deviceId)
+                .query((rs, rowNum) -> new IpHistoryEntry(
+                        rs.getLong("id"),
+                        rs.getLong("device_id"),
+                        rs.getString("ip_address"),
+                        rs.getString("first_seen_at"),
+                        rs.getString("last_seen_at")
+                ))
+                .list();
+    }
+
+    public List<SecurityFinding> findAllFindings() {
+        List<SecurityFinding> list = new ArrayList<>(
+                jdbc.sql("SELECT * FROM security_findings ORDER BY last_seen_at DESC")
+                        .query(this::mapFinding)
+                        .list()
+        );
+        list.sort(Comparator
+                .comparingInt((SecurityFinding f) -> f.status() == FindingStatus.OPEN ? 0 : (f.status() == FindingStatus.ACKNOWLEDGED ? 1 : 2))
+                .thenComparingInt(f -> f.severity().getRank())
+                .thenComparing(SecurityFinding::lastSeenAt, Comparator.reverseOrder()));
+        return list;
+    }
+
+    public List<SecurityFinding> findFindingsByStatus(FindingStatus status) {
+        List<SecurityFinding> list = new ArrayList<>(
+                jdbc.sql("SELECT * FROM security_findings WHERE status = :status")
+                        .param("status", status.name())
+                        .query(this::mapFinding)
+                        .list()
+        );
+        list.sort(Comparator.comparingInt((SecurityFinding f) -> f.severity().getRank())
+                .thenComparing(SecurityFinding::id));
+        return list;
+    }
+
+    public List<ScanRunRecord> findRecentScanRuns(int limit) {
+        return jdbc.sql("SELECT * FROM scan_runs ORDER BY id DESC LIMIT :limit")
+                .param("limit", limit)
+                .query((rs, rowNum) -> new ScanRunRecord(
+                        rs.getLong("id"),
+                        rs.getString("scan_type"),
+                        rs.getString("safety_mode"),
+                        rs.getString("started_at"),
+                        rs.getString("finished_at"),
+                        rs.getString("status"),
+                        rs.getInt("devices_seen"),
+                        rs.getInt("open_findings"),
+                        rs.getString("summary")
+                ))
+                .list();
+    }
+
+    public static String normalizeMac(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String cleaned = raw.trim().toUpperCase(Locale.ROOT).replace('-', ':');
+        if (!cleaned.matches("^([0-9A-F]{2}:){5}[0-9A-F]{2}$")) {
+            return null;
+        }
+        if ("00:00:00:00:00:00".equals(cleaned) || "FF:FF:FF:FF:FF:FF".equals(cleaned)) {
+            return null;
+        }
+        return cleaned;
+    }
+
+    private static String blankToNull(String val) {
+        return (val == null || val.isBlank()) ? null : val.trim();
+    }
+
+    private DeviceRecord mapDevice(ResultSet rs, int rowNum) throws SQLException {
+        return new DeviceRecord(
+                rs.getLong("id"),
+                rs.getString("device_key"),
+                rs.getString("mac_address"),
+                rs.getString("current_ip"),
+                rs.getString("hostname"),
+                rs.getString("mdns_name"),
+                rs.getString("display_name"),
+                rs.getString("vendor"),
+                TrustState.valueOf(rs.getString("trust_state")),
+                ScanProfile.valueOf(rs.getString("scan_profile")),
+                rs.getInt("fragile") == 1,
+                rs.getInt("nuclei_opt_in") == 1,
+                rs.getInt("randomized_mac") == 1,
+                rs.getInt("local_host") == 1,
+                rs.getInt("online") == 1,
+                rs.getString("baseline_approved_at"),
+                rs.getString("first_seen_at"),
+                rs.getString("last_seen_at"),
+                rs.getString("notes")
+        );
+    }
+
+    private DeviceServiceRecord mapService(ResultSet rs, int rowNum) throws SQLException {
+        return new DeviceServiceRecord(
+                rs.getLong("id"),
+                rs.getLong("device_id"),
+                rs.getString("source"),
+                rs.getString("transport"),
+                rs.getInt("port"),
+                rs.getString("service_name"),
+                rs.getString("detail"),
+                rs.getString("bind_scope"),
+                rs.getInt("baseline_approved") == 1,
+                rs.getInt("active") == 1,
+                rs.getString("first_seen_at"),
+                rs.getString("last_seen_at")
+        );
+    }
+
+    private SecurityFinding mapFinding(ResultSet rs, int rowNum) throws SQLException {
+        long rawDeviceId = rs.getLong("device_id");
+        Long deviceId = rs.wasNull() ? null : rawDeviceId;
+        return new SecurityFinding(
+                rs.getLong("id"),
+                deviceId,
+                rs.getString("finding_key"),
+                rs.getString("category"),
+                rs.getString("rule_id"),
+                FindingSeverity.valueOf(rs.getString("severity")),
+                rs.getString("title"),
+                rs.getString("description"),
+                rs.getString("remediation"),
+                FindingStatus.valueOf(rs.getString("status")),
+                rs.getString("first_seen_at"),
+                rs.getString("last_seen_at")
+        );
+    }
+
+    private EgressSourceRecord mapEgressSource(ResultSet rs, int rowNum) throws SQLException {
+        String token = rs.getString("auth_token");
+        return new EgressSourceRecord(
+                rs.getLong("id"),
+                rs.getString("name"),
+                EgressSourceType.valueOf(rs.getString("source_type")),
+                rs.getString("endpoint_or_path"),
+                token != null && !token.isBlank(),
+                rs.getInt("enabled") == 1,
+                rs.getString("last_synced_at"),
+                rs.getString("last_status")
+        );
+    }
+
+    private DeviceEgressDomainRecord mapEgressDomain(ResultSet rs, int rowNum) throws SQLException {
+        long rawDeviceId = rs.getLong("device_id");
+        Long deviceId = rs.wasNull() ? null : rawDeviceId;
+        return new DeviceEgressDomainRecord(
+                rs.getLong("id"),
+                deviceId,
+                rs.getString("client_ip"),
+                rs.getString("domain"),
+                rs.getString("query_type"),
+                rs.getString("action_taken"),
+                rs.getString("source_type"),
+                rs.getString("risk_tag"),
+                rs.getInt("hit_count"),
+                rs.getString("first_seen_at"),
+                rs.getString("last_seen_at")
+        );
+    }
+
+    private NucleiFindingRecord mapNucleiFinding(ResultSet rs, int rowNum) throws SQLException {
+        return new NucleiFindingRecord(
+                rs.getLong("id"),
+                rs.getLong("device_id"),
+                rs.getString("template_id"),
+                rs.getString("name"),
+                FindingSeverity.valueOf(rs.getString("severity")),
+                rs.getString("matched_url"),
+                rs.getString("description"),
+                rs.getString("remediation"),
+                rs.getString("scanned_at")
+        );
+    }
+}
