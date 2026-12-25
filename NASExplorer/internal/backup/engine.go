@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,50 +20,72 @@ import (
 const maxPreviewItems = 200
 const mtimeTolerance = 2 * time.Second
 
-// PlanItem represents one new or modified file scheduled to be copied (strictly additive; never deletes).
+// PlanItem represents one file scheduled to be copied ("new" / "update") or removed ("delete" in mirror mode).
 type PlanItem struct {
 	RelPath string    `json:"relPath"`
-	Action  string    `json:"action"` // "new" or "update"
+	Action  string    `json:"action"` // "new", "update", or "delete"
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"modTime"`
 }
 
-// DrivePlanResult summarizes the additive dry-run comparison for one target NAS drive.
-type DrivePlanResult struct {
-	DriveID          string     `json:"driveId"`
-	DriveName        string     `json:"driveName"`
-	Share            string     `json:"share"`
-	DestDir          string     `json:"destDir"`
-	NewCount         int        `json:"newCount"`
-	UpdateCount      int        `json:"updateCount"`
-	UnchangedCount   int        `json:"unchangedCount"`
-	TotalFilesToCopy int        `json:"totalFilesToCopy"`
-	TotalBytesToCopy int64      `json:"totalBytesToCopy"`
-	Items            []PlanItem `json:"items"`
-	ItemsTruncated   bool       `json:"itemsTruncated"`
-	Error            string     `json:"error,omitempty"`
+// TargetDriveStatus reports whether a job's destination folder already exists on a configured NAS drive.
+type TargetDriveStatus struct {
+	DriveID   string `json:"driveId"`
+	DriveName string `json:"driveName"`
+	Share     string `json:"share"`
+	DestDir   string `json:"destDir"`
+	Online    bool   `json:"online"`
+	Exists    bool   `json:"exists"`
+	Error     string `json:"error,omitempty"`
 }
 
-// PlanResult summarizes an additive dry-run comparison across all selected target NAS drives.
+// DrivePlanResult summarizes the dry-run comparison for one target NAS drive.
+type DrivePlanResult struct {
+	DriveID            string     `json:"driveId"`
+	DriveName          string     `json:"driveName"`
+	Share              string     `json:"share"`
+	DestDir            string     `json:"destDir"`
+	DestExists         bool       `json:"destExists"`
+	NewCount           int        `json:"newCount"`
+	UpdateCount        int        `json:"updateCount"`
+	DeleteCount        int        `json:"deleteCount"`
+	DeleteDirCount     int        `json:"deleteDirCount"`
+	NewDirCount        int        `json:"newDirCount"`
+	UnchangedCount     int        `json:"unchangedCount"`
+	TotalFilesToCopy   int        `json:"totalFilesToCopy"`
+	TotalBytesToCopy   int64      `json:"totalBytesToCopy"`
+	TotalBytesToDelete int64      `json:"totalBytesToDelete"`
+	TotalActions       int        `json:"totalActions"`
+	Items              []PlanItem `json:"items"`
+	ItemsTruncated     bool       `json:"itemsTruncated"`
+	Error              string     `json:"error,omitempty"`
+}
+
+// PlanResult summarizes a dry-run comparison across all selected target NAS drives.
 type PlanResult struct {
-	JobID            string            `json:"jobId"`
-	JobName          string            `json:"jobName"`
-	Mode             string            `json:"mode"` // "additive"
-	SourceDir        string            `json:"sourceDir"`
-	DriveName        string            `json:"driveName"`
-	Share            string            `json:"share"`
-	DestDir          string            `json:"destDir"`
-	Drives           []DrivePlanResult `json:"drives"`
-	NewCount         int               `json:"newCount"`
-	UpdateCount      int               `json:"updateCount"`
-	UnchangedCount   int               `json:"unchangedCount"`
-	TotalFilesToCopy int               `json:"totalFilesToCopy"`
-	TotalBytesToCopy int64             `json:"totalBytesToCopy"`
-	TotalSourceFiles int               `json:"totalSourceFiles"`
-	TotalSourceBytes int64             `json:"totalSourceBytes"`
-	DurationMs       int64             `json:"durationMs"`
-	Items            []PlanItem        `json:"items"` // combined/first-drive sample for convenience
-	ItemsTruncated   bool              `json:"itemsTruncated"`
+	JobID              string            `json:"jobId"`
+	JobName            string            `json:"jobName"`
+	Mode               string            `json:"mode"` // "additive" or "mirror"
+	SourceDir          string            `json:"sourceDir"`
+	DriveName          string            `json:"driveName"`
+	Share              string            `json:"share"`
+	DestDir            string            `json:"destDir"`
+	Drives             []DrivePlanResult `json:"drives"`
+	NewCount           int               `json:"newCount"`
+	UpdateCount        int               `json:"updateCount"`
+	DeleteCount        int               `json:"deleteCount"`
+	DeleteDirCount     int               `json:"deleteDirCount"`
+	NewDirCount        int               `json:"newDirCount"`
+	UnchangedCount     int               `json:"unchangedCount"`
+	TotalFilesToCopy   int               `json:"totalFilesToCopy"`
+	TotalBytesToCopy   int64             `json:"totalBytesToCopy"`
+	TotalBytesToDelete int64             `json:"totalBytesToDelete"`
+	TotalActions       int               `json:"totalActions"`
+	TotalSourceFiles   int               `json:"totalSourceFiles"`
+	TotalSourceBytes   int64             `json:"totalSourceBytes"`
+	DurationMs         int64             `json:"durationMs"`
+	Items              []PlanItem        `json:"items"` // combined/first-drive sample for convenience
+	ItemsTruncated     bool              `json:"itemsTruncated"`
 }
 
 // DriveProgress tracks per-drive status within a multi-drive backup run.
@@ -70,9 +93,11 @@ type DriveProgress struct {
 	DriveID      string `json:"driveId"`
 	DriveName    string `json:"driveName"`
 	Share        string `json:"share"`
-	Phase        string `json:"phase"` // "pending", "scanning", "copying", "completed", "cancelled", "error"
+	Phase        string `json:"phase"` // "pending", "scanning", "deleting", "copying", "completed", "cancelled", "error"
 	FilesTotal   int    `json:"filesTotal"`
 	FilesDone    int    `json:"filesDone"`
+	DeleteTotal  int    `json:"deleteTotal"`
+	FilesDeleted int    `json:"filesDeleted"`
 	FilesSkipped int    `json:"filesSkipped"`
 	BytesTotal   int64  `json:"bytesTotal"`
 	BytesDone    int64  `json:"bytesDone"`
@@ -85,12 +110,15 @@ type ProgressSnapshot struct {
 	Running          bool            `json:"running"`
 	JobID            string          `json:"jobId,omitempty"`
 	JobName          string          `json:"jobName,omitempty"`
+	Mode             string          `json:"mode,omitempty"` // "additive" or "mirror"
 	DriveID          string          `json:"driveId,omitempty"`
 	DriveName        string          `json:"driveName,omitempty"`
-	Phase            string          `json:"phase"` // "idle", "scanning", "copying", "completed", "cancelled", "error"
+	Phase            string          `json:"phase"` // "idle", "scanning", "deleting", "copying", "completed", "cancelled", "error"
 	CurrentFile      string          `json:"currentFile,omitempty"`
 	FilesTotal       int             `json:"filesTotal"`
 	FilesDone        int             `json:"filesDone"`
+	DeleteTotal      int             `json:"deleteTotal"`
+	FilesDeleted     int             `json:"filesDeleted"`
 	FilesSkipped     int             `json:"filesSkipped"`
 	ErrorCount       int             `json:"errorCount"`
 	BytesTotal       int64           `json:"bytesTotal"`
@@ -103,10 +131,11 @@ type ProgressSnapshot struct {
 	RecentErrors     []string        `json:"recentErrors,omitempty"`
 }
 
-// Engine coordinates dry-run planning and live additive multi-drive backups.
+// Engine coordinates dry-run planning and live additive/mirror multi-drive backups.
 type Engine struct {
-	store  *config.Store
-	opener nas.Opener
+	store             *config.Store
+	opener            nas.Opener
+	reconnectBackoffs []time.Duration
 
 	mu       sync.Mutex
 	cancelFn context.CancelFunc
@@ -185,12 +214,74 @@ func effectiveJobShare(job config.BackupJob, drive config.DriveConfig) string {
 	return sh
 }
 
-// Preview performs a read-only additive dry-run comparison between job.SourceDir and all selected NAS drives in parallel.
+// ProbeJobTargets checks all configured NAS drives in parallel to report whether job.DestDir exists on each drive.
+func (e *Engine) ProbeJobTargets(ctx context.Context, jobID string) ([]TargetDriveStatus, error) {
+	job, ok := e.store.GetJob(jobID)
+	if !ok {
+		return nil, fmt.Errorf("backup job %q not found", jobID)
+	}
+	destRoot, err := nas.CleanRelPath(job.DestDir)
+	if err != nil {
+		return nil, err
+	}
+
+	pubDrives := e.store.ListDrivesPublic()
+	fullDrives := make([]config.DriveConfig, 0, len(pubDrives))
+	for _, pub := range pubDrives {
+		if full, ok := e.store.GetDriveFull(pub.ID); ok {
+			fullDrives = append(fullDrives, full)
+		}
+	}
+
+	results := make([]TargetDriveStatus, len(fullDrives))
+	var wg sync.WaitGroup
+	for i, drv := range fullDrives {
+		wg.Add(1)
+		go func(idx int, d config.DriveConfig) {
+			defer wg.Done()
+			sh := effectiveJobShare(job, d)
+			st := TargetDriveStatus{
+				DriveID:   d.ID,
+				DriveName: d.Name,
+				Share:     sh,
+				DestDir:   destRoot,
+			}
+			dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+
+			sess, oerr := e.opener(dctx, d)
+			if oerr != nil {
+				st.Error = oerr.Error()
+				results[idx] = st
+				return
+			}
+			defer sess.Close()
+			st.Online = true
+
+			if destRoot == "" {
+				st.Exists = true
+				results[idx] = st
+				return
+			}
+			if ent, serr := sess.Stat(dctx, sh, destRoot); serr == nil && ent != nil && ent.IsDir {
+				st.Exists = true
+			}
+			results[idx] = st
+		}(i, drv)
+	}
+	wg.Wait()
+	return results, nil
+}
+
+// Preview performs a read-only dry-run comparison (additive or mirror) between job.SourceDir and all selected NAS drives in parallel.
 func (e *Engine) Preview(ctx context.Context, jobID string) (*PlanResult, error) {
 	job, ok := e.store.GetJob(jobID)
 	if !ok {
 		return nil, fmt.Errorf("backup job %q not found", jobID)
 	}
+	mode := job.EffectiveMode()
+	isMirror := mode == config.JobModeMirror
+
 	drives, err := e.resolveJobDrives(job)
 	if err != nil {
 		return nil, err
@@ -206,9 +297,12 @@ func (e *Engine) Preview(ctx context.Context, jobID string) (*PlanResult, error)
 	if err != nil {
 		return nil, err
 	}
+	if isMirror && destRoot == "" {
+		return nil, errors.New("mirror destination path inside share cannot be empty (refusing to mirror onto share root)")
+	}
 
 	start := time.Now()
-	localFiles, totalSourceBytes, err := scanLocalTree(ctx, job.SourceDir, job.Excludes, nil)
+	localFiles, localDirs, totalSourceBytes, err := scanLocalTreeWithDirs(ctx, job.SourceDir, job.Excludes, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +321,7 @@ func (e *Engine) Preview(ctx context.Context, jobID string) (*PlanResult, error)
 				DestDir:   destRoot,
 				Items:     []PlanItem{},
 			}
-			sess, oerr := e.opener(ctx, d)
+			sess, oerr := newResilientSession(ctx, e.opener, d, e.reconnectBackoffs, nil)
 			if oerr != nil {
 				dp.Error = oerr.Error()
 				drivePlans[idx] = dp
@@ -235,15 +329,15 @@ func (e *Engine) Preview(ctx context.Context, jobID string) (*PlanResult, error)
 			}
 			defer sess.Close()
 
-			planned, _ := diffAgainstRemote(ctx, sess, sh, destRoot, localFiles)
-			dp.NewCount = planned.NewCount
-			dp.UpdateCount = planned.UpdateCount
-			dp.UnchangedCount = planned.UnchangedCount
-			dp.TotalFilesToCopy = planned.TotalFilesToCopy
-			dp.TotalBytesToCopy = planned.TotalBytesToCopy
-			dp.Items = planned.Items
-			dp.ItemsTruncated = planned.ItemsTruncated
-			drivePlans[idx] = dp
+			planned, derr := diffAgainstRemote(ctx, sess, sh, destRoot, isMirror, job.Excludes, localFiles, localDirs)
+			if derr != nil {
+				dp.Error = derr.Error()
+				drivePlans[idx] = dp
+				return
+			}
+			planned.plan.DriveID = d.ID
+			planned.plan.DriveName = d.Name
+			drivePlans[idx] = planned.plan
 		}(i, drv)
 	}
 	wg.Wait()
@@ -252,7 +346,7 @@ func (e *Engine) Preview(ctx context.Context, jobID string) (*PlanResult, error)
 	res := &PlanResult{
 		JobID:            job.ID,
 		JobName:          job.Name,
-		Mode:             "additive",
+		Mode:             mode,
 		SourceDir:        job.SourceDir,
 		DestDir:          destRoot,
 		Drives:           drivePlans,
@@ -268,16 +362,21 @@ func (e *Engine) Preview(ctx context.Context, jobID string) (*PlanResult, error)
 		}
 		res.NewCount += dp.NewCount
 		res.UpdateCount += dp.UpdateCount
+		res.DeleteCount += dp.DeleteCount
+		res.DeleteDirCount += dp.DeleteDirCount
+		res.NewDirCount += dp.NewDirCount
 		res.UnchangedCount += dp.UnchangedCount
 		res.TotalFilesToCopy += dp.TotalFilesToCopy
 		res.TotalBytesToCopy += dp.TotalBytesToCopy
+		res.TotalBytesToDelete += dp.TotalBytesToDelete
+		res.TotalActions += dp.TotalActions
 		if len(res.Items) == 0 && len(dp.Items) > 0 {
 			res.Items = dp.Items
 			res.ItemsTruncated = dp.ItemsTruncated
 		}
 	}
 	if allErrored && len(drivePlans) > 0 {
-		return nil, fmt.Errorf("could not connect to target drive(s): %s", drivePlans[0].Error)
+		return nil, fmt.Errorf("could not preview target drive(s): %s", drivePlans[0].Error)
 	}
 	res.DriveName = strings.Join(driveNames, ", ")
 	if len(drivePlans) == 1 {
@@ -287,12 +386,13 @@ func (e *Engine) Preview(ctx context.Context, jobID string) (*PlanResult, error)
 	return res, nil
 }
 
-// StartJob launches an asynchronous additive backup run across all selected drives for jobID.
+// StartJob launches an asynchronous backup run (additive or mirror) across all selected drives for jobID.
 func (e *Engine) StartJob(jobID string) error {
 	job, ok := e.store.GetJob(jobID)
 	if !ok {
 		return fmt.Errorf("backup job %q not found", jobID)
 	}
+	mode := job.EffectiveMode()
 	drives, err := e.resolveJobDrives(job)
 	if err != nil {
 		return err
@@ -303,6 +403,13 @@ func (e *Engine) StartJob(jobID string) error {
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("local source %q is not a directory", job.SourceDir)
+	}
+	destRoot, err := nas.CleanRelPath(job.DestDir)
+	if err != nil {
+		return err
+	}
+	if mode == config.JobModeMirror && destRoot == "" {
+		return errors.New("mirror destination path inside share cannot be empty (refusing to mirror onto share root)")
 	}
 
 	e.mu.Lock()
@@ -330,6 +437,7 @@ func (e *Engine) StartJob(jobID string) error {
 		Running:   true,
 		JobID:     job.ID,
 		JobName:   job.Name,
+		Mode:      mode,
 		DriveID:   drives[0].ID,
 		DriveName: strings.Join(drvNames, ", "),
 		Phase:     "scanning",
@@ -343,17 +451,32 @@ func (e *Engine) StartJob(jobID string) error {
 	return nil
 }
 
+type diffWorkResult struct {
+	plan        DrivePlanResult
+	toCopy      []PlanItem
+	toDelete    []PlanItem
+	staleDirs   []string
+	missingDirs []string
+}
+
 type perDriveWork struct {
-	drive config.DriveConfig
-	share string
-	items []PlanItem
-	bytes int64
-	skip  int
-	err   error
+	drive        config.DriveConfig
+	share        string
+	destExists   bool
+	items        []PlanItem
+	toDelete     []PlanItem
+	staleDirs    []string
+	missingDirs  []string
+	bytes        int64
+	skip         int
+	totalActions int
+	err          error
 }
 
 func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []config.DriveConfig) {
 	started := time.Now()
+	mode := job.EffectiveMode()
+	isMirror := mode == config.JobModeMirror
 	var finalStatus = "success"
 	var finalMsg string
 
@@ -362,7 +485,7 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 		drvNames[i] = d.Name
 	}
 
-	finish := func(filesCopied, filesSkipped int, bytesCopied int64, errCount int) {
+	finish := func(filesCopied, filesDeleted, filesSkipped int, bytesCopied int64, errCount int) {
 		finished := time.Now()
 		e.mu.Lock()
 		e.progress.Running = false
@@ -388,12 +511,14 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			ID:           fmt.Sprintf("run-%d", finished.UnixMilli()),
 			JobID:        job.ID,
 			JobName:      job.Name,
+			Mode:         mode,
 			DriveID:      strings.Join(job.TargetDriveIDs(), ","),
 			DriveName:    strings.Join(drvNames, ", "),
 			StartedAt:    started,
 			FinishedAt:   finished,
 			Status:       finalStatus,
 			FilesCopied:  filesCopied,
+			FilesDeleted: filesDeleted,
 			FilesSkipped: filesSkipped,
 			BytesCopied:  bytesCopied,
 			ErrorCount:   errCount,
@@ -406,12 +531,19 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 		finalStatus = "error"
 		finalMsg = err.Error()
 		e.appendErr(finalMsg)
-		finish(0, 0, 0, 1)
+		finish(0, 0, 0, 0, 1)
+		return
+	}
+	if isMirror && destRoot == "" {
+		finalStatus = "error"
+		finalMsg = "mirror destination path inside share cannot be empty"
+		e.appendErr(finalMsg)
+		finish(0, 0, 0, 0, 1)
 		return
 	}
 
 	// 1. Scan local source directory once (strictly read-only), reporting live scan counts.
-	localFiles, _, err := scanLocalTree(ctx, job.SourceDir, job.Excludes, func(count int, bytes int64) {
+	localFiles, localDirs, _, err := scanLocalTreeWithDirs(ctx, job.SourceDir, job.Excludes, func(count int, bytes int64) {
 		e.mu.Lock()
 		e.progress.Message = fmt.Sprintf("Scanning local source... %d files found (%s)", count, humanBytes(bytes))
 		e.mu.Unlock()
@@ -425,7 +557,7 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			finalMsg = fmt.Sprintf("Local scan failed: %v", err)
 			e.appendErr(finalMsg)
 		}
-		finish(0, 0, 0, 1)
+		finish(0, 0, 0, 0, 1)
 		return
 	}
 
@@ -443,17 +575,29 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			defer wg.Done()
 			sh := effectiveJobShare(job, d)
 			w := perDriveWork{drive: d, share: sh}
-			sess, oerr := e.opener(ctx, d)
+			sess, oerr := newResilientSession(ctx, e.opener, d, e.reconnectBackoffs, func(msg string) {
+				e.updateDrivePhase(idx, "scanning", msg)
+			})
 			if oerr != nil {
 				w.err = oerr
 				works[idx] = w
 				return
 			}
 			defer sess.Close()
-			dp, items := diffAgainstRemote(ctx, sess, sh, destRoot, localFiles)
-			w.items = items
-			w.bytes = dp.TotalBytesToCopy
-			w.skip = dp.UnchangedCount
+			planned, derr := diffAgainstRemote(ctx, sess, sh, destRoot, isMirror, job.Excludes, localFiles, localDirs)
+			if derr != nil {
+				w.err = derr
+				works[idx] = w
+				return
+			}
+			w.destExists = planned.plan.DestExists
+			w.items = planned.toCopy
+			w.toDelete = planned.toDelete
+			w.staleDirs = planned.staleDirs
+			w.missingDirs = planned.missingDirs
+			w.bytes = planned.plan.TotalBytesToCopy
+			w.skip = planned.plan.UnchangedCount
+			w.totalActions = planned.plan.TotalActions
 			works[idx] = w
 		}(i, drv)
 	}
@@ -462,11 +606,13 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 	if errors.Is(ctx.Err(), context.Canceled) {
 		finalStatus = "cancelled"
 		finalMsg = "Backup cancelled during remote drive scan"
-		finish(0, 0, 0, 0)
+		finish(0, 0, 0, 0, 0)
 		return
 	}
 
 	var totalFilesAll int
+	var totalDeletesAll int
+	var totalActionsAll int
 	var totalBytesAll int64
 	var totalSkippedAll int
 	var errCount int
@@ -474,7 +620,7 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 	for i, w := range works {
 		if w.err != nil {
 			errCount++
-			msg := fmt.Sprintf("%s: connection failed (%v)", w.drive.Name, w.err)
+			msg := fmt.Sprintf("%s: %v", w.drive.Name, w.err)
 			e.appendErr(msg)
 			e.mu.Lock()
 			e.progress.Drives[i].Phase = "error"
@@ -484,38 +630,55 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			continue
 		}
 		totalFilesAll += len(w.items)
+		totalDeletesAll += len(w.toDelete)
+		totalActionsAll += w.totalActions
 		totalBytesAll += w.bytes
 		totalSkippedAll += w.skip
 		e.mu.Lock()
 		e.progress.Drives[i].FilesTotal = len(w.items)
+		e.progress.Drives[i].DeleteTotal = len(w.toDelete)
 		e.progress.Drives[i].FilesSkipped = w.skip
 		e.progress.Drives[i].BytesTotal = w.bytes
-		if len(w.items) == 0 {
+		if w.totalActions == 0 {
 			e.progress.Drives[i].Phase = "completed"
 			e.progress.Drives[i].Message = fmt.Sprintf("Up to date (%d unchanged)", w.skip)
 		} else {
 			e.progress.Drives[i].Phase = "pending"
-			e.progress.Drives[i].Message = fmt.Sprintf("%d files queued (%s)", len(w.items), humanBytes(w.bytes))
+			if isMirror && len(w.toDelete) > 0 {
+				e.progress.Drives[i].Message = fmt.Sprintf("%d to copy (%s), %d to delete", len(w.items), humanBytes(w.bytes), len(w.toDelete))
+			} else {
+				e.progress.Drives[i].Message = fmt.Sprintf("%d files queued (%s)", len(w.items), humanBytes(w.bytes))
+			}
 		}
 		e.mu.Unlock()
 	}
 
 	e.mu.Lock()
 	e.progress.FilesTotal = totalFilesAll
+	e.progress.DeleteTotal = totalDeletesAll
 	e.progress.FilesSkipped = totalSkippedAll
 	e.progress.BytesTotal = totalBytesAll
-	e.progress.Phase = "copying"
+	if isMirror && totalDeletesAll > 0 {
+		e.progress.Phase = "deleting"
+	} else {
+		e.progress.Phase = "copying"
+	}
 	e.mu.Unlock()
 
-	if totalFilesAll == 0 && errCount == 0 {
+	if totalActionsAll == 0 && errCount == 0 {
 		finalStatus = "success"
-		finalMsg = fmt.Sprintf("All %d drive(s) already up to date (%d files checked per drive)", len(drives), len(localFiles))
-		finish(0, totalSkippedAll, 0, 0)
+		if isMirror {
+			finalMsg = fmt.Sprintf("All %d drive(s) already mirrored & in sync (%d files checked per drive)", len(drives), len(localFiles))
+		} else {
+			finalMsg = fmt.Sprintf("All %d drive(s) already up to date (%d files checked per drive)", len(drives), len(localFiles))
+		}
+		finish(0, 0, totalSkippedAll, 0, 0)
 		return
 	}
 
-	// 3. Stream additive updates drive-by-drive (keeps LAN & source reads smooth, and OS page cache accelerates drives 2..N).
+	// 3. Execute drive-by-drive (in Mirror mode: deletes obsolete files/dirs first, then creates/updates files & dirs).
 	var filesCopiedOverall int
+	var filesDeletedOverall int
 	var bytesCopiedOverall int64
 	var perDriveSummary []string
 
@@ -524,7 +687,7 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: offline/error", w.drive.Name))
 			continue
 		}
-		if len(w.items) == 0 {
+		if w.totalActions == 0 {
 			perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: up to date", w.drive.Name))
 			continue
 		}
@@ -532,18 +695,23 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			e.updateDrivePhase(i, "cancelled", "Cancelled")
 			finalStatus = "cancelled"
 			finalMsg = fmt.Sprintf("Cancelled after copying %d of %d files", filesCopiedOverall, totalFilesAll)
-			finish(filesCopiedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
+			finish(filesCopiedOverall, filesDeletedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
 			return
 		}
 
 		e.mu.Lock()
 		e.progress.DriveID = w.drive.ID
 		e.progress.DriveName = fmt.Sprintf("%s (%d/%d)", w.drive.Name, i+1, len(drives))
-		e.progress.Drives[i].Phase = "copying"
-		e.progress.Message = fmt.Sprintf("Copying %d files to %s...", len(w.items), w.drive.Name)
 		e.mu.Unlock()
 
-		sess, oerr := e.opener(ctx, w.drive)
+		sess, oerr := newResilientSession(ctx, e.opener, w.drive, e.reconnectBackoffs, func(msg string) {
+			e.mu.Lock()
+			e.progress.Message = msg
+			if i >= 0 && i < len(e.progress.Drives) {
+				e.progress.Drives[i].Message = msg
+			}
+			e.mu.Unlock()
+		})
 		if oerr != nil {
 			errCount++
 			e.appendErr(fmt.Sprintf("%s: %v", w.drive.Name, oerr))
@@ -552,6 +720,111 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			continue
 		}
 
+		var driveFilesCopied int
+		var driveFilesDeleted int
+		var driveBytesCopied int64
+		var driveErrs int
+		var driveDisconnected bool
+
+		// Step 3a (Mirror mode): Remove obsolete remote files and stale directories BEFORE copying new/updated files.
+		if isMirror && w.destExists && (len(w.toDelete) > 0 || len(w.staleDirs) > 0) {
+			e.mu.Lock()
+			e.progress.Phase = "deleting"
+			e.progress.Drives[i].Phase = "deleting"
+			e.progress.Message = fmt.Sprintf("Removing %d obsolete item(s) from %s...", len(w.toDelete)+len(w.staleDirs), w.drive.Name)
+			e.mu.Unlock()
+
+			failedDirPrefixes := make(map[string]bool)
+			for idx, delItem := range w.toDelete {
+				if err := ctx.Err(); err != nil {
+					_ = sess.Close()
+					e.updateDrivePhase(i, "cancelled", "Cancelled")
+					finalStatus = "cancelled"
+					finalMsg = fmt.Sprintf("Cancelled after deleting %d of %d obsolete files", filesDeletedOverall, totalDeletesAll)
+					finish(filesCopiedOverall, filesDeletedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
+					return
+				}
+
+				e.mu.Lock()
+				e.progress.CurrentFile = fmt.Sprintf("[%s] Deleting %s", w.drive.Name, delItem.RelPath)
+				e.mu.Unlock()
+
+				remoteRel := delItem.RelPath
+				if destRoot != "" {
+					remoteRel = destRoot + "/" + delItem.RelPath
+				}
+				if rerr := sess.Remove(ctx, w.share, remoteRel, false); rerr != nil {
+					if errors.Is(ctx.Err(), context.Canceled) || errors.Is(rerr, context.Canceled) {
+						_ = sess.Close()
+						e.updateDrivePhase(i, "cancelled", "Cancelled")
+						finalStatus = "cancelled"
+						finalMsg = fmt.Sprintf("Cancelled after deleting %d of %d obsolete files", filesDeletedOverall, totalDeletesAll)
+						finish(filesCopiedOverall, filesDeletedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
+						return
+					}
+					errCount++
+					driveErrs++
+					if errors.Is(rerr, errDriveLost) {
+						remaining := len(w.toDelete) - idx
+						e.appendErr(fmt.Sprintf("[%s] drive unreachable (%v); stopped deleting with %d obsolete file(s) remaining — re-run to resume", w.drive.Name, rerr, remaining))
+						driveDisconnected = true
+						break
+					}
+					markAncestorDirs(failedDirPrefixes, path.Dir(delItem.RelPath))
+					e.appendErr(fmt.Sprintf("[%s] delete %s: %v", w.drive.Name, delItem.RelPath, rerr))
+					continue
+				}
+
+				filesDeletedOverall++
+				driveFilesDeleted++
+				e.mu.Lock()
+				e.progress.FilesDeleted = filesDeletedOverall
+				e.progress.Drives[i].FilesDeleted = driveFilesDeleted
+				e.mu.Unlock()
+			}
+
+			// Remove obsolete directories deepest-first (using recursive=true to clear any NAS firmware metadata like .AppleDouble).
+			if !driveDisconnected {
+				for _, staleDir := range w.staleDirs {
+					if err := ctx.Err(); err != nil {
+						_ = sess.Close()
+						e.updateDrivePhase(i, "cancelled", "Cancelled")
+						finalStatus = "cancelled"
+						finalMsg = "Cancelled during remote folder cleanup"
+						finish(filesCopiedOverall, filesDeletedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
+						return
+					}
+					if failedDirPrefixes[staleDir] {
+						continue
+					}
+					remoteDir := staleDir
+					if destRoot != "" {
+						remoteDir = destRoot + "/" + staleDir
+					}
+					if rerr := sess.Remove(ctx, w.share, remoteDir, true); rerr != nil {
+						errCount++
+						driveErrs++
+						e.appendErr(fmt.Sprintf("[%s] rmdir %s: %v", w.drive.Name, staleDir, rerr))
+						if errors.Is(rerr, errDriveLost) {
+							driveDisconnected = true
+							break
+						}
+					}
+				}
+			}
+		}
+
+		if driveDisconnected {
+			_ = sess.Close()
+			e.mu.Lock()
+			e.progress.Drives[i].ErrorCount = driveErrs
+			e.mu.Unlock()
+			e.updateDrivePhase(i, "error", "Connection lost — re-run to resume")
+			perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: disconnected (+%d / -%d)", w.drive.Name, driveFilesCopied, driveFilesDeleted))
+			continue
+		}
+
+		// Step 3b: Ensure destination root directory exists (creates Public/MyBook/Data/DropboxMirror on first mirror run).
 		if destRoot != "" {
 			if mkErr := sess.MkdirAll(ctx, w.share, destRoot); mkErr != nil {
 				_ = sess.Close()
@@ -563,18 +836,21 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			}
 		}
 
-		createdDirs := map[string]bool{destRoot: true}
-		var driveFilesCopied int
-		var driveBytesCopied int64
-		var driveErrs int
+		// Step 3c: Stream new & updated files from read-only local source.
+		e.mu.Lock()
+		e.progress.Phase = "copying"
+		e.progress.Drives[i].Phase = "copying"
+		e.progress.Message = fmt.Sprintf("Copying %d files to %s...", len(w.items), w.drive.Name)
+		e.mu.Unlock()
 
-		for _, item := range w.items {
+		createdDirs := map[string]bool{destRoot: true}
+		for idx, item := range w.items {
 			if err := ctx.Err(); err != nil {
 				_ = sess.Close()
 				e.updateDrivePhase(i, "cancelled", "Cancelled")
 				finalStatus = "cancelled"
 				finalMsg = fmt.Sprintf("Cancelled after copying %d of %d files", filesCopiedOverall, totalFilesAll)
-				finish(filesCopiedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
+				finish(filesCopiedOverall, filesDeletedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
 				return
 			}
 
@@ -590,7 +866,14 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			remoteDir := path.Dir(remoteRel)
 			if remoteDir != "." && remoteDir != "" && !createdDirs[remoteDir] {
 				if mkErr := sess.MkdirAll(ctx, w.share, remoteDir); mkErr == nil {
-					createdDirs[remoteDir] = true
+					markAncestorDirs(createdDirs, remoteDir)
+				} else if errors.Is(mkErr, errDriveLost) {
+					remaining := len(w.items) - idx
+					errCount++
+					driveErrs++
+					e.appendErr(fmt.Sprintf("[%s] drive unreachable (%v); stopped with %d file(s) remaining — re-run to resume", w.drive.Name, mkErr, remaining))
+					driveDisconnected = true
+					break
 				}
 			}
 
@@ -618,11 +901,17 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 					e.updateDrivePhase(i, "cancelled", "Cancelled")
 					finalStatus = "cancelled"
 					finalMsg = fmt.Sprintf("Cancelled after copying %d of %d files", filesCopiedOverall, totalFilesAll)
-					finish(filesCopiedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
+					finish(filesCopiedOverall, filesDeletedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
 					return
 				}
 				errCount++
 				driveErrs++
+				if errors.Is(werr, errDriveLost) {
+					remaining := len(w.items) - idx
+					e.appendErr(fmt.Sprintf("[%s] drive unreachable (%v); stopped after %d copied with %d file(s) remaining — re-run to resume", w.drive.Name, werr, driveFilesCopied, remaining))
+					driveDisconnected = true
+					break
+				}
 				e.appendErr(fmt.Sprintf("[%s] %s: %v", w.drive.Name, item.RelPath, werr))
 				continue
 			}
@@ -641,14 +930,45 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 			e.mu.Unlock()
 		}
 
+		// Step 3d (Mirror mode): Ensure any empty local directories also exist on the target mirror.
+		if isMirror && !driveDisconnected && len(w.missingDirs) > 0 {
+			for _, relDir := range w.missingDirs {
+				if err := ctx.Err(); err != nil {
+					break
+				}
+				remoteDir := relDir
+				if destRoot != "" {
+					remoteDir = destRoot + "/" + relDir
+				}
+				if !createdDirs[remoteDir] {
+					if mkErr := sess.MkdirAll(ctx, w.share, remoteDir); mkErr == nil {
+						markAncestorDirs(createdDirs, remoteDir)
+					}
+				}
+			}
+		}
+
 		_ = sess.Close()
 
 		if driveErrs > 0 {
-			e.updateDrivePhase(i, "error", fmt.Sprintf("Copied %d files (%d errors)", driveFilesCopied, driveErrs))
-			perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: %d copied (%d err)", w.drive.Name, driveFilesCopied, driveErrs))
+			e.mu.Lock()
+			e.progress.Drives[i].ErrorCount = driveErrs
+			e.mu.Unlock()
+			if isMirror {
+				e.updateDrivePhase(i, "error", fmt.Sprintf("Copied %d, deleted %d (%d errors)", driveFilesCopied, driveFilesDeleted, driveErrs))
+				perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: +%d / -%d (%d err)", w.drive.Name, driveFilesCopied, driveFilesDeleted, driveErrs))
+			} else {
+				e.updateDrivePhase(i, "error", fmt.Sprintf("Copied %d files (%d errors)", driveFilesCopied, driveErrs))
+				perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: %d copied (%d err)", w.drive.Name, driveFilesCopied, driveErrs))
+			}
 		} else {
-			e.updateDrivePhase(i, "completed", fmt.Sprintf("Copied %d files (%s)", driveFilesCopied, humanBytes(driveBytesCopied)))
-			perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: %d copied", w.drive.Name, driveFilesCopied))
+			if isMirror {
+				e.updateDrivePhase(i, "completed", fmt.Sprintf("Copied %d (%s), deleted %d", driveFilesCopied, humanBytes(driveBytesCopied), driveFilesDeleted))
+				perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: +%d / -%d", w.drive.Name, driveFilesCopied, driveFilesDeleted))
+			} else {
+				e.updateDrivePhase(i, "completed", fmt.Sprintf("Copied %d files (%s)", driveFilesCopied, humanBytes(driveBytesCopied)))
+				perDriveSummary = append(perDriveSummary, fmt.Sprintf("%s: %d copied", w.drive.Name, driveFilesCopied))
+			}
 		}
 	}
 
@@ -657,8 +977,24 @@ func (e *Engine) runJob(ctx context.Context, job config.BackupJob, drives []conf
 	} else {
 		finalStatus = "success"
 	}
-	finalMsg = fmt.Sprintf("Total %d copied (%s) — %s", filesCopiedOverall, humanBytes(bytesCopiedOverall), strings.Join(perDriveSummary, " · "))
-	finish(filesCopiedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
+	if isMirror {
+		finalMsg = fmt.Sprintf("Total %d copied (%s), %d deleted — %s", filesCopiedOverall, humanBytes(bytesCopiedOverall), filesDeletedOverall, strings.Join(perDriveSummary, " · "))
+	} else {
+		finalMsg = fmt.Sprintf("Total %d copied (%s) — %s", filesCopiedOverall, humanBytes(bytesCopiedOverall), strings.Join(perDriveSummary, " · "))
+	}
+	finish(filesCopiedOverall, filesDeletedOverall, totalSkippedAll, bytesCopiedOverall, errCount)
+}
+
+func markAncestorDirs(m map[string]bool, relDir string) {
+	cur := strings.Trim(relDir, "/")
+	for cur != "" && cur != "." {
+		m[cur] = true
+		parent := path.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
 }
 
 func (e *Engine) updateDrivePhase(idx int, phase, msg string) {
@@ -693,8 +1029,9 @@ type remoteMeta struct {
 	modTime time.Time
 }
 
-func scanLocalTree(ctx context.Context, sourceDir string, excludes []string, onScanProgress func(count int, bytes int64)) ([]localFileEntry, int64, error) {
+func scanLocalTreeWithDirs(ctx context.Context, sourceDir string, excludes []string, onScanProgress func(count int, bytes int64)) ([]localFileEntry, map[string]bool, int64, error) {
 	var files []localFileEntry
+	dirs := make(map[string]bool)
 	var totalBytes int64
 
 	err := filepath.WalkDir(sourceDir, func(fullPath string, d fs.DirEntry, walkErr error) error {
@@ -713,7 +1050,7 @@ func scanLocalTree(ctx context.Context, sourceDir string, excludes []string, onS
 		}
 		relSlash := filepath.ToSlash(relOS)
 
-		if shouldExclude(relSlash, d.Name(), excludes) {
+		if isNASFirmwareEntry(d.Name()) || shouldExclude(relSlash, d.Name(), excludes) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -722,7 +1059,11 @@ func scanLocalTree(ctx context.Context, sourceDir string, excludes []string, onS
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if d.IsDir() || !d.Type().IsRegular() {
+		if d.IsDir() {
+			dirs[relSlash] = true
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		fi, ierr := d.Info()
@@ -740,32 +1081,71 @@ func scanLocalTree(ctx context.Context, sourceDir string, excludes []string, onS
 		}
 		return nil
 	})
-	return files, totalBytes, err
+	return files, dirs, totalBytes, err
 }
 
-func diffAgainstRemote(ctx context.Context, sess nas.Session, share, destRoot string, localFiles []localFileEntry) (DrivePlanResult, []PlanItem) {
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func diffAgainstRemote(
+	ctx context.Context,
+	sess nas.Session,
+	share, destRoot string,
+	isMirror bool,
+	excludes []string,
+	localFiles []localFileEntry,
+	localDirs map[string]bool,
+) (diffWorkResult, error) {
 	remoteFiles := make(map[string]remoteMeta)
-	_ = indexRemoteTree(ctx, sess, share, destRoot, "", remoteFiles)
+	remoteDirs := make(map[string]bool)
+	destExists, err := indexRemoteTreeFull(ctx, sess, share, destRoot, isMirror, excludes, remoteFiles, remoteDirs)
+	if err != nil {
+		return diffWorkResult{}, err
+	}
+
+	// Safety guard: never wipe an existing populated remote mirror if the local source scanned as 0 files.
+	if isMirror && len(localFiles) == 0 && (len(remoteFiles) > 0 || len(remoteDirs) > 0) {
+		return diffWorkResult{}, fmt.Errorf("safety stop: local source folder contains 0 files while remote mirror has %d file(s); aborting to prevent accidental wipe", len(remoteFiles))
+	}
 
 	res := DrivePlanResult{
-		Share:   share,
-		DestDir: destRoot,
-		Items:   []PlanItem{},
+		Share:      share,
+		DestDir:    destRoot,
+		DestExists: destExists,
+		Items:      []PlanItem{},
 	}
-	var allToCopy []PlanItem
+
+	var toCopy []PlanItem
+	localSet := make(map[string]bool, len(localFiles))
+	coveredDirs := make(map[string]bool)
 
 	for _, lf := range localFiles {
+		localSet[lf.relSlash] = true
 		rem, exists := remoteFiles[lf.relSlash]
 		var action string
 		if !exists {
 			action = "new"
 			res.NewCount++
-		} else if lf.size != rem.size || (!rem.modTime.IsZero() && lf.modTime.Sub(rem.modTime) > mtimeTolerance) {
-			action = "update"
-			res.UpdateCount++
 		} else {
-			res.UnchangedCount++
-			continue
+			var modChanged bool
+			if !rem.modTime.IsZero() {
+				if isMirror {
+					modChanged = absDuration(lf.modTime.Sub(rem.modTime)) > mtimeTolerance
+				} else {
+					modChanged = lf.modTime.Sub(rem.modTime) > mtimeTolerance
+				}
+			}
+			if lf.size != rem.size || modChanged {
+				action = "update"
+				res.UpdateCount++
+			} else {
+				res.UnchangedCount++
+				continue
+			}
 		}
 
 		item := PlanItem{
@@ -774,19 +1154,136 @@ func diffAgainstRemote(ctx context.Context, sess nas.Session, share, destRoot st
 			Size:    lf.size,
 			ModTime: lf.modTime,
 		}
-		allToCopy = append(allToCopy, item)
+		toCopy = append(toCopy, item)
 		res.TotalBytesToCopy += lf.size
+		if d := path.Dir(lf.relSlash); d != "." && d != "" {
+			markAncestorDirs(coveredDirs, d)
+		}
+	}
+
+	var toDelete []PlanItem
+	var staleDirs []string
+	var missingDirs []string
+
+	if isMirror {
+		var delPaths []string
+		for remRel := range remoteFiles {
+			if !localSet[remRel] {
+				delPaths = append(delPaths, remRel)
+			}
+		}
+		sort.Strings(delPaths)
+		for _, remRel := range delPaths {
+			rem := remoteFiles[remRel]
+			toDelete = append(toDelete, PlanItem{
+				RelPath: remRel,
+				Action:  "delete",
+				Size:    rem.size,
+				ModTime: rem.modTime,
+			})
+			res.DeleteCount++
+			res.TotalBytesToDelete += rem.size
+		}
+
+		for remDir := range remoteDirs {
+			if !localDirs[remDir] {
+				staleDirs = append(staleDirs, remDir)
+			}
+		}
+		// Sort stale directories deepest-first so nested children are removed before parents.
+		sort.Slice(staleDirs, func(i, j int) bool {
+			di := strings.Count(staleDirs[i], "/")
+			dj := strings.Count(staleDirs[j], "/")
+			if di != dj {
+				return di > dj
+			}
+			return staleDirs[i] > staleDirs[j]
+		})
+		res.DeleteDirCount = len(staleDirs)
+
+		for locDir := range localDirs {
+			if !remoteDirs[locDir] {
+				missingDirs = append(missingDirs, locDir)
+				if !coveredDirs[locDir] {
+					res.NewDirCount++
+				}
+			}
+		}
+		sort.Strings(missingDirs)
+	}
+
+	// Put delete items first in the preview sample so planned deletions are never hidden by truncation.
+	for _, it := range toDelete {
 		if len(res.Items) < maxPreviewItems {
-			res.Items = append(res.Items, item)
+			res.Items = append(res.Items, it)
 		} else {
 			res.ItemsTruncated = true
 		}
 	}
-	res.TotalFilesToCopy = len(allToCopy)
-	return res, allToCopy
+	for _, it := range toCopy {
+		if len(res.Items) < maxPreviewItems {
+			res.Items = append(res.Items, it)
+		} else {
+			res.ItemsTruncated = true
+		}
+	}
+
+	res.TotalFilesToCopy = len(toCopy)
+	res.TotalActions = res.TotalFilesToCopy + res.DeleteCount + res.DeleteDirCount + res.NewDirCount
+	if isMirror && !destExists && res.TotalActions == 0 {
+		// Even if local source is empty, creating the mirror folder itself is 1 action.
+		res.TotalActions = 1
+	}
+
+	return diffWorkResult{
+		plan:        res,
+		toCopy:      toCopy,
+		toDelete:    toDelete,
+		staleDirs:   staleDirs,
+		missingDirs: missingDirs,
+	}, nil
 }
 
-func indexRemoteTree(ctx context.Context, sess nas.Session, share, destRoot, subRel string, out map[string]remoteMeta) error {
+func indexRemoteTreeFull(
+	ctx context.Context,
+	sess nas.Session,
+	share, destRoot string,
+	isMirror bool,
+	excludes []string,
+	outFiles map[string]remoteMeta,
+	outDirs map[string]bool,
+) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if destRoot != "" {
+		ent, err := sess.Stat(ctx, share, destRoot)
+		if err != nil {
+			// Verify the share root itself is reachable so share/auth errors aren't mistaken for a missing folder.
+			if _, rootErr := sess.ListDir(ctx, share, ""); rootErr != nil {
+				return false, rootErr
+			}
+			return false, nil
+		}
+		if !ent.IsDir {
+			return false, fmt.Errorf("remote destination %q exists as a file, not a directory", destRoot)
+		}
+	}
+	if err := walkRemoteTree(ctx, sess, share, destRoot, "", isMirror, excludes, outFiles, outDirs); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func walkRemoteTree(
+	ctx context.Context,
+	sess nas.Session,
+	share, destRoot, subRel string,
+	isMirror bool,
+	excludes []string,
+	outFiles map[string]remoteMeta,
+	outDirs map[string]bool,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -800,25 +1297,45 @@ func indexRemoteTree(ctx context.Context, sess nas.Session, share, destRoot, sub
 	}
 	entries, err := sess.ListDir(ctx, share, queryPath)
 	if err != nil {
+		if isMirror {
+			return err
+		}
 		return nil
 	}
 	for _, ent := range entries {
+		if isNASFirmwareEntry(ent.Name) {
+			continue
+		}
 		childRel := ent.Name
 		if subRel != "" {
 			childRel = subRel + "/" + ent.Name
 		}
+		if isMirror && shouldExclude(childRel, ent.Name, excludes) {
+			continue
+		}
 		if ent.IsDir {
-			if err := indexRemoteTree(ctx, sess, share, destRoot, childRel, out); err != nil {
+			outDirs[childRel] = true
+			if err := walkRemoteTree(ctx, sess, share, destRoot, childRel, isMirror, excludes, outFiles, outDirs); err != nil {
 				return err
 			}
 		} else {
-			out[childRel] = remoteMeta{
+			outFiles[childRel] = remoteMeta{
 				size:    ent.Size,
 				modTime: ent.ModTime,
 			}
 		}
 	}
 	return nil
+}
+
+// isNASFirmwareEntry returns true for hidden crawler/metadata directories created by WD My Cloud or Seagate Central firmware.
+func isNASFirmwareEntry(name string) bool {
+	switch name {
+	case ".wdmc", ".AppleDouble", ".AppleDesktop", "Temporary Items":
+		return true
+	default:
+		return false
+	}
 }
 
 func shouldExclude(relSlash, baseName string, patterns []string) bool {

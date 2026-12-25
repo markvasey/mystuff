@@ -3,6 +3,8 @@ package nas
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -194,6 +196,24 @@ func TestLocalDirSessionRejectsShareAndPathTraversal(t *testing.T) {
 	}
 	if err := sess.Rename(ctx, "../outside", "a.txt", "b.txt"); err == nil {
 		t.Fatal("expected Rename to reject share traversal")
+	}
+}
+
+func TestIsTransportErrorClassification(t *testing.T) {
+	resetErr := errors.New("mkdir MyBook: connection error: read tcp 192.168.1.78:57862->192.168.1.220:445: read: connection reset by peer")
+	if !IsTransportError(resetErr) {
+		t.Fatalf("expected SMB connection reset to be classified as transport error")
+	}
+	if !IsTransportError(io.ErrUnexpectedEOF) {
+		t.Fatalf("expected ErrUnexpectedEOF to be classified as transport error")
+	}
+	// Missing file whose name happens to contain "connection reset" must NOT trigger a transport reconnect
+	missingErr := fmt.Errorf("stat connection reset notes.txt: %w", os.ErrNotExist)
+	if IsTransportError(missingErr) {
+		t.Fatalf("expected os.ErrNotExist never to be classified as transport error")
+	}
+	if IsTransportError(context.Canceled) {
+		t.Fatalf("expected context.Canceled never to be classified as transport error")
 	}
 }
 

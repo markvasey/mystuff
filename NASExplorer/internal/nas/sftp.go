@@ -19,9 +19,10 @@ import (
 )
 
 type sftpSession struct {
-	cfg     config.DriveConfig
-	sshConn *ssh.Client
-	client  *sftp.Client
+	cfg       config.DriveConfig
+	sshConn   *ssh.Client
+	client    *sftp.Client
+	knownDirs map[string]bool
 }
 
 func dialSFTP(ctx context.Context, cfg config.DriveConfig) (Session, error) {
@@ -64,7 +65,10 @@ func dialSFTP(ctx context.Context, cfg config.DriveConfig) (Session, error) {
 		Timeout:         6 * time.Second,
 	}
 
-	var d net.Dialer
+	d := net.Dialer{
+		Timeout:   12 * time.Second,
+		KeepAlive: 20 * time.Second,
+	}
 	rawConn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("SFTP TCP connect to %s failed: %w", addr, err)
@@ -99,9 +103,10 @@ func dialSFTP(ctx context.Context, cfg config.DriveConfig) (Session, error) {
 	}
 
 	return &sftpSession{
-		cfg:     cfg,
-		sshConn: sshClient,
-		client:  sftpClient,
+		cfg:       cfg,
+		sshConn:   sshClient,
+		client:    sftpClient,
+		knownDirs: make(map[string]bool),
 	}, nil
 }
 
@@ -342,6 +347,21 @@ func (s *sftpSession) Stat(_ context.Context, share, relPath string) (*Entry, er
 	}, nil
 }
 
+func (s *sftpSession) cacheKnownDir(fullDir string) {
+	if s.knownDirs == nil {
+		s.knownDirs = make(map[string]bool)
+	}
+	cur := path.Clean(fullDir)
+	for cur != "" && cur != "/" && cur != "." {
+		s.knownDirs[cur] = true
+		parent := path.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+}
+
 func (s *sftpSession) MkdirAll(_ context.Context, share, relPath string) error {
 	full, cleanRel, err := toSFTPPath(s.resolveShare(share), relPath)
 	if err != nil {
@@ -350,7 +370,14 @@ func (s *sftpSession) MkdirAll(_ context.Context, share, relPath string) error {
 	if cleanRel == "" && full == "/" {
 		return nil
 	}
-	return s.client.MkdirAll(full)
+	if s.knownDirs[full] {
+		return nil
+	}
+	if err := s.client.MkdirAll(full); err != nil {
+		return err
+	}
+	s.cacheKnownDir(full)
+	return nil
 }
 
 func (s *sftpSession) OpenRead(_ context.Context, share, relPath string) (io.ReadCloser, *Entry, error) {
@@ -384,10 +411,21 @@ func (s *sftpSession) WriteFile(ctx context.Context, share, relPath string, r io
 	if cleanRel == "" {
 		return 0, errors.New("target file path cannot be empty")
 	}
-	if err := s.client.MkdirAll(path.Dir(full)); err != nil {
-		return 0, err
+	parent := path.Dir(full)
+	if parent != "/" && parent != "." && !s.knownDirs[parent] {
+		if err := s.client.MkdirAll(parent); err != nil {
+			return 0, err
+		}
+		s.cacheKnownDir(parent)
 	}
 	f, err := s.client.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil && !IsTransportError(err) && parent != "/" && parent != "." {
+		delete(s.knownDirs, parent)
+		if mkErr := s.client.MkdirAll(parent); mkErr == nil {
+			s.cacheKnownDir(parent)
+			f, err = s.client.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		}
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -413,6 +451,7 @@ func (s *sftpSession) Remove(ctx context.Context, share, relPath string, recursi
 	if cleanRel == "" {
 		return errors.New("refusing to delete share root")
 	}
+	clear(s.knownDirs)
 	if !recursive {
 		return s.client.Remove(full)
 	}
@@ -461,6 +500,7 @@ func (s *sftpSession) Rename(_ context.Context, share, oldRelPath, newRelPath st
 	if oldClean == "" || newClean == "" {
 		return errors.New("cannot rename share root")
 	}
+	clear(s.knownDirs)
 	_ = s.client.Remove(newFull)
 	return s.client.Rename(oldFull, newFull)
 }

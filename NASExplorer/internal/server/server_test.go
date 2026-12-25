@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -133,5 +134,76 @@ func TestServerEndpointsExactAndCaseInsensitive(t *testing.T) {
 	pResp.Body.Close()
 	if plan.NewCount != 2 || len(plan.Drives) != 2 {
 		t.Fatalf("expected 1 new file per drive across 2 drives (total 2), got %+v", plan)
+	}
+
+	// 5. Verify /api/jobs/targets (both exact and case-insensitive URLs) for seeded dropbox-mirror profile
+	for _, url := range []string{
+		ts.URL + "/api/jobs/targets?id=dropbox-mirror",
+		ts.URL + "/API/Jobs/Targets?ID=dropbox-mirror",
+	} {
+		tResp, err := http.Get(url)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", url, err)
+		}
+		if tResp.StatusCode != http.StatusOK {
+			tResp.Body.Close()
+			t.Fatalf("GET %s status = %d, want 200", url, tResp.StatusCode)
+		}
+		var tout struct {
+			JobID   string `json:"jobId"`
+			Targets []struct {
+				DriveID string `json:"driveId"`
+				Online  bool   `json:"online"`
+				Exists  bool   `json:"exists"`
+			} `json:"targets"`
+		}
+		if err := json.NewDecoder(tResp.Body).Decode(&tout); err != nil {
+			tResp.Body.Close()
+			t.Fatal(err)
+		}
+		tResp.Body.Close()
+		if len(tout.Targets) != 3 || tout.Targets[0].Exists {
+			t.Fatalf("GET %s expected 3 drives with Exists=false before mirror folder creation, got %+v", url, tout)
+		}
+	}
+
+	// Now create Public/MyBook/Data/DropboxMirror in nasRoot and re-check /API/JOBS/TARGETS
+	if err := os.MkdirAll(filepath.Join(nasRoot, "Public", "MyBook", "Data", "DropboxMirror"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tResp2, err := http.Get(ts.URL + "/API/JOBS/TARGETS?JobID=dropbox-mirror")
+	if err != nil || tResp2.StatusCode != http.StatusOK {
+		t.Fatalf("GET /API/JOBS/TARGETS failed: err=%v", err)
+	}
+	var tout2 struct {
+		Targets []struct {
+			DriveID string `json:"driveId"`
+			Exists  bool   `json:"exists"`
+		} `json:"targets"`
+	}
+	_ = json.NewDecoder(tResp2.Body).Decode(&tout2)
+	tResp2.Body.Close()
+	foundExisting := false
+	for _, trg := range tout2.Targets {
+		if trg.DriveID == "mycloud" && trg.Exists {
+			foundExisting = true
+		}
+	}
+	if !foundExisting {
+		t.Fatalf("expected mycloud Exists=true once Public/MyBook/Data/DropboxMirror exists, got %+v", tout2)
+	}
+
+	// 6. Verify embedded UI serves Cache-Control: no-store and includes the Mirror Backups tab
+	rootResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	rootBody, _ := io.ReadAll(rootResp.Body)
+	rootResp.Body.Close()
+	if !bytes.Contains(rootBody, []byte("tabMirrorBtn")) || !bytes.Contains(rootBody, []byte("Mirror Backups (Dropbox)")) {
+		t.Fatalf("expected embedded index.html to include Mirror Backups (Dropbox) tab")
+	}
+	if cc := rootResp.Header.Get("Cache-Control"); cc == "" {
+		t.Fatalf("expected Cache-Control header on /, got empty")
 	}
 }

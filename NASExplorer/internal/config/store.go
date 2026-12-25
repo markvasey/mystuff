@@ -26,6 +26,12 @@ const (
 	ProtocolFTP  = "ftp"
 )
 
+// Backup job mode constants.
+const (
+	JobModeAdditive = "additive"
+	JobModeMirror   = "mirror"
+)
+
 // DriveConfig holds connection settings for a single NAS drive.
 type DriveConfig struct {
 	ID           string `json:"id"`
@@ -57,10 +63,11 @@ type DriveUpdateInput struct {
 	Notes         string `json:"notes"`
 }
 
-// BackupJob defines a repeatable one-way additive backup from a local directory to one or more NAS drives.
+// BackupJob defines a repeatable one-way backup (additive or mirror) from a local read-only directory to one or more NAS drives.
 type BackupJob struct {
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
+	Mode        string     `json:"mode"` // "additive" (default) or "mirror"
 	SourceDir   string     `json:"sourceDir"`
 	DriveIDs    []string   `json:"driveIds"`
 	DriveID     string     `json:"driveId,omitempty"` // legacy single-drive field migrated into DriveIDs
@@ -72,9 +79,17 @@ type BackupJob struct {
 	LastSummary string     `json:"lastSummary,omitempty"`
 }
 
+// EffectiveMode returns "mirror" or "additive" (defaulting empty/unknown values to "additive").
+func (j BackupJob) EffectiveMode() string {
+	if strings.EqualFold(strings.TrimSpace(j.Mode), JobModeMirror) {
+		return JobModeMirror
+	}
+	return JobModeAdditive
+}
+
 // TargetDriveIDs returns the deduplicated list of target drive IDs for this job.
 func (j BackupJob) TargetDriveIDs() []string {
-	var out []string
+	out := make([]string, 0, len(j.DriveIDs))
 	seen := make(map[string]bool)
 	for _, id := range j.DriveIDs {
 		id = strings.TrimSpace(id)
@@ -95,26 +110,29 @@ func (j BackupJob) TargetDriveIDs() []string {
 
 // BackupRunRecord stores an audit entry of a completed or failed backup run.
 type BackupRunRecord struct {
-	ID             string    `json:"id"`
-	JobID          string    `json:"jobId"`
-	JobName        string    `json:"jobName"`
-	DriveID        string    `json:"driveId"`
-	DriveName      string    `json:"driveName"`
-	StartedAt      time.Time `json:"startedAt"`
-	FinishedAt     time.Time `json:"finishedAt"`
-	Status         string    `json:"status"` // "success", "cancelled", "error"
-	FilesCopied    int       `json:"filesCopied"`
-	FilesSkipped   int       `json:"filesSkipped"`
-	BytesCopied    int64     `json:"bytesCopied"`
-	ErrorCount     int       `json:"errorCount"`
-	Message        string    `json:"message,omitempty"`
+	ID           string    `json:"id"`
+	JobID        string    `json:"jobId"`
+	JobName      string    `json:"jobName"`
+	Mode         string    `json:"mode,omitempty"` // "additive" or "mirror"
+	DriveID      string    `json:"driveId"`
+	DriveName    string    `json:"driveName"`
+	StartedAt    time.Time `json:"startedAt"`
+	FinishedAt   time.Time `json:"finishedAt"`
+	Status       string    `json:"status"` // "success", "cancelled", "error"
+	FilesCopied  int       `json:"filesCopied"`
+	FilesDeleted int       `json:"filesDeleted,omitempty"`
+	FilesSkipped int       `json:"filesSkipped"`
+	BytesCopied  int64     `json:"bytesCopied"`
+	ErrorCount   int       `json:"errorCount"`
+	Message      string    `json:"message,omitempty"`
 }
 
 // AppConfig represents the persisted JSON configuration.
 type AppConfig struct {
-	Drives  []DriveConfig     `json:"drives"`
-	Jobs    []BackupJob       `json:"jobs"`
-	History []BackupRunRecord `json:"history"`
+	Drives       []DriveConfig     `json:"drives"`
+	Jobs         []BackupJob       `json:"jobs"`
+	History      []BackupRunRecord `json:"history"`
+	MirrorSeeded bool              `json:"mirrorSeeded,omitempty"`
 }
 
 // Store manages loading, saving, and encrypting credentials in AppConfig.
@@ -187,6 +205,25 @@ func loadOrCreateKey(path string) ([]byte, error) {
 	return key, nil
 }
 
+func defaultMirrorJob(home string) BackupJob {
+	if home == "" {
+		home, _ = os.UserHomeDir()
+		if home == "" {
+			home = "/home/markvasey"
+		}
+	}
+	return BackupJob{
+		ID:        "dropbox-mirror",
+		Name:      "Dropbox — Full Copy (Mirror)",
+		Mode:      JobModeMirror,
+		SourceDir: filepath.Join(home, "Dropbox"),
+		DriveIDs:  []string{}, // starts unchecked when no mirror exists yet
+		Share:     "",
+		DestDir:   "MyBook/Data/DropboxMirror",
+		Excludes:  []string{".dropbox", ".dropbox.cache", "*.tmp", ".DS_Store"},
+	}
+}
+
 func defaultSeedConfig() AppConfig {
 	home, _ := os.UserHomeDir()
 	if home == "" {
@@ -227,6 +264,7 @@ func defaultSeedConfig() AppConfig {
 			{
 				ID:        "dropbox-backups",
 				Name:      "Dropbox — Backups Folder (Additive)",
+				Mode:      JobModeAdditive,
 				SourceDir: filepath.Join(home, "Dropbox", "Backups"),
 				DriveIDs:  []string{"mycloud", "wdmycloud", "seagate"},
 				Share:     "",
@@ -236,14 +274,17 @@ func defaultSeedConfig() AppConfig {
 			{
 				ID:        "dropbox-full",
 				Name:      "Dropbox — Full Copy (Additive)",
+				Mode:      JobModeAdditive,
 				SourceDir: filepath.Join(home, "Dropbox"),
 				DriveIDs:  []string{"mycloud", "wdmycloud", "seagate"},
 				Share:     "",
 				DestDir:   "MyBook/Data/Dropbox",
 				Excludes:  []string{".dropbox", ".dropbox.cache", "*.tmp", ".DS_Store"},
 			},
+			defaultMirrorJob(home),
 		},
-		History: []BackupRunRecord{},
+		History:      []BackupRunRecord{},
+		MirrorSeeded: true,
 	}
 }
 
@@ -319,14 +360,35 @@ func (s *Store) loadLocked() error {
 	if cfg.Jobs == nil {
 		cfg.Jobs = []BackupJob{}
 	}
+	hasMirror := false
 	for i := range cfg.Jobs {
+		cfg.Jobs[i].Mode = cfg.Jobs[i].EffectiveMode()
 		cfg.Jobs[i].DriveIDs = cfg.Jobs[i].TargetDriveIDs()
 		cfg.Jobs[i].DriveID = ""
+		if cfg.Jobs[i].Mode == JobModeMirror || strings.EqualFold(cfg.Jobs[i].ID, "dropbox-mirror") {
+			hasMirror = true
+		}
+	}
+	needsSave := false
+	if !cfg.MirrorSeeded {
+		if !hasMirror {
+			cfg.Jobs = append(cfg.Jobs, defaultMirrorJob(""))
+		}
+		cfg.MirrorSeeded = true
+		needsSave = true
 	}
 	if cfg.History == nil {
 		cfg.History = []BackupRunRecord{}
 	}
+	for i := range cfg.History {
+		if cfg.History[i].Mode == "" {
+			cfg.History[i].Mode = JobModeAdditive
+		}
+	}
 	s.cfg = cfg
+	if needsSave {
+		return s.saveLocked()
+	}
 	return nil
 }
 
@@ -506,14 +568,21 @@ func (s *Store) UpsertJob(job BackupJob) (BackupJob, error) {
 	defer s.mu.Unlock()
 
 	job.Name = strings.TrimSpace(job.Name)
+	job.Mode = job.EffectiveMode()
 	job.SourceDir = strings.TrimSpace(job.SourceDir)
 	job.DriveIDs = job.TargetDriveIDs()
 	job.DriveID = ""
 	job.Share = strings.Trim(strings.TrimSpace(job.Share), "/\\")
 	job.DestDir = strings.Trim(strings.TrimSpace(job.DestDir), "/\\")
 
-	if job.Name == "" || job.SourceDir == "" || len(job.DriveIDs) == 0 {
-		return BackupJob{}, errors.New("job name, source directory, and at least one target drive are required")
+	if job.Name == "" || job.SourceDir == "" {
+		return BackupJob{}, errors.New("job name and source directory are required")
+	}
+	if job.Mode == JobModeAdditive && len(job.DriveIDs) == 0 {
+		return BackupJob{}, errors.New("at least one target drive is required")
+	}
+	if job.Mode == JobModeMirror && (job.DestDir == "" || job.DestDir == ".") {
+		return BackupJob{}, errors.New("mirror destination path inside share cannot be empty (refusing to mirror onto share root)")
 	}
 	if job.ID == "" {
 		job.ID = slugify(job.Name) + "-" + fmt.Sprintf("%d", time.Now().Unix()%10000)
@@ -580,8 +649,14 @@ func (s *Store) RecordBackupRun(rec BackupRunRecord) error {
 			s.cfg.Jobs[i].LastRunAt = &t
 			s.cfg.Jobs[i].LastStatus = rec.Status
 			s.cfg.Jobs[i].LastSummary = rec.Message
+			if rec.Mode == "" {
+				rec.Mode = s.cfg.Jobs[i].EffectiveMode()
+			}
 			break
 		}
+	}
+	if rec.Mode == "" {
+		rec.Mode = JobModeAdditive
 	}
 	s.cfg.History = append([]BackupRunRecord{rec}, s.cfg.History...)
 	if len(s.cfg.History) > 30 {

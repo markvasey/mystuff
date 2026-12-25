@@ -129,7 +129,65 @@ func TestStoreEncryptionAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertJob multi-drive failed: %v", err)
 	}
-	if len(multiJob.DriveIDs) != 3 {
-		t.Fatalf("expected 3 deduplicated DriveIDs, got %+v", multiJob.DriveIDs)
+	if len(multiJob.DriveIDs) != 3 || multiJob.Mode != JobModeAdditive {
+		t.Fatalf("expected 3 deduplicated DriveIDs and additive default mode, got %+v", multiJob)
+	}
+
+	// Verify default mirror profile is seeded with empty DriveIDs and MyBook/Data/DropboxMirror
+	mirrorJob, ok := reloaded.GetJob("dropbox-mirror")
+	if !ok {
+		t.Fatalf("expected seeded dropbox-mirror job")
+	}
+	if mirrorJob.Mode != JobModeMirror || mirrorJob.DestDir != "MyBook/Data/DropboxMirror" || len(mirrorJob.DriveIDs) != 0 {
+		t.Fatalf("unexpected seeded mirror job: %+v", mirrorJob)
+	}
+
+	// Mirror jobs allow 0 selected drives when saved, but reject empty DestDir (share root protection)
+	if _, err := reloaded.UpsertJob(BackupJob{
+		ID:        "mirror-root-reject",
+		Name:      "Unsafe Root Mirror",
+		Mode:      JobModeMirror,
+		SourceDir: "/home/markvasey/Dropbox",
+		DriveIDs:  []string{"mycloud"},
+		DestDir:   "",
+	}); err == nil {
+		t.Fatalf("expected mirror job with empty DestDir to be rejected")
+	}
+}
+
+func TestLegacyConfigAutoSeedsMirrorOnce(t *testing.T) {
+	dir := t.TempDir()
+	legacyJSON := `{
+  "drives": [
+    {"id": "mycloud", "name": "MyCloud", "host": "MyCloud.local", "port": 445, "protocol": "smb", "defaultShare": "Public"}
+  ],
+  "jobs": [
+    {"id": "dropbox-full", "name": "Dropbox — Full Copy (Additive)", "sourceDir": "/home/markvasey/Dropbox", "driveIds": ["mycloud"], "destDir": "MyBook/Data/Dropbox"}
+  ],
+  "history": []
+}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s1, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore on legacy config failed: %v", err)
+	}
+	mj, ok := s1.GetJob("dropbox-mirror")
+	if !ok || mj.Mode != JobModeMirror || mj.Name != "Dropbox — Full Copy (Mirror)" {
+		t.Fatalf("expected legacy config upgrade to auto-seed dropbox-mirror, got ok=%v job=%+v", ok, mj)
+	}
+
+	// Deleting dropbox-mirror after seeding must persist across reloads (must not resurrect)
+	if err := s1.DeleteJob("dropbox-mirror"); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := s2.GetJob("dropbox-mirror"); exists {
+		t.Fatalf("deleted mirror job should not be re-seeded after mirrorSeeded=true")
 	}
 }

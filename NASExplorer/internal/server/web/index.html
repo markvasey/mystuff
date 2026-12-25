@@ -487,6 +487,21 @@
       gap: 8px;
     }
     .dir-picker-item:hover { background: var(--panel-hover); }
+    .target-drive-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+    .target-drive-icon.blue {
+      color: #38bdf8;
+      filter: drop-shadow(0 0 3px rgba(56, 189, 248, 0.35));
+    }
+    .target-drive-icon.grey {
+      color: #64748b;
+    }
   </style>
 </head>
 <body>
@@ -516,6 +531,7 @@
     <div class="tabs">
       <button id="tabBrowserBtn" class="tab-btn active" onclick="switchTab('browser')">📂 Browse NAS Files</button>
       <button id="tabBackupBtn" class="tab-btn" onclick="switchTab('backup')">🛡️ Additive Backups (Dropbox)</button>
+      <button id="tabMirrorBtn" class="tab-btn" onclick="switchTab('mirror')">🪞 Mirror Backups (Dropbox)</button>
     </div>
 
     <!-- TAB 1: FILE BROWSER -->
@@ -557,16 +573,16 @@
       </div>
     </div>
 
-    <!-- TAB 2: BACKUPS -->
+    <!-- TAB 2: ADDITIVE BACKUPS -->
     <div id="tabBackup" style="display:none;">
       <div class="section-head">
         <div class="section-title">Additive Backup Profiles — Copies New &amp; Updated Files Only (Never Deletes from NAS)</div>
-        <button class="primary" onclick="openJobModal(null)">➕ New Additive Profile</button>
+        <button class="primary" onclick="openJobModal(null, 'additive')">➕ New Additive Profile</button>
       </div>
       <div id="jobsGrid" class="jobs-grid"></div>
 
       <div class="section-head" style="margin-top:24px;">
-        <div class="section-title">Recent Backup History</div>
+        <div class="section-title">Recent Additive Backup History</div>
       </div>
       <div class="panel-box">
         <table>
@@ -580,6 +596,33 @@
             </tr>
           </thead>
           <tbody id="historyBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TAB 3: MIRROR BACKUPS -->
+    <div id="tabMirror" style="display:none;">
+      <div class="section-head">
+        <div class="section-title">Mirror Backup Profiles — Mirrors Local Folder (Creates, Updates &amp; Deletes on NAS · Source Strictly Read-Only)</div>
+        <button class="primary" onclick="openJobModal(null, 'mirror')">➕ New Mirror Profile</button>
+      </div>
+      <div id="mirrorJobsGrid" class="jobs-grid"></div>
+
+      <div class="section-head" style="margin-top:24px;">
+        <div class="section-title">Recent Mirror Backup History</div>
+      </div>
+      <div class="panel-box">
+        <table>
+          <thead>
+            <tr>
+              <th>Finished</th>
+              <th>Profile</th>
+              <th>Target Drive</th>
+              <th>Status</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody id="mirrorHistoryBody"></tbody>
         </table>
       </div>
     </div>
@@ -660,6 +703,7 @@
       <h3 id="jobModalTitle">Backup Profile</h3>
       <div class="form-grid">
         <input type="hidden" id="jmId" />
+        <input type="hidden" id="jmMode" value="additive" />
         <div class="form-field full">
           <label>Profile Name</label>
           <input type="text" id="jmName" placeholder="e.g. Dropbox — Finances" />
@@ -718,10 +762,10 @@
   <!-- DRY-RUN PREVIEW MODAL -->
   <div id="previewModal" class="modal-backdrop">
     <div class="modal wide">
-      <h3 id="pmTitle">Additive Backup Preview (Dry Run)</h3>
+      <h3 id="pmTitle">Backup Preview (Dry Run)</h3>
       <div id="pmBody"></div>
       <div class="modal-footer">
-        <span style="font-size:12px; color:var(--muted);">Strictly additive &amp; read-only on source: copies new/modified files only; never deletes existing NAS files.</span>
+        <span id="pmFooterNote" style="font-size:12px; color:var(--muted);">Strictly additive &amp; read-only on source: copies new/modified files only; never deletes existing NAS files.</span>
         <div style="display:flex; gap:8px;">
           <button onclick="closeModal('previewModal')">Close</button>
           <button id="pmRunBtn" class="primary">▶️ Run Additive Backup Now</button>
@@ -743,6 +787,8 @@
 
     let jobs = [];
     let historyRecords = [];
+    let jobTargetsById = {};
+    let mirrorInitialSyncDone = {};
     let pollTimer = null;
     let isBackupRunning = false;
     let previewTickTimer = null;
@@ -808,9 +854,15 @@
     function switchTab(tab) {
       document.getElementById("tabBrowser").style.display = tab === "browser" ? "" : "none";
       document.getElementById("tabBackup").style.display = tab === "backup" ? "" : "none";
+      document.getElementById("tabMirror").style.display = tab === "mirror" ? "" : "none";
       document.getElementById("tabBrowserBtn").classList.toggle("active", tab === "browser");
       document.getElementById("tabBackupBtn").classList.toggle("active", tab === "backup");
-      if (tab === "backup") loadJobs();
+      document.getElementById("tabMirrorBtn").classList.toggle("active", tab === "mirror");
+      if (tab === "backup") {
+        loadJobs();
+      } else if (tab === "mirror") {
+        loadJobs().then(() => refreshMirrorTargets(false));
+      }
     }
 
     async function init() {
@@ -818,6 +870,7 @@
       await loadDrives();
       refreshDriveStatuses();
       await loadJobs();
+      refreshMirrorTargets(true);
       if (drives.length > 0) {
         selectDrive(drives[0].id);
       }
@@ -847,6 +900,7 @@
         if (activeDriveId && sharesByDrive[activeDriveId]) {
           populateShareDropdown(sharesByDrive[activeDriveId], activeShare);
         }
+        refreshMirrorTargets(false);
       } catch (e) {
         document.getElementById("statusSummary").textContent = "Status check failed";
       }
@@ -1379,6 +1433,20 @@
     }
 
     /* BACKUP JOBS & PROGRESS */
+    function isMirrorJob(j) {
+      return Boolean(j && String(j.mode || "").toLowerCase() === "mirror");
+    }
+
+    function driveIconSVG(isBlue) {
+      return `<span class="target-drive-icon ${isBlue ? "blue" : "grey"}">` +
+        `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+        `<line x1="22" y1="12" x2="2" y2="12"></line>` +
+        `<path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path>` +
+        `<line x1="6" y1="16" x2="6.01" y2="16"></line>` +
+        `<line x1="10" y1="16" x2="10.01" y2="16"></line>` +
+        `</svg></span>`;
+    }
+
     async function loadJobs() {
       const data = await api("/api/jobs");
       jobs = data.jobs || [];
@@ -1388,8 +1456,53 @@
       updateProgressUI(data.progress);
     }
 
+    async function refreshMirrorTargets(isInitial = false) {
+      const mirrorJobs = jobs.filter(isMirrorJob);
+      if (!mirrorJobs.length) return;
+      let needsReload = false;
+
+      await Promise.all(mirrorJobs.map(async j => {
+        try {
+          const data = await api("/api/jobs/targets?id=" + encodeURIComponent(j.id));
+          const map = {};
+          for (const t of (data.targets || [])) {
+            map[t.driveId] = t;
+          }
+          jobTargetsById[j.id] = map;
+
+          if (isInitial && !mirrorInitialSyncDone[j.id]) {
+            mirrorInitialSyncDone[j.id] = true;
+            const curIds = getJobDriveIds(j);
+            let nextIds;
+            if (!j.lastRunAt && curIds.length === 0) {
+              // First startup: start unchecked if no mirror folder exists; check drives that already have one.
+              nextIds = drives.filter(d => map[d.id] && map[d.id].online && map[d.id].exists).map(d => d.id);
+            } else {
+              // On startup, uncheck any drive where the mirror folder does not currently exist.
+              nextIds = curIds.filter(id => !(map[id] && map[id].online && !map[id].exists));
+            }
+            const changed = nextIds.length !== curIds.length || nextIds.some((id, idx) => id !== curIds[idx]);
+            if (changed) {
+              await api("/api/jobs", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(Object.assign({}, j, { driveIds: nextIds }))
+              });
+              needsReload = true;
+            }
+          }
+        } catch (_) {}
+      }));
+
+      if (needsReload) {
+        await loadJobs();
+      } else {
+        renderJobs();
+      }
+    }
+
     function getJobDriveIds(j) {
-      if (j && Array.isArray(j.driveIds) && j.driveIds.length > 0) return j.driveIds;
+      if (j && Array.isArray(j.driveIds)) return j.driveIds;
       if (j && j.driveId) return [j.driveId];
       return [];
     }
@@ -1403,7 +1516,7 @@
       } else {
         ids = ids.filter(id => id !== driveId);
       }
-      if (ids.length === 0) {
+      if (!isMirrorJob(j) && ids.length === 0) {
         showToast("At least one target drive must remain selected.", true);
         renderJobs();
         return;
@@ -1421,62 +1534,114 @@
       }
     }
 
-    function renderJobs() {
-      const grid = document.getElementById("jobsGrid");
-      if (!jobs.length) {
-        grid.innerHTML = `<div class="empty-msg">No backup profiles yet. Click "New Additive Profile".</div>`;
-        return;
+    function renderJobCard(j) {
+      const mirror = isMirrorJob(j);
+      const selectedIds = getJobDriveIds(j);
+      let lastBadge = `<span class="badge">Never run</span>`;
+      if (j.lastStatus) {
+        const dot = j.lastStatus === "success" ? "ok" : (j.lastStatus === "cancelled" ? "warn" : "err");
+        lastBadge = `<span class="badge"><span class="dot ${dot}"></span>${esc(j.lastStatus)} · ${fmtDate(j.lastRunAt)}</span>`;
       }
-      grid.innerHTML = jobs.map(j => {
-        const selectedIds = getJobDriveIds(j);
-        let lastBadge = `<span class="badge">Never run</span>`;
-        if (j.lastStatus) {
-          const dot = j.lastStatus === "success" ? "ok" : (j.lastStatus === "cancelled" ? "warn" : "err");
-          lastBadge = `<span class="badge"><span class="dot ${dot}"></span>${esc(j.lastStatus)} · ${fmtDate(j.lastRunAt)}</span>`;
-        }
-        const driveChecks = drives.map(d => {
-          const isChecked = selectedIds.includes(d.id);
+
+      const targetMap = jobTargetsById[j.id] || {};
+      const driveChecks = drives.map(d => {
+        const isChecked = selectedIds.includes(d.id);
+        if (!mirror) {
           return `
             <label class="badge" style="cursor:pointer; padding:4px 9px; border-color:${isChecked ? "var(--accent)" : "var(--border)"}; opacity:${isChecked ? "1" : "0.6"};">
               <input type="checkbox" ${isChecked ? "checked" : ""} style="margin:0; cursor:pointer;"
                 onchange="toggleJobDriveOnCard('${esc(j.id)}','${esc(d.id)}', this.checked)" />
               <span>🖴 ${esc(d.name)}</span>
             </label>`;
-        }).join("");
-        const shareLabel = j.share ? esc(j.share) : "Public";
+        }
+        const tInfo = targetMap[d.id];
+        const folderExists = Boolean(tInfo && tInfo.exists);
+        let tip = `Checking ${d.name}...`;
+        if (tInfo) {
+          if (!tInfo.online) {
+            tip = `${d.name} is offline/unreachable${tInfo.error ? ": " + tInfo.error : ""}`;
+          } else if (folderExists) {
+            tip = `${tInfo.share}/${tInfo.destDir} exists on ${d.name}`;
+          } else {
+            tip = `${tInfo.share}/${tInfo.destDir} does not exist on ${d.name} yet — selecting & clicking Mirror Now will create it`;
+          }
+        }
         return `
-          <div class="job-card">
-            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
-              <div style="font-weight:700; font-size:15.5px;">🛡️ ${esc(j.name)}</div>
-              ${lastBadge}
-            </div>
-            <div class="job-route">
-              <div><span style="color:var(--muted);">FROM (read-only):</span> ${esc(j.sourceDir)}</div>
-              <div style="margin-top:4px;"><span style="color:var(--muted);">TO (${selectedIds.length} drive${selectedIds.length === 1 ? "" : "s"}):</span> ${shareLabel}/${esc(j.destDir)}</div>
-            </div>
-            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-              <span style="font-size:12px; color:var(--muted); margin-right:2px;">Targets:</span>
-              ${driveChecks}
-            </div>
-            ${j.lastSummary ? `<div style="font-size:12px; color:var(--muted);">Last result: ${esc(j.lastSummary)}</div>` : ""}
-            <div class="job-actions">
-              <button onclick="previewJob('${esc(j.id)}')" ${isBackupRunning ? "disabled" : ""}>🔍 Preview Changes (Dry Run)</button>
-              <button class="primary" onclick="runJob('${esc(j.id)}')" ${isBackupRunning ? "disabled" : ""}>
-                ${isBackupRunning ? `<span class="spinner"></span> Running...` : `▶️ Additive Backup Now`}
-              </button>
-              <button style="margin-left:auto;" onclick="openJobModalById('${esc(j.id)}')">⚙️ Edit</button>
-            </div>
-          </div>`;
+          <label class="badge" title="${esc(tip)}" style="cursor:pointer; padding:4px 9px; border-color:${isChecked ? "var(--accent)" : "var(--border)"};">
+            <input type="checkbox" ${isChecked ? "checked" : ""} style="margin:0; cursor:pointer;"
+              onchange="toggleJobDriveOnCard('${esc(j.id)}','${esc(d.id)}', this.checked)" />
+            ${driveIconSVG(folderExists)}
+            <span style="color:${isChecked ? "var(--text)" : "var(--muted)"};">${esc(d.name)}</span>
+          </label>`;
       }).join("");
+
+      const shareLabel = j.share ? esc(j.share) : "Public";
+      const displayTitle = String(j.name || "").startsWith("🛡️") ? esc(j.name) : `🛡️ ${esc(j.name)}`;
+      const disableActions = isBackupRunning || selectedIds.length === 0;
+      const runLabel = mirror ? "▶️ Mirror Now" : "▶️ Additive Backup Now";
+      const noTargetsHint = (mirror && selectedIds.length === 0)
+        ? `<div style="font-size:12px; color:var(--muted);">Select one or more target drives above, then click <b>Mirror Now</b> to create &amp; mirror.</div>`
+        : "";
+      const mirrorLegend = mirror
+        ? `<div style="font-size:11.5px; color:var(--muted); display:flex; flex-wrap:wrap; align-items:center; gap:12px;">
+             <span style="display:inline-flex; align-items:center; gap:5px;">${driveIconSVG(true)} Folder exists on drive</span>
+             <span style="display:inline-flex; align-items:center; gap:5px;">${driveIconSVG(false)} Not on drive yet (selecting will create one)</span>
+           </div>`
+        : "";
+
+      return `
+        <div class="job-card">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+            <div style="font-weight:700; font-size:15.5px;">${displayTitle}</div>
+            ${lastBadge}
+          </div>
+          <div class="job-route">
+            <div><span style="color:var(--muted);">FROM (read-only):</span> ${esc(j.sourceDir)}</div>
+            <div style="margin-top:4px;"><span style="color:var(--muted);">TO (${selectedIds.length} drive${selectedIds.length === 1 ? "" : "s"}):</span> ${shareLabel}/${esc(j.destDir)}</div>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+            <span style="font-size:12px; color:var(--muted); margin-right:2px;">Targets:</span>
+            ${driveChecks}
+          </div>
+          ${mirrorLegend}
+          ${noTargetsHint}
+          ${j.lastSummary ? `<div style="font-size:12px; color:var(--muted);">Last result: ${esc(j.lastSummary)}</div>` : ""}
+          <div class="job-actions">
+            <button onclick="previewJob('${esc(j.id)}')" ${disableActions ? "disabled" : ""} title="${selectedIds.length === 0 ? "Select at least one target drive first" : ""}">🔍 Preview Changes (Dry Run)</button>
+            <button class="primary" onclick="runJob('${esc(j.id)}')" ${disableActions ? "disabled" : ""} title="${selectedIds.length === 0 ? "Select at least one target drive first" : ""}">
+              ${isBackupRunning ? `<span class="spinner"></span> Running...` : runLabel}
+            </button>
+            <button style="margin-left:auto;" onclick="openJobModalById('${esc(j.id)}')">⚙️ Edit</button>
+          </div>
+        </div>`;
     }
 
-    function renderHistory() {
-      const tbody = document.getElementById("historyBody");
-      if (!historyRecords.length) {
-        tbody.innerHTML = `<tr><td colspan="5" class="empty-msg">No backup runs recorded yet.</td></tr>`;
-        return;
+    function renderJobs() {
+      const additiveGrid = document.getElementById("jobsGrid");
+      const mirrorGrid = document.getElementById("mirrorJobsGrid");
+      const additiveJobs = jobs.filter(j => !isMirrorJob(j));
+      const mirrorJobs = jobs.filter(isMirrorJob);
+
+      if (!additiveJobs.length) {
+        additiveGrid.innerHTML = `<div class="empty-msg">No additive backup profiles yet. Click "New Additive Profile".</div>`;
+      } else {
+        additiveGrid.innerHTML = additiveJobs.map(renderJobCard).join("");
       }
-      tbody.innerHTML = historyRecords.map(r => {
+
+      if (mirrorGrid) {
+        if (!mirrorJobs.length) {
+          mirrorGrid.innerHTML = `<div class="empty-msg">No mirror profiles yet. Click "New Mirror Profile".</div>`;
+        } else {
+          mirrorGrid.innerHTML = mirrorJobs.map(renderJobCard).join("");
+        }
+      }
+    }
+
+    function renderHistoryRows(records, emptyText) {
+      if (!records.length) {
+        return `<tr><td colspan="5" class="empty-msg">${esc(emptyText)}</td></tr>`;
+      }
+      return records.map(r => {
         const dot = r.status === "success" ? "ok" : (r.status === "cancelled" ? "warn" : "err");
         return `
           <tr>
@@ -1489,12 +1654,27 @@
       }).join("");
     }
 
+    function renderHistory() {
+      const additiveRecs = historyRecords.filter(r => String(r.mode || "additive").toLowerCase() !== "mirror");
+      const mirrorRecs = historyRecords.filter(r => String(r.mode || "").toLowerCase() === "mirror");
+      document.getElementById("historyBody").innerHTML = renderHistoryRows(additiveRecs, "No additive backup runs recorded yet.");
+      const mirrorBody = document.getElementById("mirrorHistoryBody");
+      if (mirrorBody) {
+        mirrorBody.innerHTML = renderHistoryRows(mirrorRecs, "No mirror backup runs recorded yet.");
+      }
+    }
+
     async function previewJob(jobId) {
       const modal = document.getElementById("previewModal");
       const body = document.getElementById("pmBody");
       const runBtn = document.getElementById("pmRunBtn");
+      const footerNote = document.getElementById("pmFooterNote");
+      const jobObj = jobs.find(x => x.id === jobId);
+      const isMirrorHint = isMirrorJob(jobObj);
+
       modal.classList.add("open");
       runBtn.disabled = true;
+      runBtn.textContent = isMirrorHint ? "▶️ Mirror Now" : "▶️ Run Additive Backup Now";
 
       const t0 = Date.now();
       clearInterval(previewTickTimer);
@@ -1521,8 +1701,16 @@
           body: JSON.stringify({ id: jobId })
         });
         clearInterval(previewTickTimer);
-        document.getElementById("pmTitle").textContent = `Additive Dry-Run Preview: ${plan.jobName}`;
-        runBtn.disabled = plan.totalFilesToCopy === 0;
+        const isMirror = plan.mode === "mirror";
+        document.getElementById("pmTitle").textContent = `${isMirror ? "Mirror" : "Additive"} Dry-Run Preview: ${plan.jobName}`;
+        runBtn.textContent = isMirror ? "▶️ Mirror Now" : "▶️ Run Additive Backup Now";
+        if (footerNote) {
+          footerNote.textContent = isMirror
+            ? "1-way Mirror (local source strictly read-only): copies new/updated files and DELETES extra NAS files inside target folder."
+            : "Strictly additive & read-only on source: copies new/modified files only; never deletes existing NAS files.";
+        }
+        const totalActionable = plan.totalActions !== undefined ? plan.totalActions : plan.totalFilesToCopy;
+        runBtn.disabled = totalActionable === 0;
         runBtn.onclick = () => {
           closeModal("previewModal");
           runJob(jobId);
@@ -1532,56 +1720,76 @@
           if (dp.error) {
             return `
               <div style="margin-top:12px; padding:11px 13px; border-radius:8px; background:#2a1215; border:1px solid #7f1d1d;">
-                <b>🖴 ${esc(dp.driveName)}</b> — <span style="color:#fca5a5;">Connection failed: ${esc(dp.error)}</span>
+                <b>🖴 ${esc(dp.driveName)}</b> — <span style="color:#fca5a5;">Failed: ${esc(dp.error)}</span>
               </div>`;
           }
+          const dpActions = dp.totalActions !== undefined ? dp.totalActions : dp.totalFilesToCopy;
           let fileListHTML = "";
           if (dp.items && dp.items.length) {
+            const totalItemChanges = (dp.totalFilesToCopy || 0) + (dp.deleteCount || 0);
             fileListHTML = `
               <details style="margin-top:8px;">
                 <summary style="cursor:pointer; color:var(--accent); font-size:12.5px;">
-                  View ${dp.items.length}${dp.itemsTruncated ? "+" : ""} new/updated files for ${esc(dp.driveName)}
+                  View ${dp.items.length}${dp.itemsTruncated ? "+" : ""} planned file actions for ${esc(dp.driveName)}
                 </summary>
                 <div style="max-height:210px; overflow-y:auto; margin-top:8px; border:1px solid var(--border); border-radius:7px;">
                   <table>
                     <thead><tr><th style="width:90px;">Action</th><th>Relative Path</th><th style="width:95px;">Size</th></tr></thead>
                     <tbody>
-                      ${dp.items.map(it => `
+                      ${dp.items.map(it => {
+                        const actionColor = it.action === "delete" ? "#fca5a5" : (it.action === "new" ? "#86efac" : "#fde047");
+                        return `
                         <tr>
-                          <td><span class="badge" style="color:${it.action === "new" ? "#86efac" : "#fde047"}">${esc(it.action.toUpperCase())}</span></td>
+                          <td><span class="badge" style="color:${actionColor}">${esc(it.action.toUpperCase())}</span></td>
                           <td style="font-family:monospace; font-size:12px;">${esc(it.relPath)}</td>
                           <td style="color:var(--muted);">${fmtBytes(it.size)}</td>
-                        </tr>`).join("")}
+                        </tr>`;
+                      }).join("")}
                     </tbody>
                   </table>
                 </div>
-                ${dp.itemsTruncated ? `<div style="font-size:11.5px; color:var(--muted); margin-top:4px;">Showing first ${dp.items.length} of ${dp.totalFilesToCopy} files to copy on this drive.</div>` : ""}
+                ${dp.itemsTruncated ? `<div style="font-size:11.5px; color:var(--muted); margin-top:4px;">Showing first ${dp.items.length} of ${totalItemChanges} file changes on this drive.</div>` : ""}
               </details>`;
           }
+          const createFolderBadge = (isMirror && !dp.destExists)
+            ? `<span class="badge" style="color:#38bdf8; border-color:#0284c7;">📁 Will create folder</span>`
+            : "";
+          const deleteBadge = isMirror
+            ? `<span class="badge" style="${dp.deleteCount > 0 || dp.deleteDirCount > 0 ? "border-color:#7f1d1d; color:#fca5a5;" : ""}">🗑️ Delete: <b>${dp.deleteCount || 0}</b>${dp.deleteDirCount > 0 ? ` (+${dp.deleteDirCount} dir${dp.deleteDirCount === 1 ? "" : "s"})` : ""}</span>`
+            : "";
+
           return `
             <div style="margin-top:11px; padding:11px 13px; border-radius:8px; background:#0b1220; border:1px solid var(--border);">
               <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <div>
-                  <b>🖴 ${esc(dp.driveName)}</b>
-                  <span style="font-family:monospace; font-size:12px; color:var(--muted); margin-left:6px;">${esc(dp.share)}/${esc(dp.destDir)}</span>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  ${isMirror ? driveIconSVG(Boolean(dp.destExists)) : "🖴"}
+                  <b>${esc(dp.driveName)}</b>
+                  <span style="font-family:monospace; font-size:12px; color:var(--muted);">${esc(dp.share)}/${esc(dp.destDir)}</span>
+                  ${createFolderBadge}
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:6px;">
                   <span class="badge">🆕 New: <b>${dp.newCount}</b></span>
                   <span class="badge">♻️ Updated: <b>${dp.updateCount}</b></span>
+                  ${deleteBadge}
                   <span class="badge">✅ Unchanged: <b>${dp.unchangedCount}</b></span>
                   <span class="badge">📦 To Copy: <b>${fmtBytes(dp.totalBytesToCopy)}</b></span>
                 </div>
               </div>
-              ${dp.totalFilesToCopy === 0
-                ? `<div style="font-size:12px; color:#86efac; margin-top:6px;">✅ Already completely up to date with local source.</div>`
+              ${dpActions === 0
+                ? `<div style="font-size:12px; color:#86efac; margin-top:6px;">✅ Already completely ${isMirror ? "in sync" : "up to date"} with local source.</div>`
                 : fileListHTML}
             </div>`;
         }).join("");
 
+        const totalDeleteBadge = isMirror
+          ? `<span class="badge" style="${plan.deleteCount > 0 ? "border-color:#7f1d1d; color:#fca5a5;" : ""}">🗑️ Total deletions queued: <b>${plan.deleteCount || 0}</b> (${fmtBytes(plan.totalBytesToDelete || 0)})</span>`
+          : "";
+
         body.innerHTML = `
           <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
             <span class="badge">📂 Local files scanned: <b>${plan.totalSourceFiles ?? "—"}</b> (${fmtBytes(plan.totalSourceBytes)})</span>
-            <span class="badge">📦 Total transfers queued across drives: <b>${plan.totalFilesToCopy}</b> (${fmtBytes(plan.totalBytesToCopy)})</span>
+            <span class="badge">📦 Total copies queued: <b>${plan.totalFilesToCopy}</b> (${fmtBytes(plan.totalBytesToCopy)})</span>
+            ${totalDeleteBadge}
             <span class="badge">⏱️ Scan time: ${plan.durationMs}ms</span>
           </div>
           ${perDriveCards}`;
@@ -1623,7 +1831,8 @@
           if (!snap.running) {
             clearInterval(pollTimer);
             pollTimer = null;
-            loadJobs();
+            await loadJobs();
+            refreshMirrorTargets(false);
             refreshDriveStatuses();
           }
         } catch (_) {}
@@ -1663,12 +1872,15 @@
       banner.style.display = "block";
       if (!pollTimer) startProgressPolling();
 
-      const isIndeterminate = snap.phase === "scanning" || (snap.bytesTotal <= 0 && snap.filesTotal <= 0);
+      const isMirror = snap.mode === "mirror";
+      const isIndeterminate = snap.phase === "scanning" || (snap.bytesTotal <= 0 && snap.filesTotal <= 0 && !(snap.deleteTotal > 0));
       let pct = 0;
       if (snap.bytesTotal > 0) {
         pct = Math.min(100, Math.round((snap.bytesDone / snap.bytesTotal) * 100));
       } else if (snap.filesTotal > 0) {
         pct = Math.min(100, Math.round((snap.filesDone / snap.filesTotal) * 100));
+      } else if (snap.deleteTotal > 0) {
+        pct = Math.min(100, Math.round((snap.filesDeleted / snap.deleteTotal) * 100));
       }
 
       let etaTxt = "";
@@ -1680,21 +1892,30 @@
       const elapsedTxt = fmtDuration(snap.elapsedSec || 0);
 
       const drivePills = (snap.drives || []).map(dp => {
-        const active = dp.phase === "copying" || dp.phase === "scanning";
+        const active = dp.phase === "copying" || dp.phase === "scanning" || dp.phase === "deleting";
         const dot = dp.phase === "completed" ? "ok" : (dp.phase === "error" ? "err" : (active ? "warn" : ""));
-        const detail = dp.filesTotal > 0 ? `${dp.filesDone}/${dp.filesTotal}` : dp.phase;
+        let detail = dp.phase;
+        if (dp.filesTotal > 0 || dp.deleteTotal > 0) {
+          detail = dp.deleteTotal > 0
+            ? `+${dp.filesDone}/${dp.filesTotal} · -${dp.filesDeleted}/${dp.deleteTotal}`
+            : `${dp.filesDone}/${dp.filesTotal}`;
+        }
         return `<span class="badge">${active ? `<span class="spinner" style="width:11px;height:11px;border-width:1.8px;"></span>` : `<span class="dot ${dot}"></span>`}${esc(dp.driveName)}: ${esc(detail)}</span>`;
       }).join(" ");
 
+      const delPrefix = (isMirror && snap.deleteTotal > 0)
+        ? `Deleted ${snap.filesDeleted}/${snap.deleteTotal} · `
+        : "";
       const rightStats = isIndeterminate
         ? `Elapsed ${elapsedTxt}`
-        : `${snap.filesDone} / ${snap.filesTotal} files · ${fmtBytes(snap.bytesDone)} / ${fmtBytes(snap.bytesTotal)} (${pct}%) · ${speed} · ${elapsedTxt}${etaTxt}`;
+        : `${delPrefix}${snap.filesDone} / ${snap.filesTotal} files · ${fmtBytes(snap.bytesDone)} / ${fmtBytes(snap.bytesTotal)} (${pct}%) · ${speed} · ${elapsedTxt}${etaTxt}`;
+      const runHeading = isMirror ? "🪞 Mirror Backup Running" : "🛡️ Additive Backup Running";
 
       banner.innerHTML = `
         <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
           <div style="display:flex; align-items:center; gap:8px;">
             <span class="spinner"></span>
-            <b>🛡️ Additive Backup Running: ${esc(snap.jobName)} → ${esc(snap.driveName)}</b>
+            <b>${runHeading}: ${esc(snap.jobName)} → ${esc(snap.driveName)}</b>
             <span class="badge">${esc(snap.phase)}</span>
           </div>
           <button class="sm danger" onclick="cancelRunningJob()">⏹ Cancel</button>
@@ -1721,27 +1942,43 @@
       });
     }
 
-    function openJobModal(job) {
-      document.getElementById("jobModalTitle").textContent = (job && job.id) ? "Edit Additive Backup Profile" : "New Additive Backup Profile";
+    function openJobModal(job, defaultMode = "additive") {
+      const mode = (job && job.mode) ? String(job.mode).toLowerCase() : defaultMode;
+      const isMirror = mode === "mirror";
+      document.getElementById("jmMode").value = isMirror ? "mirror" : "additive";
+      document.getElementById("jobModalTitle").textContent = (job && job.id)
+        ? (isMirror ? "Edit Mirror Backup Profile" : "Edit Additive Backup Profile")
+        : (isMirror ? "New Mirror Backup Profile" : "New Additive Backup Profile");
       document.getElementById("jmId").value = job ? (job.id || "") : "";
       document.getElementById("jmName").value = job ? (job.name || "") : "";
       document.getElementById("jmSource").value = job ? (job.sourceDir || "/home/markvasey/Dropbox") : "/home/markvasey/Dropbox";
 
-      // Default to ALL configured drives when creating a new profile!
-      const selectedIds = job ? getJobDriveIds(job) : drives.map(d => d.id);
-      const defaultSelected = selectedIds.length > 0 ? selectedIds : drives.map(d => d.id);
+      let defaultSelected;
+      if (job) {
+        const selectedIds = getJobDriveIds(job);
+        defaultSelected = isMirror ? selectedIds : (selectedIds.length > 0 ? selectedIds : drives.map(d => d.id));
+      } else {
+        defaultSelected = isMirror ? [] : drives.map(d => d.id);
+      }
+
+      const targetMap = (job && job.id && jobTargetsById[job.id]) ? jobTargetsById[job.id] : {};
       const box = document.getElementById("jmDrivesBox");
       box.innerHTML = drives.map(d => {
         const isChecked = defaultSelected.includes(d.id);
+        const icon = isMirror
+          ? driveIconSVG(Boolean(targetMap[d.id] && targetMap[d.id].exists))
+          : "🖴";
         return `
           <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:var(--text); font-weight:500;">
             <input type="checkbox" value="${esc(d.id)}" ${isChecked ? "checked" : ""} />
-            <span>🖴 ${esc(d.name)} <span style="color:var(--muted); font-size:12px;">(${esc(d.defaultShare || "Public")})</span></span>
+            ${icon}
+            <span>${esc(d.name)} <span style="color:var(--muted); font-size:12px;">(${esc(d.defaultShare || "Public")})</span></span>
           </label>`;
       }).join("");
 
+      const defaultDest = isMirror ? "MyBook/Data/DropboxMirror" : "MyBook/Data/Dropbox";
       document.getElementById("jmShare").value = job ? (job.share || "") : "";
-      document.getElementById("jmDest").value = job ? (job.destDir || "MyBook/Data/Dropbox") : "MyBook/Data/Dropbox";
+      document.getElementById("jmDest").value = job ? (job.destDir || defaultDest) : defaultDest;
       document.getElementById("jmExcludes").value = job && job.excludes
         ? job.excludes.join(", ")
         : ".dropbox, .dropbox.cache, *.tmp, .DS_Store";
@@ -1795,9 +2032,11 @@
     }
 
     async function saveJobFromModal() {
+      const mode = document.getElementById("jmMode").value || "additive";
+      const isMirror = mode === "mirror";
       const driveIds = Array.from(document.querySelectorAll("#jmDrivesBox input[type=checkbox]:checked"))
         .map(cb => cb.value);
-      if (driveIds.length === 0) {
+      if (!isMirror && driveIds.length === 0) {
         showToast("Please select at least one target NAS drive.", true);
         return;
       }
@@ -1808,6 +2047,7 @@
       const payload = {
         id: document.getElementById("jmId").value,
         name: document.getElementById("jmName").value,
+        mode,
         sourceDir: document.getElementById("jmSource").value,
         driveIds,
         share: document.getElementById("jmShare").value,
@@ -1822,8 +2062,11 @@
         });
         closeModal("jobModal");
         showToast(`Saved profile "${res.job.name}"`);
-        switchTab("backup");
-        loadJobs();
+        switchTab(isMirror ? "mirror" : "backup");
+        await loadJobs();
+        if (isMirror) {
+          refreshMirrorTargets(false);
+        }
       } catch (e) {
         showToast("Save failed: " + e.message, true);
       }

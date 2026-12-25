@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"nasexplorer/internal/config"
@@ -169,6 +171,69 @@ func looksLikeAuthError(err error) bool {
 		strings.Contains(msg, "login incorrect") ||
 		strings.Contains(msg, "530 ") ||
 		strings.Contains(msg, "permission denied")
+}
+
+// IsTransportError reports whether err indicates a dropped, reset, or timed-out network/session connection
+// that can be recovered by closing the dead session and dialling a fresh NAS connection.
+func IsTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrExist) ||
+		errors.Is(err, os.ErrPermission) {
+		return false
+	}
+	if looksLikeAuthError(err) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "550 ") ||
+		strings.Contains(msg, "no such file") ||
+		strings.Contains(msg, "file does not exist") {
+		return false
+	}
+	for _, sub := range []string{
+		"connection error",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"use of closed network connection",
+		"i/o timeout",
+		"timed out",
+		"transport error",
+		"software caused connection abort",
+		"connection aborted",
+		"connection lost",
+		"connection refused",
+		"network is unreachable",
+		"no route to host",
+		"server closed",
+		"session closed",
+		"connection closed",
+		"bad file descriptor",
+	} {
+		if strings.Contains(msg, sub) {
+			return true
+		}
+	}
+	if msg == "eof" || strings.HasSuffix(msg, ": eof") {
+		return true
+	}
+	return false
 }
 
 func streamCopyWithContext(ctx context.Context, dst io.Writer, src io.Reader, onProgress func(written int64)) (int64, error) {

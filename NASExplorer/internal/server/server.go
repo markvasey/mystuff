@@ -95,13 +95,17 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("/api/jobs", s.handleJobs)
 	s.mux.HandleFunc("/api/jobs/delete", s.handleJobDelete)
+	s.mux.HandleFunc("/api/jobs/targets", s.handleJobTargets)
 	s.mux.HandleFunc("/api/jobs/preview", s.handleJobPreview)
 	s.mux.HandleFunc("/api/jobs/run", s.handleJobRun)
 	s.mux.HandleFunc("/api/jobs/progress", s.handleJobProgress)
 	s.mux.HandleFunc("/api/jobs/cancel", s.handleJobCancel)
 
 	fileServer := http.FileServer(http.FS(s.webFS))
-	s.mux.Handle("/", fileServer)
+	s.mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, max-age=0")
+		fileServer.ServeHTTP(w, r)
+	}))
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -625,6 +629,37 @@ func (s *Server) handleJobDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": req.ID})
+}
+
+func (s *Server) handleJobTargets(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	jobID := strings.TrimSpace(s.getQueryParamCI(r, "id"))
+	if jobID == "" {
+		jobID = strings.TrimSpace(s.getQueryParamCI(r, "jobId"))
+	}
+	if jobID == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("job id is required"))
+		return
+	}
+	if _, ok := s.store.GetJob(jobID); !ok {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("backup job %q not found", jobID))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	targets, err := s.backup.ProbeJobTargets(ctx, jobID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobId":   jobID,
+		"targets": targets,
+	})
 }
 
 func (s *Server) handleJobPreview(w http.ResponseWriter, r *http.Request) {
