@@ -332,6 +332,53 @@ class ScanSafetyAndParsersTest {
                 .isEqualTo("LOOPBACK_ONLY");
     }
 
+    @Test
+    void filtersLinksysUuidPlaceholdersIgnoresIpv6OnlyGhostConnectionsAndResolvesOuiVendors() {
+        String jnapWithIpv6GhostAndUuid = """
+                {
+                  "result": "OK",
+                  "output": {
+                    "devices": [
+                      {
+                        "deviceID": "ee3ed877-83e0-4f17-8d88-81163f4ac6a7",
+                        "friendlyName": "ee3ed877-83e0-4f17-8d88-81163f4ac6a7",
+                        "model": {"deviceType": "Phone", "manufacturer": "Apple Inc.", "modelNumber": "iPhone"},
+                        "unit": {"operatingSystem": "iOS"},
+                        "knownInterfaces": [{"macAddress": "1e:98:f5:11:22:33", "interfaceType": "Unknown"}],
+                        "connections": [{"macAddress": "1e:98:f5:11:22:33", "ipv6Address": "2001:db8::1234"}]
+                      }
+                    ]
+                  }
+                }
+                """;
+
+        var entries = LinksysJnapParsers.parseGetDevices(jnapWithIpv6GhostAndUuid);
+        assertThat(entries).singleElement().satisfies(e -> {
+            assertThat(e.activeConnected()).isFalse();
+            assertThat(e.ipAddress()).isNull();
+            assertThat(e.routerFriendlyName()).isNull();
+            assertThat(e.vendor()).isEqualTo("Apple Inc.");
+        });
+        assertThat(LinksysJnapParsers.isMeaningfulName("ee3ed877-83e0-4f17-8d88-81163f4ac6a7")).isFalse();
+        assertThat(LinksysJnapParsers.isMeaningfulName("GamingPC")).isTrue();
+
+        // Modern & system OUI parsing + fragile 3D printer / vintage NAS hints
+        assertThat(policy.lookupVendorHint("9c:c7:d3:aa:bb:cc")).isEqualTo("AzureWave Technology Inc.");
+        assertThat(policy.lookupVendorHint("a0:85:e3:11:22:33")).isEqualTo("Espressif Inc.");
+        assertThat(policy.lookupVendorHint("e8:f4:08:11:22:33")).isEqualTo("Intel Corporate");
+
+        java.util.Map<String, String> parsedOui = new java.util.HashMap<>();
+        ScanSafetyPolicy.parseOuiLine("002272\tAmerican Micro-Fuel Device", parsedOui);
+        ScanSafetyPolicy.parseOuiLine("F4-BD-9E   (hex)\t\tCisco Systems", parsedOui);
+        assertThat(parsedOui)
+                .containsEntry("00:22:72", "American Micro-Fuel Device")
+                .containsEntry("F4:BD:9E", "Cisco Systems");
+
+        assertThat(policy.isFragileDeviceHint("Bambu Lab", null, null, List.of())).isTrue();
+        assertThat(policy.isFragileDeviceHint(null, "nas", null, List.of("_blackarmor1dconfig._tcp"))).isFalse();
+        assertThat(policy.isFragileDeviceHint(null, "blackarmor-nas", null, List.of())).isTrue();
+    }
+
     private static DeviceRecord sampleDevice(String ip, ScanProfile profile, boolean fragile, boolean nucleiOptIn) {
         return new DeviceRecord(
                 1L, "AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:FF", ip,

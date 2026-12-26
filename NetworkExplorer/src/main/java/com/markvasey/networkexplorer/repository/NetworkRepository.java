@@ -1,6 +1,7 @@
 package com.markvasey.networkexplorer.repository;
 
 import com.markvasey.networkexplorer.model.*;
+import com.markvasey.networkexplorer.service.LinksysJnapParsers;
 import com.markvasey.networkexplorer.service.ScanSafetyPolicy;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
@@ -130,10 +131,10 @@ public class NetworkRepository {
                             .update();
                     existing = findById(ipPlaceholder.get().id());
                 } else if (ipPlaceholder.get().id() != existing.get().id()) {
-                    // Re-parent services & IP history from duplicate IP-only placeholder, then remove placeholder
+                    // Re-parent services, IP history & egress from duplicate IP-only placeholder, then remove placeholder
                     long keepId = existing.get().id();
                     long dropId = ipPlaceholder.get().id();
-                    jdbc.sql("DELETE FROM devices WHERE id = :dropId").param("dropId", dropId).update();
+                    mergeAndDropDuplicateDevice(keepId, dropId);
                     existing = findById(keepId);
                 }
             }
@@ -185,13 +186,20 @@ public class NetworkRepository {
             }
             boolean safeNucleiOptIn = prev.nucleiOptIn() && !mergedFragile && safeProfile == ScanProfile.STANDARD_AUDIT;
 
+            String cleanedInputRouterName = LinksysJnapParsers.isMeaningfulName(input.routerName())
+                    ? blankToNull(input.routerName())
+                    : null;
+            String effectiveRouterName = cleanedInputRouterName != null
+                    ? cleanedInputRouterName
+                    : (LinksysJnapParsers.isMeaningfulName(prev.routerName()) ? prev.routerName() : null);
+
             jdbc.sql("""
                     UPDATE devices
                        SET mac_address = COALESCE(:mac, mac_address),
                            current_ip = COALESCE(:ip, current_ip),
                            hostname = COALESCE(:hostname, hostname),
                            mdns_name = COALESCE(:mdnsName, mdns_name),
-                           router_name = COALESCE(:routerName, router_name),
+                           router_name = :routerName,
                            vendor = COALESCE(:vendor, vendor),
                            connection_info = COALESCE(:connectionInfo, connection_info),
                            device_type_hint = COALESCE(:deviceTypeHint, device_type_hint),
@@ -208,7 +216,7 @@ public class NetworkRepository {
                     .param("ip", blankToNull(input.ipAddress()))
                     .param("hostname", blankToNull(input.hostname()))
                     .param("mdnsName", blankToNull(input.mdnsName()))
-                    .param("routerName", blankToNull(input.routerName()))
+                    .param("routerName", effectiveRouterName)
                     .param("vendor", blankToNull(input.vendor()))
                     .param("connectionInfo", blankToNull(input.connectionInfo()))
                     .param("deviceTypeHint", blankToNull(input.deviceTypeHint()))
@@ -223,6 +231,22 @@ public class NetworkRepository {
         }
 
         if (input.ipAddress() != null && !input.ipAddress().isBlank()) {
+            String activeIp = input.ipAddress().trim();
+            // Clear stale current_ip from any other non-localhost device whose old DHCP lease moved to this MAC
+            if (!input.localHost()) {
+                jdbc.sql("""
+                        UPDATE devices
+                           SET current_ip = NULL,
+                               online = 0
+                         WHERE current_ip = :ip
+                           AND id != :deviceId
+                           AND local_host = 0
+                        """)
+                        .param("ip", activeIp)
+                        .param("deviceId", deviceId)
+                        .update();
+            }
+
             jdbc.sql("""
                     INSERT INTO device_ip_history (device_id, ip_address, first_seen_at, last_seen_at)
                     VALUES (:deviceId, :ip, :now, :now)
@@ -230,12 +254,82 @@ public class NetworkRepository {
                     DO UPDATE SET last_seen_at = excluded.last_seen_at
                     """)
                     .param("deviceId", deviceId)
-                    .param("ip", input.ipAddress().trim())
+                    .param("ip", activeIp)
                     .param("now", nowIso)
                     .update();
         }
 
         return findById(deviceId).orElseThrow();
+    }
+
+    private void mergeAndDropDuplicateDevice(long keepId, long dropId) {
+        jdbc.sql("""
+                INSERT INTO device_ip_history (device_id, ip_address, first_seen_at, last_seen_at)
+                SELECT :keepId, ip_address, first_seen_at, last_seen_at
+                  FROM device_ip_history WHERE device_id = :dropId
+                ON CONFLICT(device_id, ip_address) DO UPDATE SET
+                    first_seen_at = MIN(device_ip_history.first_seen_at, excluded.first_seen_at),
+                    last_seen_at = MAX(device_ip_history.last_seen_at, excluded.last_seen_at)
+                """)
+                .param("keepId", keepId)
+                .param("dropId", dropId)
+                .update();
+
+        jdbc.sql("""
+                INSERT INTO device_services (
+                    device_id, source, transport, port, service_name, detail, bind_scope,
+                    baseline_approved, active, first_seen_at, last_seen_at
+                )
+                SELECT :keepId, source, transport, port, service_name, detail, bind_scope,
+                       baseline_approved, active, first_seen_at, last_seen_at
+                  FROM device_services WHERE device_id = :dropId
+                ON CONFLICT(device_id, transport, port, service_name) DO UPDATE SET
+                    active = MAX(device_services.active, excluded.active),
+                    baseline_approved = MAX(device_services.baseline_approved, excluded.baseline_approved),
+                    last_seen_at = MAX(device_services.last_seen_at, excluded.last_seen_at)
+                """)
+                .param("keepId", keepId)
+                .param("dropId", dropId)
+                .update();
+
+        jdbc.sql("UPDATE device_egress_domains SET device_id = :keepId WHERE device_id = :dropId")
+                .param("keepId", keepId)
+                .param("dropId", dropId)
+                .update();
+
+        jdbc.sql("DELETE FROM security_findings WHERE device_id = :dropId")
+                .param("dropId", dropId)
+                .update();
+
+        jdbc.sql("DELETE FROM devices WHERE id = :dropId")
+                .param("dropId", dropId)
+                .update();
+    }
+
+    @Transactional
+    public int backfillMissingVendors(java.util.function.Function<String, String> vendorLookup) {
+        if (vendorLookup == null) {
+            return 0;
+        }
+        List<DeviceRecord> missing = jdbc.sql("""
+                SELECT * FROM devices
+                 WHERE (vendor IS NULL OR TRIM(vendor) = '')
+                   AND mac_address IS NOT NULL
+                """)
+                .query(this::mapDevice)
+                .list();
+        int updated = 0;
+        for (DeviceRecord d : missing) {
+            String resolved = blankToNull(vendorLookup.apply(d.macAddress()));
+            if (resolved != null) {
+                jdbc.sql("UPDATE devices SET vendor = :vendor WHERE id = :id")
+                        .param("vendor", resolved)
+                        .param("id", d.id())
+                        .update();
+                updated++;
+            }
+        }
+        return updated;
     }
 
     /**
@@ -254,15 +348,26 @@ public class NetworkRepository {
         if (normalizedMac == null) {
             return false;
         }
+        Optional<DeviceRecord> existing = findByDeviceKey(normalizedMac);
+        if (existing.isEmpty()) {
+            return false;
+        }
+        String cleanedRouterName = LinksysJnapParsers.isMeaningfulName(routerName)
+                ? blankToNull(routerName)
+                : null;
+        String prevRouterName = existing.get().routerName();
+        String effectiveRouterName = cleanedRouterName != null
+                ? cleanedRouterName
+                : (LinksysJnapParsers.isMeaningfulName(prevRouterName) ? prevRouterName : null);
         int updated = jdbc.sql("""
                 UPDATE devices
-                   SET router_name = COALESCE(:routerName, router_name),
+                   SET router_name = :routerName,
                        hostname = COALESCE(:hostname, hostname),
                        vendor = COALESCE(:vendor, vendor),
                        device_type_hint = COALESCE(:deviceTypeHint, device_type_hint)
                  WHERE device_key = :mac
                 """)
-                .param("routerName", blankToNull(routerName))
+                .param("routerName", effectiveRouterName)
                 .param("hostname", blankToNull(hostname))
                 .param("vendor", blankToNull(vendor))
                 .param("deviceTypeHint", blankToNull(deviceTypeHint))

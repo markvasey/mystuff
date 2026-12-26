@@ -27,6 +27,7 @@ public class NetworkScanService {
     private final CommandRunner commandRunner;
     private final ScanSafetyPolicy safetyPolicy;
     private final SecurityAuditRulesEngine rulesEngine;
+    private final LinksysJnapService linksysJnapService;
     private final Duration commandTimeout;
     private final int tcpConnectTimeoutMs;
     private final int tcpDelayBetweenPortsMs;
@@ -37,6 +38,7 @@ public class NetworkScanService {
             CommandRunner commandRunner,
             ScanSafetyPolicy safetyPolicy,
             SecurityAuditRulesEngine rulesEngine,
+            LinksysJnapService linksysJnapService,
             @Value("${networkexplorer.scan.command-timeout-seconds:25}") int commandTimeoutSeconds,
             @Value("${networkexplorer.scan.tcp-connect-timeout-ms:350}") int tcpConnectTimeoutMs,
             @Value("${networkexplorer.scan.tcp-delay-between-ports-ms:35}") int tcpDelayBetweenPortsMs
@@ -46,6 +48,7 @@ public class NetworkScanService {
         this.commandRunner = commandRunner;
         this.safetyPolicy = safetyPolicy;
         this.rulesEngine = rulesEngine;
+        this.linksysJnapService = linksysJnapService;
         this.commandTimeout = Duration.ofSeconds(commandTimeoutSeconds);
         this.tcpConnectTimeoutMs = tcpConnectTimeoutMs;
         this.tcpDelayBetweenPortsMs = tcpDelayBetweenPortsMs;
@@ -251,6 +254,13 @@ public class NetworkScanService {
                 repository.syncDeviceServices(saved.id(), "MDNS", mdnsServices, now);
             }
         }
+
+        // 5. Auto-enrich with Linksys JNAP human-readable names/Wi-Fi metadata when keyring credentials exist,
+        //    and backfill missing IEEE OUI vendors across all MAC-backed devices.
+        if (linksysJnapService != null) {
+            seenDeviceIds.addAll(linksysJnapService.autoEnrichDuringDiscoveryIfConfigured(now));
+        }
+        repository.backfillMissingVendors(safetyPolicy::lookupVendorHint);
 
         return seenDeviceIds;
     }

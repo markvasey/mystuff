@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.markvasey.networkexplorer.repository.NetworkRepository;
 
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * Pure JSON parsers for Linksys Smart Wi-Fi / Velop JNAP responses:
@@ -16,6 +17,10 @@ public final class LinksysJnapParsers {
 
     private static final Set<String> GENERIC_ROUTER_PLACEHOLDER_NAMES = Set.of(
             "network device", "unknown", "unknown device", "wireless device", "wired device"
+    );
+
+    private static final Pattern UUID_PLACEHOLDER_PATTERN = Pattern.compile(
+            "^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
     );
 
     public record JnapRouterInfo(String modelSummary, String firmwareVersion) {
@@ -152,12 +157,13 @@ public final class LinksysJnapParsers {
                 if (connections.isArray() && !connections.isEmpty()) {
                     for (JsonNode conn : connections) {
                         String ip = textOrNull(conn, "ipAddress");
+                        if (!ScanSafetyPolicy.isValidIpv4(ip)) {
+                            // Stale IPv6-only cache entry without an active IPv4 lease: fall through as offline enrichment
+                            continue;
+                        }
                         String connMac = NetworkRepository.normalizeMac(textOrNull(conn, "macAddress"));
                         if (connMac == null && !interfacesByMac.isEmpty()) {
                             connMac = interfacesByMac.keySet().iterator().next();
-                        }
-                        if (connMac == null && !ScanSafetyPolicy.isValidIpv4(ip)) {
-                            continue;
                         }
                         InterfaceMeta ifaceMeta = connMac != null ? interfacesByMac.get(connMac) : null;
                         boolean isGuest = conn.path("isGuest").asBoolean(false);
@@ -167,7 +173,7 @@ public final class LinksysJnapParsers {
 
                         results.add(new JnapDeviceEntry(
                                 connMac,
-                                ScanSafetyPolicy.isValidIpv4(ip) ? ip : null,
+                                ip.trim(),
                                 friendly,
                                 hostname,
                                 vendor,
@@ -266,12 +272,15 @@ public final class LinksysJnapParsers {
         return null;
     }
 
-    private static boolean isMeaningfulName(String candidate) {
+    public static boolean isMeaningfulName(String candidate) {
         if (candidate == null || candidate.isBlank()) {
             return false;
         }
         String trimmed = candidate.trim();
         if (GENERIC_ROUTER_PLACEHOLDER_NAMES.contains(trimmed.toLowerCase(Locale.ROOT))) {
+            return false;
+        }
+        if (UUID_PLACEHOLDER_PATTERN.matcher(trimmed).matches()) {
             return false;
         }
         if (NetworkRepository.normalizeMac(trimmed) != null || ScanSafetyPolicy.isValidIpv4(trimmed)) {

@@ -5,7 +5,13 @@ import com.markvasey.networkexplorer.model.ScanProfile;
 import com.markvasey.networkexplorer.repository.NetworkRepository;
 import org.springframework.stereotype.Component;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -60,8 +66,18 @@ public class ScanSafetyPolicy {
     );
 
     private static final List<String> FRAGILE_VENDOR_KEYWORDS = List.of(
-            "hewlett", "hp ", "brother", "epson", "canon", "lexmark", "xerox", "kyocera", "ricoh", "konica", "zebra"
+            "hewlett", "hp ", "brother", "epson", "canon", "lexmark", "xerox", "kyocera", "ricoh", "konica", "zebra",
+            "bambu", "octoprint", "prusa", "creality", "blackarmor"
     );
+
+    private static final List<Path> SYSTEM_OUI_FILES = List.of(
+            Path.of("/usr/share/arp-scan/ieee-oui.txt"),
+            Path.of("/usr/share/nmap/nmap-mac-prefixes"),
+            Path.of("/usr/share/ieee-data/oui.txt")
+    );
+
+    private static final Pattern COMPACT_OUI_LINE = Pattern.compile("^([0-9A-Fa-f]{6})\\s+(.+)$");
+    private static final Pattern IEEE_HEX_OUI_LINE = Pattern.compile("^([0-9A-Fa-f]{2}-[0-9A-Fa-f]{2}-[0-9A-Fa-f]{2})\\s+\\(hex\\)\\s+(.+)$");
 
     private static final Map<String, String> COMMON_OUI_HINTS = Map.ofEntries(
             Map.entry("B8:27:EB", "Raspberry Pi Foundation"),
@@ -72,6 +88,14 @@ public class ScanSafetyPolicy {
             Map.entry("3C:84:6A", "TP-Link"),
             Map.entry("50:C7:BF", "TP-Link"),
             Map.entry("B0:BE:76", "TP-Link"),
+            Map.entry("6C:5A:B0", "TP-Link"),
+            Map.entry("EC:75:0C", "TP-Link Systems Inc."),
+            Map.entry("80:69:1A", "Belkin / Linksys"),
+            Map.entry("9C:C7:D3", "AzureWave Technology Inc."),
+            Map.entry("A0:85:E3", "Espressif Inc."),
+            Map.entry("E8:F4:08", "Intel Corporate"),
+            Map.entry("24:41:8C", "Intel Corporate"),
+            Map.entry("00:10:75", "Seagate Technology"),
             Map.entry("F0:9F:C2", "Ubiquiti"),
             Map.entry("74:83:C2", "Ubiquiti"),
             Map.entry("44:D9:E7", "Ubiquiti"),
@@ -84,6 +108,8 @@ public class ScanSafetyPolicy {
             Map.entry("A0:B3:CC", "Hewlett Packard"),
             Map.entry("00:26:AB", "Seiko Epson")
     );
+
+    private volatile Map<String, String> systemOuiCache;
 
     public List<Integer> allowedPortsFor(ScanProfile profile, boolean fragile) {
         if (profile == null || profile == ScanProfile.PASSIVE_ONLY) {
@@ -244,7 +270,69 @@ public class ScanSafetyPolicy {
             return null;
         }
         String prefix = normalized.substring(0, 8);
-        return COMMON_OUI_HINTS.get(prefix);
+        String curated = COMMON_OUI_HINTS.get(prefix);
+        if (curated != null) {
+            return curated;
+        }
+        return getSystemOuiMap().get(prefix);
+    }
+
+    private Map<String, String> getSystemOuiMap() {
+        Map<String, String> cached = systemOuiCache;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (this) {
+            if (systemOuiCache == null) {
+                systemOuiCache = loadSystemOuiFiles(SYSTEM_OUI_FILES);
+            }
+            return systemOuiCache;
+        }
+    }
+
+    static Map<String, String> loadSystemOuiFiles(List<Path> paths) {
+        Map<String, String> map = new HashMap<>(40_000);
+        for (Path path : paths) {
+            if (path == null || !Files.isReadable(path)) {
+                continue;
+            }
+            try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    parseOuiLine(line, map);
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return Collections.unmodifiableMap(map);
+    }
+
+    static void parseOuiLine(String rawLine, Map<String, String> target) {
+        if (rawLine == null || rawLine.isBlank()) {
+            return;
+        }
+        String trimmed = rawLine.trim();
+        if (trimmed.startsWith("#")) {
+            return;
+        }
+        Matcher compact = COMPACT_OUI_LINE.matcher(trimmed);
+        if (compact.matches()) {
+            String hex = compact.group(1).toUpperCase(Locale.ROOT);
+            String vendor = compact.group(2).trim();
+            if (!vendor.isEmpty()) {
+                String key = hex.substring(0, 2) + ":" + hex.substring(2, 4) + ":" + hex.substring(4, 6);
+                target.putIfAbsent(key, vendor);
+            }
+            return;
+        }
+        Matcher ieee = IEEE_HEX_OUI_LINE.matcher(trimmed);
+        if (ieee.matches()) {
+            String key = ieee.group(1).toUpperCase(Locale.ROOT).replace('-', ':');
+            String vendor = ieee.group(2).trim();
+            if (!vendor.isEmpty()) {
+                target.putIfAbsent(key, vendor);
+            }
+        }
     }
 
     public boolean isFragileDeviceHint(

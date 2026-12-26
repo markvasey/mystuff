@@ -686,4 +686,104 @@ class NetworkExplorerIntegrationTest {
                 .findFirst().orElseThrow();
         assertThat(secondSaved.ackComment()).isEqualTo("Expected household device");
     }
+
+    @Test
+    void passiveScanAutoEnrichesFromLinksysKeyringClearsReassignedDhcpIpsAndRejectsIpv6UuidGhosts() throws Exception {
+        // Pre-seed an older MAC that previously held 192.168.1.55, plus an IP-only egress placeholder for 192.168.1.90
+        DeviceRecord olderHolder = repository.upsertDiscoveredDevice(
+                new NetworkRepository.DiscoveredDeviceInput(
+                        "aa:bb:cc:00:00:01", "192.168.1.55", "old-laptop", null, null, false, false, false),
+                java.time.Instant.parse("2026-12-25T09:00:00Z")
+        );
+        repository.recordEgressBatch(List.of(
+                new NetworkRepository.EgressObservationInput("192.168.1.90", "updates.example.com", "A", "ALLOWED", "PIHOLE", null, 3)
+        ), java.time.Instant.parse("2026-12-25T10:00:00Z"));
+        assertThat(repository.findByDeviceKey("IP:192.168.1.90")).isPresent();
+
+        // Configure Linux Keyring with stored Linksys router password so Passive Discovery auto-enriches
+        when(keyringStore.hasRouterPassword("192.168.1.1")).thenReturn(true);
+        when(keyringStore.retrieveRouterPassword("192.168.1.1")).thenReturn(Optional.of("stored-secret"));
+        when(jnapTransport.postAction(org.mockito.ArgumentMatchers.eq("192.168.1.1"), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    String action = inv.getArgument(1);
+                    if (LinksysJnapService.ACTION_GET_DEVICE_INFO.equals(action)) {
+                        return "{\"result\":\"OK\",\"output\":{\"manufacturer\":\"Linksys\",\"modelNumber\":\"Velop\"}}";
+                    }
+                    if (LinksysJnapService.ACTION_GET_DEVICES_3.equals(action)) {
+                        return """
+                                {
+                                  "result": "OK",
+                                  "output": {
+                                    "devices": [
+                                      {
+                                        "deviceID": "node-main",
+                                        "nodeType": "Master",
+                                        "friendlyName": "MainRouter",
+                                        "knownInterfaces": [{"macAddress": "80:69:1a:10:20:30", "interfaceType": "Wired"}],
+                                        "connections": [{"macAddress": "80:69:1a:10:20:30", "ipAddress": "192.168.1.1"}]
+                                      },
+                                      {
+                                        "deviceID": "pc-new",
+                                        "friendlyName": "GamingPC",
+                                        "model": {"deviceType": "Computer"},
+                                        "unit": {"operatingSystem": "Windows 10"},
+                                        "knownInterfaces": [{"macAddress": "9c:c7:d3:10:20:30", "interfaceType": "Wireless", "band": "5GHz"}],
+                                        "connections": [{"macAddress": "9c:c7:d3:10:20:30", "ipAddress": "192.168.1.55", "parentDeviceID": "node-main"}]
+                                      },
+                                      {
+                                        "deviceID": "iot-90",
+                                        "friendlyName": "Studio3DPrinter",
+                                        "knownInterfaces": [{"macAddress": "a0:85:e3:10:20:30", "interfaceType": "Wireless", "band": "2.4GHz"}],
+                                        "connections": [{"macAddress": "a0:85:e3:10:20:30", "ipAddress": "192.168.1.90", "parentDeviceID": "node-main"}]
+                                      },
+                                      {
+                                        "deviceID": "ee3ed877-83e0-4f17-8d88-81163f4ac6a7",
+                                        "friendlyName": "ee3ed877-83e0-4f17-8d88-81163f4ac6a7",
+                                        "model": {"deviceType": "Phone", "manufacturer": "Apple Inc."},
+                                        "knownInterfaces": [{"macAddress": "1e:98:f5:aa:bb:cc", "interfaceType": "Unknown"}],
+                                        "connections": [{"macAddress": "1e:98:f5:aa:bb:cc", "ipv6Address": "2001:db8::99"}]
+                                      }
+                                    ]
+                                  }
+                                }
+                                """;
+                    }
+                    return "{\"result\":\"OK\",\"output\":{\"rules\":[]}}";
+                });
+
+        // Run Passive Discovery via both exact and mixed-case URLs — WITHOUT manually calling /api/router/sync!
+        mockMvc.perform(post("/API/SCANS/PASSIVE")).andExpect(status().isOk());
+        mockMvc.perform(post("/api/scans/passive")).andExpect(status().isOk());
+
+        // 1. Newly powered-on 192.168.1.55 immediately received Linksys friendly name + AzureWave OUI vendor
+        DeviceRecord gamingPc = repository.findByDeviceKey("9C:C7:D3:10:20:30").orElseThrow();
+        assertThat(gamingPc.effectiveName()).isEqualTo("GamingPC");
+        assertThat(gamingPc.vendor()).isEqualTo("AzureWave Technology Inc.");
+        assertThat(gamingPc.connectionInfo()).isEqualTo("Wireless 5GHz (via MainRouter)");
+        assertThat(gamingPc.deviceTypeHint()).isEqualTo("Computer / Windows 10");
+
+        // 2. Previous DHCP holder of 192.168.1.55 had its stale current_ip cleared while preserving IP history
+        DeviceRecord refreshedOlder = repository.findById(olderHolder.id()).orElseThrow();
+        assertThat(refreshedOlder.currentIp()).isNull();
+        assertThat(refreshedOlder.online()).isFalse();
+        assertThat(repository.findIpHistoryForDevice(olderHolder.id()))
+                .extracting(IpHistoryEntry::ipAddress).contains("192.168.1.55");
+
+        // 3. Earlier IP:192.168.1.90 egress placeholder merged cleanly into MAC-backed Studio3DPrinter
+        assertThat(repository.findByDeviceKey("IP:192.168.1.90")).isEmpty();
+        DeviceRecord printer3d = repository.findByDeviceKey("A0:85:E3:10:20:30").orElseThrow();
+        assertThat(printer3d.effectiveName()).isEqualTo("Studio3DPrinter");
+        assertThat(printer3d.vendor()).isEqualTo("Espressif Inc.");
+        assertThat(repository.findEgressDomainsForDevice(printer3d.id(), 10))
+                .extracting(DeviceEgressDomainRecord::domain).containsExactly("updates.example.com");
+
+        // 4. Stale IPv6-only UUID router entry did NOT fabricate a ghost ONLINE device
+        assertThat(repository.findByDeviceKey("1E:98:F5:AA:BB:CC")).isEmpty();
+
+        // 5. Generated finding uses the enriched human-readable name ("GamingPC"), never the bare IP!
+        assertThat(repository.findFindingsByStatus(FindingStatus.OPEN))
+                .extracting(SecurityFinding::title)
+                .contains("Unclassified device on network: GamingPC")
+                .doesNotContain("Unclassified device on network: 192.168.1.55");
+    }
 }

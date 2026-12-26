@@ -1,10 +1,9 @@
 package com.markvasey.networkexplorer.service;
 
-import com.markvasey.networkexplorer.model.DeviceRecord;
-import com.markvasey.networkexplorer.model.RouterAuditState;
-import com.markvasey.networkexplorer.model.ScanRunRecord;
+import com.markvasey.networkexplorer.model.*;
 import com.markvasey.networkexplorer.repository.NetworkRepository;
 import com.markvasey.networkexplorer.repository.NetworkRepository.DiscoveredDeviceInput;
+import com.markvasey.networkexplorer.repository.NetworkRepository.FindingInput;
 import com.markvasey.networkexplorer.service.LinksysJnapParsers.JnapDeviceEntry;
 import com.markvasey.networkexplorer.service.LinksysJnapParsers.JnapRouterInfo;
 import com.markvasey.networkexplorer.service.LinksysJnapParsers.JnapUpnpInfo;
@@ -25,6 +24,7 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.stream.Collectors;
 
 /**
  * Read-only Linksys Smart Wi-Fi / Velop JNAP client.
@@ -51,20 +51,20 @@ public class LinksysJnapService {
     private final NetworkRepository repository;
     private final KeyringCredentialStore keyringStore;
     private final ScanSafetyPolicy safetyPolicy;
-    private final NetworkScanService scanService;
+    private final SecurityAuditRulesEngine rulesEngine;
     private final JnapTransport transport;
 
     public LinksysJnapService(
             NetworkRepository repository,
             KeyringCredentialStore keyringStore,
             ScanSafetyPolicy safetyPolicy,
-            NetworkScanService scanService,
+            SecurityAuditRulesEngine rulesEngine,
             JnapTransport transport
     ) {
         this.repository = repository;
         this.keyringStore = keyringStore;
         this.safetyPolicy = safetyPolicy;
-        this.scanService = scanService;
+        this.rulesEngine = rulesEngine;
         this.transport = transport;
     }
 
@@ -76,6 +76,34 @@ public class LinksysJnapService {
         public String postAction(String routerIp, String actionUri, String basicAuthHeader, String jsonBody)
                 throws IOException, InterruptedException {
             return delegate.postAction(routerIp, actionUri, basicAuthHeader, jsonBody);
+        }
+    }
+
+    /**
+     * Automatically enriches discovered LAN devices from Linksys JNAP during Passive Discovery
+     * or Safe Gentle Audit whenever a router password is already stored in the Linux Keyring.
+     * Never throws—if unconfigured or unreachable, local discovery continues seamlessly.
+     */
+    public synchronized Set<Long> autoEnrichDuringDiscoveryIfConfigured(Instant now) {
+        try {
+            String routerIp = repository.findLatestRouterAuditState()
+                    .map(RouterAuditState::routerIp)
+                    .orElse("192.168.1.1");
+            if (!ScanSafetyPolicy.isPrivateLanIpv4(routerIp)
+                    || !keyringStore.isAvailable()
+                    || !keyringStore.hasRouterPassword(routerIp)) {
+                return Set.of();
+            }
+            Optional<String> storedPwd = keyringStore.retrieveRouterPassword(routerIp);
+            if (storedPwd.isEmpty() || storedPwd.get().isEmpty()) {
+                return Set.of();
+            }
+            String authHeader = "Basic " + Base64.getEncoder()
+                    .encodeToString(("admin:" + storedPwd.get()).getBytes(StandardCharsets.UTF_8));
+            RouterPullOutcome outcome = pullAndPersistRouterState(routerIp, authHeader, now);
+            return outcome.activeDeviceIds();
+        } catch (Exception ignored) {
+            return Set.of();
         }
     }
 
@@ -106,106 +134,16 @@ public class LinksysJnapService {
         Instant started = Instant.now();
         long runId = repository.startScanRun("LINKSYS_JNAP_SYNC", "READ_ONLY_ROUTER_API", started);
         try {
-            String infoJson = transport.postAction(routerIp, ACTION_GET_DEVICE_INFO, null, "{}");
-            Optional<JnapRouterInfo> routerInfo = LinksysJnapParsers.parseDeviceInfo(infoJson);
-
-            String devicesJson = transport.postAction(routerIp, ACTION_GET_DEVICES_3, authHeader, "{}");
-            if (devicesJson != null && devicesJson.contains("_ErrorUnknownAction")) {
-                devicesJson = transport.postAction(routerIp, ACTION_GET_DEVICES_1, authHeader, "{}");
-            }
-            List<JnapDeviceEntry> entries = LinksysJnapParsers.parseGetDevices(devicesJson);
-
-            int activeSynced = 0;
-            int historicalEnriched = 0;
-            Instant now = Instant.now();
-
-            for (JnapDeviceEntry entry : entries) {
-                if (entry.activeConnected() && (entry.macAddress() != null || entry.ipAddress() != null)) {
-                    boolean fragileHint = safetyPolicy.isFragileDeviceHint(
-                            entry.vendor(), entry.hostname(), entry.routerFriendlyName(), List.of());
-                    boolean randMac = safetyPolicy.isRandomizedMac(entry.macAddress());
-
-                    // Check if this IP matches our local workstation so we enrich pop-os rather than duplicating it
-                    boolean isLocalWorkstation = false;
-                    if (entry.ipAddress() != null) {
-                        Optional<DeviceRecord> local = repository.findByDeviceKey("LOCAL:WORKSTATION");
-                        if (local.isPresent() && entry.ipAddress().equals(local.get().currentIp())) {
-                            isLocalWorkstation = true;
-                        }
-                    }
-
-                    String effectiveVendor = entry.vendor() != null
-                            ? entry.vendor()
-                            : safetyPolicy.lookupVendorHint(entry.macAddress());
-
-                    repository.upsertDiscoveredDevice(
-                            new DiscoveredDeviceInput(
-                                    entry.macAddress(),
-                                    entry.ipAddress(),
-                                    entry.hostname(),
-                                    null,
-                                    entry.routerFriendlyName(),
-                                    effectiveVendor,
-                                    entry.connectionInfo(),
-                                    entry.deviceTypeHint(),
-                                    isLocalWorkstation,
-                                    fragileHint,
-                                    randMac
-                            ),
-                            now
-                    );
-                    activeSynced++;
-                } else if (!entry.activeConnected() && entry.macAddress() != null) {
-                    if (repository.enrichExistingOfflineDeviceFromRouter(
-                            entry.macAddress(),
-                            entry.routerFriendlyName(),
-                            entry.hostname(),
-                            entry.vendor(),
-                            entry.deviceTypeHint()
-                    )) {
-                        historicalEnriched++;
-                    }
-                }
-            }
-
-            // Read-only security posture checks: UPnP IGD & WAN Port Forwarding rules
-            Boolean upnpEnabled = null;
-            Boolean upnpUserConfig = null;
-            try {
-                String upnpJson = transport.postAction(routerIp, ACTION_GET_UPNP, authHeader, "{}");
-                Optional<JnapUpnpInfo> upnp = LinksysJnapParsers.parseUpnpSettings(upnpJson);
-                if (upnp.isPresent()) {
-                    upnpEnabled = upnp.get().upnpEnabled();
-                    upnpUserConfig = upnp.get().allowUsersConfigure();
-                }
-            } catch (Exception ignored) {
-            }
-
-            List<String> enabledForwards = List.of();
-            try {
-                String singleJson = transport.postAction(routerIp, ACTION_GET_SINGLE_FORWARDS, authHeader, "{}");
-                String rangeJson = transport.postAction(routerIp, ACTION_GET_RANGE_FORWARDS, authHeader, "{}");
-                enabledForwards = LinksysJnapParsers.parseEnabledPortForwards(singleJson, rangeJson);
-            } catch (Exception ignored) {
-            }
-
-            String forwardsSummary = enabledForwards.isEmpty() ? null : String.join("; ", enabledForwards);
-            String modelName = routerInfo.map(JnapRouterInfo::modelSummary).orElse("Linksys Router");
-            String fwVersion = routerInfo.map(JnapRouterInfo::firmwareVersion).orElse(null);
-
-            String statusMsg = "OK — Synced " + activeSynced + " active device(s)"
-                    + (historicalEnriched > 0 ? " + enriched " + historicalEnriched + " offline record(s)" : "");
-            repository.saveRouterAuditState(new RouterAuditState(
-                    routerIp, modelName, fwVersion, upnpEnabled, upnpUserConfig,
-                    forwardsSummary, activeSynced, Instant.now().toString(), statusMsg
-            ));
-
-            int openFindings = scanService.refreshSecurityFindings(Instant.now());
-            String runSummary = modelName + " (" + routerIp + "): synced " + activeSynced
+            RouterPullOutcome outcome = pullAndPersistRouterState(routerIp, authHeader, Instant.now());
+            repository.backfillMissingVendors(safetyPolicy::lookupVendorHint);
+            int openFindings = evaluateAndSyncFindings(Instant.now());
+            String runSummary = outcome.modelName() + " (" + routerIp + "): synced " + outcome.activeSynced()
                     + " active device(s) & human-readable names"
-                    + (Boolean.TRUE.equals(upnpEnabled) ? " [UPnP enabled]" : "")
-                    + (!enabledForwards.isEmpty() ? " [" + enabledForwards.size() + " WAN port-forward(s)]" : "") + ".";
-            repository.completeScanRun(runId, "COMPLETED", activeSynced, openFindings, runSummary, Instant.now());
+                    + (Boolean.TRUE.equals(outcome.upnpEnabled()) ? " [UPnP enabled]" : "")
+                    + (!outcome.enabledForwards().isEmpty()
+                            ? " [" + outcome.enabledForwards().size() + " WAN port-forward(s)]"
+                            : "") + ".";
+            repository.completeScanRun(runId, "COMPLETED", outcome.activeSynced(), openFindings, runSummary, Instant.now());
             return repository.findRecentScanRuns(1).getFirst();
         } catch (SecurityException e) {
             repository.completeScanRun(runId, "FAILED", 0, 0, e.getMessage(), Instant.now());
@@ -215,6 +153,127 @@ public class LinksysJnapService {
             repository.completeScanRun(runId, "FAILED", 0, 0, msg, Instant.now());
             throw new IllegalStateException(msg, e);
         }
+    }
+
+    private RouterPullOutcome pullAndPersistRouterState(String routerIp, String authHeader, Instant now)
+            throws IOException, InterruptedException {
+        String infoJson = transport.postAction(routerIp, ACTION_GET_DEVICE_INFO, null, "{}");
+        Optional<JnapRouterInfo> routerInfo = LinksysJnapParsers.parseDeviceInfo(infoJson);
+
+        String devicesJson = transport.postAction(routerIp, ACTION_GET_DEVICES_3, authHeader, "{}");
+        if (devicesJson != null && devicesJson.contains("_ErrorUnknownAction")) {
+            devicesJson = transport.postAction(routerIp, ACTION_GET_DEVICES_1, authHeader, "{}");
+        }
+        List<JnapDeviceEntry> entries = LinksysJnapParsers.parseGetDevices(devicesJson);
+
+        Set<Long> activeDeviceIds = new LinkedHashSet<>();
+        int activeSynced = 0;
+        int historicalEnriched = 0;
+
+        for (JnapDeviceEntry entry : entries) {
+            String effectiveVendor = entry.vendor() != null
+                    ? entry.vendor()
+                    : safetyPolicy.lookupVendorHint(entry.macAddress());
+
+            if (entry.activeConnected() && (entry.macAddress() != null || entry.ipAddress() != null)) {
+                boolean fragileHint = safetyPolicy.isFragileDeviceHint(
+                        effectiveVendor, entry.hostname(), entry.routerFriendlyName(), List.of());
+                boolean randMac = safetyPolicy.isRandomizedMac(entry.macAddress());
+
+                // Check if this IP matches our local workstation so we enrich it rather than duplicating it
+                boolean isLocalWorkstation = false;
+                if (entry.ipAddress() != null) {
+                    Optional<DeviceRecord> local = repository.findByDeviceKey("LOCAL:WORKSTATION");
+                    if (local.isPresent() && entry.ipAddress().equals(local.get().currentIp())) {
+                        isLocalWorkstation = true;
+                    }
+                }
+
+                DeviceRecord saved = repository.upsertDiscoveredDevice(
+                        new DiscoveredDeviceInput(
+                                entry.macAddress(),
+                                entry.ipAddress(),
+                                entry.hostname(),
+                                null,
+                                entry.routerFriendlyName(),
+                                effectiveVendor,
+                                entry.connectionInfo(),
+                                entry.deviceTypeHint(),
+                                isLocalWorkstation,
+                                fragileHint,
+                                randMac
+                        ),
+                        now
+                );
+                activeDeviceIds.add(saved.id());
+                activeSynced++;
+            } else if (!entry.activeConnected() && entry.macAddress() != null) {
+                if (repository.enrichExistingOfflineDeviceFromRouter(
+                        entry.macAddress(),
+                        entry.routerFriendlyName(),
+                        entry.hostname(),
+                        effectiveVendor,
+                        entry.deviceTypeHint()
+                )) {
+                    historicalEnriched++;
+                }
+            }
+        }
+
+        Boolean upnpEnabled = null;
+        Boolean upnpUserConfig = null;
+        try {
+            String upnpJson = transport.postAction(routerIp, ACTION_GET_UPNP, authHeader, "{}");
+            Optional<JnapUpnpInfo> upnp = LinksysJnapParsers.parseUpnpSettings(upnpJson);
+            if (upnp.isPresent()) {
+                upnpEnabled = upnp.get().upnpEnabled();
+                upnpUserConfig = upnp.get().allowUsersConfigure();
+            }
+        } catch (Exception ignored) {
+        }
+
+        List<String> enabledForwards = List.of();
+        try {
+            String singleJson = transport.postAction(routerIp, ACTION_GET_SINGLE_FORWARDS, authHeader, "{}");
+            String rangeJson = transport.postAction(routerIp, ACTION_GET_RANGE_FORWARDS, authHeader, "{}");
+            enabledForwards = LinksysJnapParsers.parseEnabledPortForwards(singleJson, rangeJson);
+        } catch (Exception ignored) {
+        }
+
+        String forwardsSummary = enabledForwards.isEmpty() ? null : String.join("; ", enabledForwards);
+        String modelName = routerInfo.map(JnapRouterInfo::modelSummary).orElse("Linksys Router");
+        String fwVersion = routerInfo.map(JnapRouterInfo::firmwareVersion).orElse(null);
+
+        String statusMsg = "OK — Synced " + activeSynced + " active device(s)"
+                + (historicalEnriched > 0 ? " + enriched " + historicalEnriched + " offline record(s)" : "");
+        repository.saveRouterAuditState(new RouterAuditState(
+                routerIp, modelName, fwVersion, upnpEnabled, upnpUserConfig,
+                forwardsSummary, activeSynced, now.toString(), statusMsg
+        ));
+
+        return new RouterPullOutcome(activeDeviceIds, activeSynced, modelName, upnpEnabled, enabledForwards);
+    }
+
+    private int evaluateAndSyncFindings(Instant now) {
+        List<DeviceRecord> devices = repository.findAllDevices();
+        List<DeviceServiceRecord> activeServices = repository.findAllActiveServices();
+        List<DeviceEgressDomainRecord> egressDomains = repository.findAllEgressDomains();
+        List<NucleiFindingRecord> nucleiFindings = repository.findAllNucleiFindings();
+        Optional<RouterAuditState> routerState = repository.findLatestRouterAuditState();
+        List<FindingInput> evaluated = rulesEngine.evaluateAll(
+                devices, activeServices, egressDomains, nucleiFindings, routerState.orElse(null));
+        Set<String> keys = evaluated.stream().map(FindingInput::findingKey).collect(Collectors.toSet());
+        repository.syncFindings(keys, evaluated, now);
+        return repository.findFindingsByStatus(FindingStatus.OPEN).size();
+    }
+
+    private record RouterPullOutcome(
+            Set<Long> activeDeviceIds,
+            int activeSynced,
+            String modelName,
+            Boolean upnpEnabled,
+            List<String> enabledForwards
+    ) {
     }
 
     private static JnapTransport buildDefaultLanTlsTransport() {
