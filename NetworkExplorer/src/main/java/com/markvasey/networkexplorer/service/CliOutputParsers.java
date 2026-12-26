@@ -337,12 +337,44 @@ public final class CliOutputParsers {
         return host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
     }
 
+    /**
+     * Parses `getent hosts <ip1> <ip2> ...` reverse-DNS PTR lines, e.g.:
+     * `192.168.1.16    TapoBackGarden.example.isp` -> `192.168.1.16` -> `TapoBackGarden`
+     */
+    public static Map<String, String> parseGetentHosts(String output) {
+        if (output == null || output.isBlank()) {
+            return Map.of();
+        }
+        Map<String, String> map = new LinkedHashMap<>();
+        for (String rawLine : output.split("\\R")) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            String[] parts = line.split("\\s+");
+            if (parts.length >= 2 && ScanSafetyPolicy.isValidIpv4(parts[0])) {
+                String fqdn = parts[1].trim();
+                if (ScanSafetyPolicy.isValidIpv4(fqdn)) {
+                    continue;
+                }
+                int dot = fqdn.indexOf('.');
+                String shortHost = dot > 0 ? fqdn.substring(0, dot) : fqdn;
+                if (!shortHost.isBlank() && !"localhost".equalsIgnoreCase(shortHost)) {
+                    map.put(parts[0].trim(), shortHost);
+                }
+            }
+        }
+        return map;
+    }
+
     private static boolean isLoopbackBind(String hostPart) {
         String h = hostPart.toLowerCase(Locale.ROOT);
         if (h.contains("%")) {
             h = h.substring(0, h.indexOf('%'));
         }
         return h.startsWith("127.")
+                || h.startsWith("[::ffff:127.")
+                || h.startsWith("::ffff:127.")
                 || "[::1]".equals(h)
                 || "::1".equals(h)
                 || "localhost".equals(h);

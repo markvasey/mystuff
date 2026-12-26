@@ -14,6 +14,14 @@
             <p>Local SQLite LAN Asset Transparency, Egress Domain Audit &amp; Fragile-Safe Security Hardening</p>
         </div>
         <div class="scan-actions">
+            <form th:if="${keyringHasPassword}" th:action="@{/router/sync}" method="post">
+                <input type="hidden" name="routerIp" th:value="${routerIp}">
+                <input type="hidden" name="returnTab" value="devices">
+                <button type="submit" class="btn"
+                        title="Pulls all connected devices, MAC-to-IP mappings, and friendly names from Linksys JNAP using Linux Keyring">
+                    Sync Linksys Router
+                </button>
+            </form>
             <form th:action="@{/scans/passive}" method="post">
                 <button type="submit" class="btn btn-safe"
                         title="Reads local ARP table, mDNS advertisements, and workstation sockets with zero remote port probes">
@@ -88,7 +96,7 @@
                 th:classappend="${activeTab == 'findings'} ? 'active' : ''"
                 th:attr="aria-selected=${activeTab == 'findings'}">
             <span>Security &amp; Drift Findings</span>
-            <span class="tab-count" th:text="${#lists.size(findings)}">0</span>
+            <span class="tab-count" th:text="${openFindingsCount}">0</span>
         </button>
 
         <button type="button"
@@ -101,6 +109,18 @@
                 th:attr="aria-selected=${activeTab == 'devices'}">
             <span>LAN Device Inventory</span>
             <span class="tab-count" th:text="${#lists.size(devices)}">0</span>
+        </button>
+
+        <button type="button"
+                class="tab-btn"
+                role="tab"
+                id="tab-btn-router"
+                aria-controls="tab-panel-router"
+                data-tab="router"
+                th:classappend="${activeTab == 'router'} ? 'active' : ''"
+                th:attr="aria-selected=${activeTab == 'router'}">
+            <span>Linksys Router Sync</span>
+            <span class="tab-count" th:text="${routerState != null ? routerState.activeDevicesSynced : 'JNAP'}">JNAP</span>
         </button>
 
         <button type="button"
@@ -148,13 +168,27 @@
          data-panel="findings"
          th:classappend="${activeTab == 'findings'} ? ' active' : ''">
         <section class="card">
-            <h2 style="margin-top:0;font-size:1.1rem;">Security &amp; Drift Findings Inbox</h2>
+            <div class="findings-header">
+                <h2 style="margin:0;font-size:1.1rem;">Security &amp; Drift Findings Inbox</h2>
+                <label class="ack-toggle">
+                    <input type="checkbox" id="toggle-show-acknowledged" th:checked="${showAcknowledged}">
+                    <span>Show acknowledged findings (<span th:text="${acknowledgedFindingsCount}">0</span>)</span>
+                </label>
+            </div>
             <p th:if="${#lists.isEmpty(findings)}" style="color:var(--muted);margin:0;">
                 No open or acknowledged security findings right now. Run a discovery scan or sync DNS/router logs to inspect your network.
             </p>
-            <table th:if="${!#lists.isEmpty(findings)}">
+            <p id="no-open-findings-notice"
+               th:if="${!#lists.isEmpty(findings) and openFindingsCount == 0}"
+               th:style="${showAcknowledged} ? 'display:none;color:var(--muted);margin:0 0 0.75rem;' : 'color:var(--muted);margin:0;'">
+                All active findings have been acknowledged. Check <strong>Show acknowledged findings</strong> above to review triaged items and audit notes.
+            </p>
+            <table id="findings-table"
+                   th:if="${!#lists.isEmpty(findings)}"
+                   th:style="${openFindingsCount == 0 and !showAcknowledged} ? 'display:none;' : ''">
                 <thead>
                 <tr>
+                    <th>ID</th>
                     <th>Severity</th>
                     <th>Category</th>
                     <th>Device</th>
@@ -163,7 +197,10 @@
                 </tr>
                 </thead>
                 <tbody>
-                <tr th:each="f : ${findings}">
+                <tr th:each="f : ${findings}"
+                    th:classappend="${f.status.name() == 'ACKNOWLEDGED'} ? 'finding-acknowledged' : ''"
+                    th:style="${f.status.name() == 'ACKNOWLEDGED' and !showAcknowledged} ? 'display:none;' : ''">
+                    <td><code th:text="'#' + ${f.id}">#1</code></td>
                     <td><span class="badge" th:classappend="'sev-' + ${f.severity}" th:text="${f.severity}">HIGH</span></td>
                     <td><code th:text="${f.category}">HARDENING</code></td>
                     <td>
@@ -178,19 +215,27 @@
                         <div style="font-size:0.84rem;margin-top:0.25rem;color:#bae6fd;">
                             <strong>Hardening fix:</strong> <span th:text="${f.remediation}"></span>
                         </div>
+                        <div th:if="${f.ackComment != null}" class="ack-note">
+                            <strong>Audit Note:</strong> <span th:text="${f.ackComment}"></span>
+                        </div>
                     </td>
-                    <td>
+                    <td style="min-width:190px;">
                         <div style="margin-bottom:0.35rem;">
-                            <span class="badge badge-muted" th:text="${f.status}">OPEN</span>
+                            <span class="badge"
+                                  th:classappend="${f.status.name() == 'ACKNOWLEDGED'} ? 'badge-ok' : 'badge-muted'"
+                                  th:text="${f.status}">OPEN</span>
                         </div>
                         <form th:if="${f.status.name() == 'OPEN'}"
                               th:action="@{/findings/{id}/status(id=${f.id})}" method="post">
                             <input type="hidden" name="status" value="ACKNOWLEDGED">
+                            <input type="hidden" name="showAck" class="js-show-ack-input" th:value="${showAcknowledged}">
+                            <input type="text" name="comment" class="ack-input" placeholder="Audit note / reason...">
                             <button type="submit" class="btn btn-sm">Acknowledge</button>
                         </form>
                         <form th:if="${f.status.name() == 'ACKNOWLEDGED'}"
                               th:action="@{/findings/{id}/status(id=${f.id})}" method="post">
                             <input type="hidden" name="status" value="OPEN">
+                            <input type="hidden" name="showAck" class="js-show-ack-input" th:value="${showAcknowledged}">
                             <button type="submit" class="btn btn-sm">Reopen</button>
                         </form>
                     </td>
@@ -215,6 +260,7 @@
             <table th:if="${!#lists.isEmpty(devices)}">
                 <thead>
                 <tr>
+                    <th>ID</th>
                     <th>Status</th>
                     <th>Device / Identity</th>
                     <th>IP &amp; MAC</th>
@@ -227,6 +273,7 @@
                 </thead>
                 <tbody>
                 <tr th:each="d : ${devices}">
+                    <td><code th:text="'#' + ${d.id}">#1</code></td>
                     <td>
                         <span th:if="${d.online}" class="badge badge-ok">ONLINE</span>
                         <span th:if="${!d.online}" class="badge badge-muted">OFFLINE</span>
@@ -235,6 +282,8 @@
                         <strong><a th:href="@{/devices/{id}(id=${d.id})}" th:text="${d.effectiveName()}">Device</a></strong>
                         <div style="color:var(--muted);font-size:0.8rem;">
                             <span th:if="${d.vendor != null}" th:text="${d.vendor}"></span>
+                            <span th:if="${d.deviceTypeHint != null}" th:text="' · ' + ${d.deviceTypeHint}"></span>
+                            <span th:if="${d.connectionInfo != null}" class="badge badge-muted" th:text="${d.connectionInfo}"></span>
                             <span th:if="${d.localHost}" class="badge badge-muted">This PC</span>
                             <span th:if="${d.fragile}" class="badge badge-fragile" title="Protected against invasive port scans">Fragile Guard</span>
                             <span th:if="${d.nucleiOptIn}" class="badge sev-LOW" title="Opted into safe Nuclei web-admin checks">Nuclei Opt-In</span>
@@ -269,6 +318,104 @@
                 </tr>
                 </tbody>
             </table>
+        </section>
+    </div>
+
+    <!-- Tab 2b: Linksys Router JNAP Sync & Linux Keyring -->
+    <div id="tab-panel-router"
+         class="tab-panel"
+         role="tabpanel"
+         aria-labelledby="tab-btn-router"
+         data-panel="router"
+         th:classappend="${activeTab == 'router'} ? 'active' : ''">
+        <section class="card">
+            <h2 style="margin-top:0;font-size:1.1rem;">Linksys Smart Wi-Fi / Velop Router Sync (Read-Only JNAP API)</h2>
+            <p style="color:var(--muted);font-size:0.88rem;margin-top:0;">
+                Connects over local HTTPS to your Linksys router's <code>/JNAP/</code> endpoint to pull all connected mesh clients,
+                authoritative MAC &harr; IP mappings, Linksys friendly names, connection band/node details, and UPnP / WAN port-forwarding posture.
+            </p>
+
+            <div class="form-grid">
+                <div style="background:var(--panel-alt);padding:1.1rem;border-radius:0.5rem;border:1px solid var(--border);">
+                    <h3 style="margin-top:0;font-size:0.98rem;">Sync Devices &amp; Linux Keyring Credential</h3>
+                    <div style="margin-bottom:0.85rem;font-size:0.84rem;">
+                        <span>Linux Keyring (Secret Service): </span>
+                        <span th:if="${keyringAvailable}" class="badge badge-ok">Available</span>
+                        <span th:if="${!keyringAvailable}" class="badge badge-muted">Unavailable</span>
+                        <span style="margin-left:0.5rem;">Router Password: </span>
+                        <span th:if="${keyringHasPassword}" class="badge badge-ok">Stored Encrypted in Keyring</span>
+                        <span th:if="${!keyringHasPassword}" class="badge sev-MEDIUM">Not Stored</span>
+                    </div>
+
+                    <form th:action="@{/router/sync}" method="post">
+                        <input type="hidden" name="returnTab" value="router">
+                        <div style="margin-bottom:0.75rem;">
+                            <label for="routerIp">Router Private LAN IP</label>
+                            <input id="routerIp" type="text" name="routerIp" required th:value="${routerIp}">
+                        </div>
+                        <div style="margin-bottom:0.75rem;">
+                            <label for="routerPassword">Linksys Router Admin Password</label>
+                            <input id="routerPassword" type="password" name="password" autocomplete="off"
+                                   th:placeholder="${keyringHasPassword ? 'Saved in Linux Keyring — leave blank to use stored secret' : 'Enter Linksys admin password'}">
+                        </div>
+                        <div th:if="${keyringAvailable}" style="margin-bottom:0.9rem;">
+                            <label style="display:flex;align-items:center;gap:0.5rem;color:var(--text);cursor:pointer;">
+                                <input type="checkbox" name="saveToKeyring" value="true" checked>
+                                <span>Save encrypted in <strong>Linux Keyring</strong> (never stored in SQLite or files)</span>
+                            </label>
+                        </div>
+                        <button type="submit" class="btn btn-primary">Sync Active Devices &amp; Names from Linksys</button>
+                    </form>
+
+                    <form th:if="${keyringHasPassword}" th:action="@{/router/keyring/delete}" method="post" style="margin-top:0.75rem;">
+                        <input type="hidden" name="routerIp" th:value="${routerIp}">
+                        <button type="submit" class="btn btn-sm">Remove Saved Password from Linux Keyring</button>
+                    </form>
+                </div>
+
+                <div style="background:var(--panel-alt);padding:1.1rem;border-radius:0.5rem;border:1px solid var(--border);">
+                    <h3 style="margin-top:0;font-size:0.98rem;">Latest Linksys Router Audit Snapshot</h3>
+                    <p th:if="${routerState == null}" style="color:var(--muted);font-size:0.86rem;margin:0;">
+                        No Linksys JNAP sync has been run yet. Enter your router admin password on the left and click
+                        <strong>Sync Active Devices &amp; Names from Linksys</strong>.
+                    </p>
+                    <table th:if="${routerState != null}">
+                        <tbody>
+                        <tr>
+                            <th>Router Model</th>
+                            <td th:text="${routerState.routerModel}">Linksys Router</td>
+                        </tr>
+                        <tr>
+                            <th>Firmware</th>
+                            <td><code th:text="${routerState.firmwareVersion != null ? routerState.firmwareVersion : '—'}"></code></td>
+                        </tr>
+                        <tr>
+                            <th>Active Mesh Devices Synced</th>
+                            <td><strong th:text="${routerState.activeDevicesSynced}">0</strong></td>
+                        </tr>
+                        <tr>
+                            <th>UPnP IGD Port Forwarding</th>
+                            <td>
+                                <span th:if="${routerState.upnpEnabled != null and routerState.upnpEnabled}" class="badge sev-MEDIUM">Enabled</span>
+                                <span th:if="${routerState.upnpEnabled != null and !routerState.upnpEnabled}" class="badge badge-ok">Disabled</span>
+                                <span th:if="${routerState.upnpEnabled == null}" style="color:var(--muted);">Unknown</span>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th>Active WAN Port Forwards</th>
+                            <td>
+                                <span th:if="${routerState.activePortForwardsSummary == null}" class="badge badge-ok">None</span>
+                                <code th:if="${routerState.activePortForwardsSummary != null}" th:text="${routerState.activePortForwardsSummary}"></code>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th>Last Synced</th>
+                            <td style="font-size:0.82rem;" th:text="${routerState.lastSyncedAt + ' — ' + routerState.lastStatus}"></td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
         </section>
     </div>
 
@@ -532,6 +679,34 @@
                     activateTab(saved, false);
                 }
             } catch (_) {}
+        }
+
+        const ackCheckbox = document.getElementById('toggle-show-acknowledged');
+        if (ackCheckbox) {
+            function syncAckVisibility(show, updateUrl) {
+                document.querySelectorAll('tr.finding-acknowledged').forEach(row => {
+                    row.style.display = show ? '' : 'none';
+                });
+                document.querySelectorAll('input.js-show-ack-input').forEach(inp => {
+                    inp.value = String(show);
+                });
+                const notice = document.getElementById('no-open-findings-notice');
+                const table = document.getElementById('findings-table');
+                if (notice && table) {
+                    notice.style.display = show ? 'none' : '';
+                    table.style.display = show ? '' : 'none';
+                }
+                if (updateUrl && window.history && window.history.replaceState) {
+                    const url = new URL(window.location.href);
+                    if (show) {
+                        url.searchParams.set('showAck', 'true');
+                    } else {
+                        url.searchParams.delete('showAck');
+                    }
+                    window.history.replaceState(null, '', url.toString());
+                }
+            }
+            ackCheckbox.addEventListener('change', () => syncAckVisibility(ackCheckbox.checked, true));
         }
     })();
 </script>

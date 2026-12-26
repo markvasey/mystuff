@@ -24,7 +24,7 @@ public class NetworkApiController {
     ) {
     }
 
-    public record FindingStatusRequest(FindingStatus status) {
+    public record FindingStatusRequest(FindingStatus status, String comment) {
     }
 
     public record EgressSourceRequest(
@@ -41,6 +41,21 @@ public class NetworkApiController {
     ) {
     }
 
+    public record RouterSyncRequest(
+            String routerIp,
+            String password,
+            boolean saveToKeyring
+    ) {
+    }
+
+    public record RouterStatusResponse(
+            String routerIp,
+            boolean keyringAvailable,
+            boolean passwordStoredInKeyring,
+            RouterAuditState routerState
+    ) {
+    }
+
     public record DeviceDetailResponse(
             DeviceRecord device,
             List<DeviceServiceRecord> services,
@@ -54,7 +69,8 @@ public class NetworkApiController {
     public record SummaryResponse(
             SecurityPostureSummary posture,
             List<ToolStatus> tools,
-            List<ScanRunRecord> recentScans
+            List<ScanRunRecord> recentScans,
+            RouterAuditState routerState
     ) {
     }
 
@@ -64,6 +80,8 @@ public class NetworkApiController {
     private final ToolDetectorService toolDetector;
     private final EgressIngestionService egressService;
     private final NucleiAuditService nucleiService;
+    private final LinksysJnapService linksysService;
+    private final KeyringCredentialStore keyringStore;
 
     public NetworkApiController(
             NetworkRepository repository,
@@ -71,7 +89,9 @@ public class NetworkApiController {
             SecurityAuditRulesEngine rulesEngine,
             ToolDetectorService toolDetector,
             EgressIngestionService egressService,
-            NucleiAuditService nucleiService
+            NucleiAuditService nucleiService,
+            LinksysJnapService linksysService,
+            KeyringCredentialStore keyringStore
     ) {
         this.repository = repository;
         this.scanService = scanService;
@@ -79,6 +99,8 @@ public class NetworkApiController {
         this.toolDetector = toolDetector;
         this.egressService = egressService;
         this.nucleiService = nucleiService;
+        this.linksysService = linksysService;
+        this.keyringStore = keyringStore;
     }
 
     @GetMapping("/summary")
@@ -87,7 +109,12 @@ public class NetworkApiController {
         List<SecurityFinding> findings = repository.findAllFindings();
         List<ToolStatus> tools = toolDetector.inspectAllTools();
         SecurityPostureSummary posture = rulesEngine.summarizePosture(devices, findings, tools);
-        return new SummaryResponse(posture, tools, repository.findRecentScanRuns(10));
+        return new SummaryResponse(
+                posture,
+                tools,
+                repository.findRecentScanRuns(10),
+                repository.findLatestRouterAuditState().orElse(null)
+        );
     }
 
     @GetMapping("/devices")
@@ -167,6 +194,45 @@ public class NetworkApiController {
         }
     }
 
+    @GetMapping("/router/status")
+    public RouterStatusResponse getRouterStatus(@RequestParam(defaultValue = "192.168.1.1") String routerIp) {
+        Optional<RouterAuditState> state = repository.findLatestRouterAuditState();
+        String effectiveIp = state.map(RouterAuditState::routerIp).orElse(routerIp);
+        return new RouterStatusResponse(
+                effectiveIp,
+                keyringStore.isAvailable(),
+                keyringStore.hasRouterPassword(effectiveIp),
+                state.orElse(null)
+        );
+    }
+
+    @PostMapping("/router/sync")
+    public ResponseEntity<?> syncRouter(@RequestBody(required = false) RouterSyncRequest req) {
+        String ip = (req != null && req.routerIp() != null && !req.routerIp().isBlank())
+                ? req.routerIp().trim()
+                : "192.168.1.1";
+        String pwd = req != null ? req.password() : null;
+        boolean save = req != null && req.saveToKeyring();
+        try {
+            ScanRunRecord run = linksysService.syncFromRouter(ip, pwd, save);
+            return ResponseEntity.ok(run);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @DeleteMapping("/router/keyring")
+    public ResponseEntity<Void> deleteRouterKeyringPassword(
+            @RequestParam(defaultValue = "192.168.1.1") String routerIp
+    ) {
+        keyringStore.deleteRouterPassword(routerIp);
+        return ResponseEntity.noContent().build();
+    }
+
     @GetMapping("/egress")
     public List<DeviceEgressDomainRecord> listTopEgressDomains() {
         return repository.findTopEgressDomains(200);
@@ -222,7 +288,9 @@ public class NetworkApiController {
             @RequestBody FindingStatusRequest req
     ) {
         try {
-            return ResponseEntity.ok(repository.updateFindingStatus(id, req.status(), Instant.now()));
+            return ResponseEntity.ok(
+                    repository.updateFindingStatus(id, req.status(), req.comment(), Instant.now())
+            );
         } catch (NoSuchElementException e) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
         }

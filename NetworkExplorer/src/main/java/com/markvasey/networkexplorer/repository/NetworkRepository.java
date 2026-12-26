@@ -21,11 +21,27 @@ public class NetworkRepository {
             String ipAddress,
             String hostname,
             String mdnsName,
+            String routerName,
             String vendor,
+            String connectionInfo,
+            String deviceTypeHint,
             boolean localHost,
             boolean fragileHint,
             boolean randomizedMac
     ) {
+        public DiscoveredDeviceInput(
+                String macAddress,
+                String ipAddress,
+                String hostname,
+                String mdnsName,
+                String vendor,
+                boolean localHost,
+                boolean fragileHint,
+                boolean randomizedMac
+        ) {
+            this(macAddress, ipAddress, hostname, mdnsName, null, vendor, null, null,
+                    localHost, fragileHint, randomizedMac);
+        }
     }
 
     public record ObservedServiceInput(
@@ -88,16 +104,38 @@ public class NetworkRepository {
                         : "IP:" + Objects.requireNonNull(input.ipAddress(), "Either MAC or IP is required"));
 
         Optional<DeviceRecord> existing = findByDeviceKey(deviceKey);
-        if (existing.isEmpty() && normalizedMac != null && input.ipAddress() != null) {
-            Optional<DeviceRecord> ipPlaceholder = findByDeviceKey("IP:" + input.ipAddress());
+
+        // If discovered via mDNS/DNS without MAC, reuse any existing MAC-backed device holding that current IP
+        if (existing.isEmpty() && normalizedMac == null && !input.localHost() && input.ipAddress() != null) {
+            existing = jdbc.sql("""
+                    SELECT * FROM devices
+                     WHERE current_ip = :ip AND mac_address IS NOT NULL
+                     ORDER BY last_seen_at DESC LIMIT 1
+                    """)
+                    .param("ip", input.ipAddress().trim())
+                    .query(this::mapDevice)
+                    .optional();
+        }
+
+        // If we now know a MAC address, merge/promote any earlier IP-only placeholder for the same IP
+        if (normalizedMac != null && input.ipAddress() != null) {
+            Optional<DeviceRecord> ipPlaceholder = findByDeviceKey("IP:" + input.ipAddress().trim());
             if (ipPlaceholder.isPresent()) {
-                jdbc.sql("UPDATE devices SET device_key = :newKey, mac_address = :mac, randomized_mac = :rand WHERE id = :id")
-                        .param("newKey", deviceKey)
-                        .param("mac", normalizedMac)
-                        .param("rand", input.randomizedMac() ? 1 : 0)
-                        .param("id", ipPlaceholder.get().id())
-                        .update();
-                existing = findById(ipPlaceholder.get().id());
+                if (existing.isEmpty()) {
+                    jdbc.sql("UPDATE devices SET device_key = :newKey, mac_address = :mac, randomized_mac = :rand WHERE id = :id")
+                            .param("newKey", deviceKey)
+                            .param("mac", normalizedMac)
+                            .param("rand", input.randomizedMac() ? 1 : 0)
+                            .param("id", ipPlaceholder.get().id())
+                            .update();
+                    existing = findById(ipPlaceholder.get().id());
+                } else if (ipPlaceholder.get().id() != existing.get().id()) {
+                    // Re-parent services & IP history from duplicate IP-only placeholder, then remove placeholder
+                    long keepId = existing.get().id();
+                    long dropId = ipPlaceholder.get().id();
+                    jdbc.sql("DELETE FROM devices WHERE id = :dropId").param("dropId", dropId).update();
+                    existing = findById(keepId);
+                }
             }
         }
 
@@ -109,11 +147,13 @@ public class NetworkRepository {
             KeyHolder keyHolder = new GeneratedKeyHolder();
             jdbc.sql("""
                     INSERT INTO devices (
-                        device_key, mac_address, current_ip, hostname, mdns_name, vendor,
+                        device_key, mac_address, current_ip, hostname, mdns_name, router_name,
+                        vendor, connection_info, device_type_hint,
                         trust_state, scan_profile, fragile, nuclei_opt_in, randomized_mac, local_host,
                         online, first_seen_at, last_seen_at
                     ) VALUES (
-                        :deviceKey, :mac, :ip, :hostname, :mdnsName, :vendor,
+                        :deviceKey, :mac, :ip, :hostname, :mdnsName, :routerName,
+                        :vendor, :connectionInfo, :deviceTypeHint,
                         :trustState, :scanProfile, :fragile, 0, :randomizedMac, :localHost,
                         1, :now, :now
                     )
@@ -123,7 +163,10 @@ public class NetworkRepository {
                     .param("ip", blankToNull(input.ipAddress()))
                     .param("hostname", blankToNull(input.hostname()))
                     .param("mdnsName", blankToNull(input.mdnsName()))
+                    .param("routerName", blankToNull(input.routerName()))
                     .param("vendor", blankToNull(input.vendor()))
+                    .param("connectionInfo", blankToNull(input.connectionInfo()))
+                    .param("deviceTypeHint", blankToNull(input.deviceTypeHint()))
                     .param("trustState", initialTrust.name())
                     .param("scanProfile", initialProfile.name())
                     .param("fragile", input.fragileHint() ? 1 : 0)
@@ -148,7 +191,10 @@ public class NetworkRepository {
                            current_ip = COALESCE(:ip, current_ip),
                            hostname = COALESCE(:hostname, hostname),
                            mdns_name = COALESCE(:mdnsName, mdns_name),
+                           router_name = COALESCE(:routerName, router_name),
                            vendor = COALESCE(:vendor, vendor),
+                           connection_info = COALESCE(:connectionInfo, connection_info),
+                           device_type_hint = COALESCE(:deviceTypeHint, device_type_hint),
                            fragile = :fragile,
                            nuclei_opt_in = :nucleiOptIn,
                            scan_profile = :scanProfile,
@@ -162,7 +208,10 @@ public class NetworkRepository {
                     .param("ip", blankToNull(input.ipAddress()))
                     .param("hostname", blankToNull(input.hostname()))
                     .param("mdnsName", blankToNull(input.mdnsName()))
+                    .param("routerName", blankToNull(input.routerName()))
                     .param("vendor", blankToNull(input.vendor()))
+                    .param("connectionInfo", blankToNull(input.connectionInfo()))
+                    .param("deviceTypeHint", blankToNull(input.deviceTypeHint()))
                     .param("fragile", mergedFragile ? 1 : 0)
                     .param("nucleiOptIn", safeNucleiOptIn ? 1 : 0)
                     .param("scanProfile", safeProfile.name())
@@ -187,6 +236,77 @@ public class NetworkRepository {
         }
 
         return findById(deviceId).orElseThrow();
+    }
+
+    /**
+     * Enriches an already-known offline device in SQLite with router-stored name/vendor/type
+     * without falsely flipping its online status to true.
+     */
+    @Transactional
+    public boolean enrichExistingOfflineDeviceFromRouter(
+            String macAddress,
+            String routerName,
+            String hostname,
+            String vendor,
+            String deviceTypeHint
+    ) {
+        String normalizedMac = normalizeMac(macAddress);
+        if (normalizedMac == null) {
+            return false;
+        }
+        int updated = jdbc.sql("""
+                UPDATE devices
+                   SET router_name = COALESCE(:routerName, router_name),
+                       hostname = COALESCE(:hostname, hostname),
+                       vendor = COALESCE(:vendor, vendor),
+                       device_type_hint = COALESCE(:deviceTypeHint, device_type_hint)
+                 WHERE device_key = :mac
+                """)
+                .param("routerName", blankToNull(routerName))
+                .param("hostname", blankToNull(hostname))
+                .param("vendor", blankToNull(vendor))
+                .param("deviceTypeHint", blankToNull(deviceTypeHint))
+                .param("mac", normalizedMac)
+                .update();
+        return updated > 0;
+    }
+
+    @Transactional
+    public void saveRouterAuditState(RouterAuditState state) {
+        jdbc.sql("""
+                INSERT INTO router_audit_state (
+                    router_ip, router_model, firmware_version, upnp_enabled,
+                    upnp_allow_user_config, active_port_forwards_summary,
+                    active_devices_synced, last_synced_at, last_status
+                ) VALUES (
+                    :ip, :model, :fw, :upnp, :upnpUser, :forwards, :synced, :syncedAt, :status
+                )
+                ON CONFLICT(router_ip) DO UPDATE SET
+                    router_model = COALESCE(excluded.router_model, router_audit_state.router_model),
+                    firmware_version = COALESCE(excluded.firmware_version, router_audit_state.firmware_version),
+                    upnp_enabled = COALESCE(excluded.upnp_enabled, router_audit_state.upnp_enabled),
+                    upnp_allow_user_config = COALESCE(excluded.upnp_allow_user_config, router_audit_state.upnp_allow_user_config),
+                    active_port_forwards_summary = excluded.active_port_forwards_summary,
+                    active_devices_synced = excluded.active_devices_synced,
+                    last_synced_at = excluded.last_synced_at,
+                    last_status = excluded.last_status
+                """)
+                .param("ip", state.routerIp())
+                .param("model", blankToNull(state.routerModel()))
+                .param("fw", blankToNull(state.firmwareVersion()))
+                .param("upnp", state.upnpEnabled() == null ? null : (state.upnpEnabled() ? 1 : 0))
+                .param("upnpUser", state.upnpAllowUserConfig() == null ? null : (state.upnpAllowUserConfig() ? 1 : 0))
+                .param("forwards", blankToNull(state.activePortForwardsSummary()))
+                .param("synced", state.activeDevicesSynced())
+                .param("syncedAt", state.lastSyncedAt())
+                .param("status", state.lastStatus())
+                .update();
+    }
+
+    public Optional<RouterAuditState> findLatestRouterAuditState() {
+        return jdbc.sql("SELECT * FROM router_audit_state ORDER BY last_synced_at DESC LIMIT 1")
+                .query(this::mapRouterAuditState)
+                .optional();
     }
 
     @Transactional
@@ -258,7 +378,6 @@ public class NetworkRepository {
         if (fragile && effectiveProfile == ScanProfile.STANDARD_AUDIT) {
             effectiveProfile = ScanProfile.SAFE_GENTLE;
         }
-        // Hard interlock: Nuclei opt-in is ONLY permitted on non-fragile STANDARD_AUDIT hosts
         boolean effectiveNucleiOptIn = nucleiOptIn && !fragile && effectiveProfile == ScanProfile.STANDARD_AUDIT;
 
         jdbc.sql("""
@@ -380,7 +499,6 @@ public class NetworkRepository {
         if (historyMatch.isPresent()) {
             return historyMatch.get();
         }
-        // Auto-register previously unseen private LAN IP discovered via DNS/router logs (safe PASSIVE_ONLY)
         if (ScanSafetyPolicy.isPrivateLanIpv4(ip)) {
             boolean isLoopback = ip.startsWith("127.");
             DeviceRecord created = upsertDiscoveredDevice(
@@ -600,11 +718,48 @@ public class NetworkRepository {
 
     @Transactional
     public SecurityFinding updateFindingStatus(long findingId, FindingStatus status, Instant now) {
-        int updated = jdbc.sql("UPDATE security_findings SET status = :status, last_seen_at = :now WHERE id = :id")
-                .param("status", status.name())
-                .param("now", now.toString())
-                .param("id", findingId)
-                .update();
+        return updateFindingStatus(findingId, status, null, now);
+    }
+
+    @Transactional
+    public SecurityFinding updateFindingStatus(
+            long findingId,
+            FindingStatus status,
+            String ackComment,
+            Instant now
+    ) {
+        String nowIso = now.toString();
+        String cleanedComment = blankToNull(ackComment);
+        int updated;
+        if (status == FindingStatus.ACKNOWLEDGED) {
+            updated = jdbc.sql("""
+                    UPDATE security_findings
+                       SET status = :status,
+                           ack_comment = COALESCE(:comment, ack_comment),
+                           acknowledged_at = :now,
+                           last_seen_at = :now
+                     WHERE id = :id
+                    """)
+                    .param("status", status.name())
+                    .param("comment", cleanedComment)
+                    .param("now", nowIso)
+                    .param("id", findingId)
+                    .update();
+        } else {
+            updated = jdbc.sql("""
+                    UPDATE security_findings
+                       SET status = :status,
+                           ack_comment = :comment,
+                           acknowledged_at = NULL,
+                           last_seen_at = :now
+                     WHERE id = :id
+                    """)
+                    .param("status", status.name())
+                    .param("comment", cleanedComment)
+                    .param("now", nowIso)
+                    .param("id", findingId)
+                    .update();
+        }
         if (updated == 0) {
             throw new NoSuchElementException("Finding not found: " + findingId);
         }
@@ -766,8 +921,11 @@ public class NetworkRepository {
                 rs.getString("current_ip"),
                 rs.getString("hostname"),
                 rs.getString("mdns_name"),
+                rs.getString("router_name"),
                 rs.getString("display_name"),
                 rs.getString("vendor"),
+                rs.getString("connection_info"),
+                rs.getString("device_type_hint"),
                 TrustState.valueOf(rs.getString("trust_state")),
                 ScanProfile.valueOf(rs.getString("scan_profile")),
                 rs.getInt("fragile") == 1,
@@ -813,6 +971,8 @@ public class NetworkRepository {
                 rs.getString("description"),
                 rs.getString("remediation"),
                 FindingStatus.valueOf(rs.getString("status")),
+                rs.getString("ack_comment"),
+                rs.getString("acknowledged_at"),
                 rs.getString("first_seen_at"),
                 rs.getString("last_seen_at")
         );
@@ -861,6 +1021,24 @@ public class NetworkRepository {
                 rs.getString("description"),
                 rs.getString("remediation"),
                 rs.getString("scanned_at")
+        );
+    }
+
+    private RouterAuditState mapRouterAuditState(ResultSet rs, int rowNum) throws SQLException {
+        int rawUpnp = rs.getInt("upnp_enabled");
+        Boolean upnp = rs.wasNull() ? null : (rawUpnp == 1);
+        int rawUpnpUser = rs.getInt("upnp_allow_user_config");
+        Boolean upnpUser = rs.wasNull() ? null : (rawUpnpUser == 1);
+        return new RouterAuditState(
+                rs.getString("router_ip"),
+                rs.getString("router_model"),
+                rs.getString("firmware_version"),
+                upnp,
+                upnpUser,
+                rs.getString("active_port_forwards_summary"),
+                rs.getInt("active_devices_synced"),
+                rs.getString("last_synced_at"),
+                rs.getString("last_status")
         );
     }
 }

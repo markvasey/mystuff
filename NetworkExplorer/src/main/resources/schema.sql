@@ -5,8 +5,11 @@ CREATE TABLE IF NOT EXISTS devices (
     current_ip TEXT,
     hostname TEXT,
     mdns_name TEXT,
+    router_name TEXT,
     display_name TEXT,
     vendor TEXT,
+    connection_info TEXT,
+    device_type_hint TEXT,
     trust_state TEXT NOT NULL DEFAULT 'NEW',
     scan_profile TEXT NOT NULL DEFAULT 'SAFE_GENTLE',
     fragile INTEGER NOT NULL DEFAULT 0,
@@ -63,6 +66,8 @@ CREATE TABLE IF NOT EXISTS security_findings (
     description TEXT NOT NULL,
     remediation TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'OPEN',
+    ack_comment TEXT,
+    acknowledged_at TEXT,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     FOREIGN KEY(device_id) REFERENCES devices(id) ON DELETE CASCADE
@@ -127,3 +132,15 @@ CREATE TABLE IF NOT EXISTS nuclei_findings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_nuclei_device ON nuclei_findings(device_id, scanned_at DESC);
+
+CREATE TABLE IF NOT EXISTS router_audit_state (
+    router_ip TEXT PRIMARY KEY,
+    router_model TEXT,
+    firmware_version TEXT,
+    upnp_enabled INTEGER,
+    upnp_allow_user_config INTEGER,
+    active_port_forwards_summary TEXT,
+    active_devices_synced INTEGER NOT NULL DEFAULT 0,
+    last_synced_at TEXT,
+    last_status TEXT
+);

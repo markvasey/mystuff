@@ -27,6 +27,16 @@ public class SecurityAuditRulesEngine {
             List<DeviceEgressDomainRecord> egressDomains,
             List<NucleiFindingRecord> nucleiFindings
     ) {
+        return evaluateAll(devices, activeServices, egressDomains, nucleiFindings, null);
+    }
+
+    public List<FindingInput> evaluateAll(
+            List<DeviceRecord> devices,
+            List<DeviceServiceRecord> activeServices,
+            List<DeviceEgressDomainRecord> egressDomains,
+            List<NucleiFindingRecord> nucleiFindings,
+            RouterAuditState routerState
+    ) {
         Map<Long, List<DeviceServiceRecord>> servicesByDevice = activeServices.stream()
                 .collect(Collectors.groupingBy(DeviceServiceRecord::deviceId));
         Map<Long, List<DeviceEgressDomainRecord>> egressByDevice = egressDomains.stream()
@@ -290,6 +300,41 @@ public class SecurityAuditRulesEngine {
                         "Web-admin misconfiguration on " + device.effectiveName() + ": " + nf.name(),
                         (nf.description() != null ? nf.description() : nf.templateId()) + " (Endpoint: " + nf.matchedUrl() + ")",
                         nf.remediation() != null ? nf.remediation() : "Harden web administration settings and restrict access."
+                ));
+            }
+        }
+
+        // 13. Router JNAP Posture Findings (UPnP IGD & WAN Port Forwards)
+        if (routerState != null) {
+            Long routerDeviceId = devices.stream()
+                    .filter(d -> Objects.equals(d.currentIp(), routerState.routerIp()))
+                    .map(DeviceRecord::id)
+                    .findFirst()
+                    .orElse(null);
+
+            if (Boolean.TRUE.equals(routerState.upnpEnabled()) && Boolean.TRUE.equals(routerState.upnpAllowUserConfig())) {
+                findings.add(new FindingInput(
+                        routerDeviceId,
+                        "ROUTER_UPNP_ENABLED:" + routerState.routerIp(),
+                        "ROUTER_HARDENING",
+                        "ROUTER_UPNP_ENABLED",
+                        FindingSeverity.MEDIUM,
+                        "UPnP automatic port-forwarding is enabled on " + routerState.routerModel(),
+                        "Router " + routerState.routerIp() + " allows LAN devices to open external WAN port-forwards via UPnP IGD.",
+                        "In Linksys Smart Wi-Fi (Security -> Apps and Gaming -> UPnP), uncheck 'Allow users to configure' or disable UPnP completely unless required by gaming consoles."
+                ));
+            }
+
+            if (routerState.activePortForwardsSummary() != null && !routerState.activePortForwardsSummary().isBlank()) {
+                findings.add(new FindingInput(
+                        routerDeviceId,
+                        "ROUTER_WAN_FORWARDS:" + routerState.routerIp(),
+                        "ROUTER_HARDENING",
+                        "ROUTER_WAN_PORT_FORWARD",
+                        FindingSeverity.HIGH,
+                        "Active external WAN port-forwarding rule(s) on " + routerState.routerModel(),
+                        "Enabled WAN port forwards: " + routerState.activePortForwardsSummary(),
+                        "Review Security -> Apps and Gaming in Linksys Smart Wi-Fi and disable any WAN port-forwarding rules that are no longer actively needed—especially never forward ports to legacy NAS or IoT devices."
                 ));
             }
         }

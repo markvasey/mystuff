@@ -237,6 +237,101 @@ class ScanSafetyAndParsersTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void parsesLinksysJnapDevicesRouterInfoUpnpPortForwardsAndReverseDnsPtr() {
+        String deviceInfoJson = """
+                {
+                  "result": "OK",
+                  "output": {
+                    "manufacturer": "Linksys",
+                    "modelNumber": "MX56CF",
+                    "description": "Linksys Velop 6SP",
+                    "firmwareVersion": "1.0.2.216802"
+                  }
+                }
+                """;
+        var info = LinksysJnapParsers.parseDeviceInfo(deviceInfoJson).orElseThrow();
+        assertThat(info.modelSummary()).isEqualTo("Linksys MX56CF (Linksys Velop 6SP)");
+        assertThat(info.firmwareVersion()).isEqualTo("1.0.2.216802");
+
+        String getDevicesJson = """
+                {
+                  "result": "OK",
+                  "output": {
+                    "devices": [
+                      {
+                        "deviceID": "node-1",
+                        "nodeType": "Master",
+                        "isAuthority": true,
+                        "friendlyName": "Hallway Velop",
+                        "model": {"deviceType": "Infrastructure", "manufacturer": "Linksys", "modelNumber": "MX56CF"},
+                        "knownInterfaces": [{"macAddress": "80:69:1a:00:11:22", "interfaceType": "Wired"}],
+                        "connections": [{"macAddress": "80:69:1a:00:11:22", "ipAddress": "192.168.1.1"}]
+                      },
+                      {
+                        "deviceID": "cam-1",
+                        "friendlyName": "Network Device",
+                        "model": {"deviceType": "Camera", "manufacturer": "TP-Link"},
+                        "unit": {"hostName": "TapoGarden.local", "operatingSystem": "Embedded"},
+                        "properties": [{"name": "userDeviceName", "value": "Back Garden Camera"}],
+                        "knownInterfaces": [{"macAddress": "6c:5a:b0:11:22:33", "interfaceType": "Wireless", "band": "2.4GHz"}],
+                        "connections": [{"macAddress": "6c:5a:b0:11:22:33", "ipAddress": "192.168.1.16", "parentDeviceID": "node-1", "isGuest": false}]
+                      },
+                      {
+                        "deviceID": "old-guest",
+                        "friendlyName": "Visiting Laptop",
+                        "model": {"manufacturer": "Dell"},
+                        "knownInterfaces": [{"macAddress": "aa:bb:cc:44:55:66", "interfaceType": "Wireless"}],
+                        "connections": []
+                      }
+                    ]
+                  }
+                }
+                """;
+        var parsedDevices = LinksysJnapParsers.parseGetDevices(getDevicesJson);
+        assertThat(parsedDevices).hasSize(3);
+        var cam = parsedDevices.stream().filter(d -> "192.168.1.16".equals(d.ipAddress())).findFirst().orElseThrow();
+        assertThat(cam.routerFriendlyName()).isEqualTo("Back Garden Camera");
+        assertThat(cam.macAddress()).isEqualTo("6C:5A:B0:11:22:33");
+        assertThat(cam.connectionInfo()).isEqualTo("Wireless 2.4GHz (via Hallway Velop)");
+        assertThat(cam.activeConnected()).isTrue();
+
+        var offline = parsedDevices.stream().filter(d -> "AA:BB:CC:44:55:66".equals(d.macAddress())).findFirst().orElseThrow();
+        assertThat(offline.activeConnected()).isFalse();
+        assertThat(offline.routerFriendlyName()).isEqualTo("Visiting Laptop");
+
+        assertThatThrownBy(() -> LinksysJnapParsers.parseGetDevices("{\"result\":\"_ErrorUnauthorized\"}"))
+                .isInstanceOf(SecurityException.class);
+
+        var upnp = LinksysJnapParsers.parseUpnpSettings("{\"result\":\"OK\",\"output\":{\"isUPnPEnabled\":true,\"canUsersConfigure\":true}}").orElseThrow();
+        assertThat(upnp.upnpEnabled()).isTrue();
+        assertThat(upnp.allowUsersConfigure()).isTrue();
+
+        String singleFw = """
+                {"result":"OK","output":{"rules":[
+                  {"isEnabled":true,"description":"TestNAS","protocol":"TCP","externalPort":8080,"internalPort":80,"internalServerIPAddress":"192.168.1.200"},
+                  {"isEnabled":false,"description":"OldRule","protocol":"TCP","externalPort":21,"internalPort":21,"internalServerIPAddress":"192.168.1.200"}
+                ]}}
+                """;
+        assertThat(LinksysJnapParsers.parseEnabledPortForwards(singleFw, null))
+                .containsExactly("WAN 8080/TCP -> 192.168.1.200:80 (TestNAS)");
+
+        // Reverse DNS PTR parser & IPv4-mapped IPv6 loopback bind classification
+        String getentOut = """
+                192.168.1.16      TapoGarden.isp.example
+                192.168.1.193     TL-WA901ND.isp.example
+                """;
+        assertThat(CliOutputParsers.parseGetentHosts(getentOut))
+                .containsEntry("192.168.1.16", "TapoGarden")
+                .containsEntry("192.168.1.193", "TL-WA901ND");
+
+        String ssMappedLoopback = "tcp LISTEN 0 128 [::ffff:127.0.0.1]:8082 *:* users:((\"java\",pid=99,fd=10))\n";
+        assertThat(CliOutputParsers.parseSsListeners(ssMappedLoopback))
+                .singleElement()
+                .extracting(ObservedServiceInput::bindScope)
+                .isEqualTo("LOOPBACK_ONLY");
+    }
+
     private static DeviceRecord sampleDevice(String ip, ScanProfile profile, boolean fragile, boolean nucleiOptIn) {
         return new DeviceRecord(
                 1L, "AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:FF", ip,

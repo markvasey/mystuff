@@ -23,6 +23,8 @@ public class DashboardController {
     private final ToolDetectorService toolDetector;
     private final EgressIngestionService egressService;
     private final NucleiAuditService nucleiService;
+    private final LinksysJnapService linksysService;
+    private final KeyringCredentialStore keyringStore;
 
     public DashboardController(
             NetworkRepository repository,
@@ -30,7 +32,9 @@ public class DashboardController {
             SecurityAuditRulesEngine rulesEngine,
             ToolDetectorService toolDetector,
             EgressIngestionService egressService,
-            NucleiAuditService nucleiService
+            NucleiAuditService nucleiService,
+            LinksysJnapService linksysService,
+            KeyringCredentialStore keyringStore
     ) {
         this.repository = repository;
         this.scanService = scanService;
@@ -38,10 +42,16 @@ public class DashboardController {
         this.toolDetector = toolDetector;
         this.egressService = egressService;
         this.nucleiService = nucleiService;
+        this.linksysService = linksysService;
+        this.keyringStore = keyringStore;
     }
 
     @GetMapping({"/", "/dashboard"})
-    public String dashboard(@RequestParam(defaultValue = "findings") String tab, Model model) {
+    public String dashboard(
+            @RequestParam(defaultValue = "findings") String tab,
+            @RequestParam(defaultValue = "false") boolean showAck,
+            Model model
+    ) {
         String normalizedTab = normalizeTab(tab);
         List<DeviceRecord> devices = repository.findAllDevices();
         List<DeviceServiceRecord> activeServices = repository.findAllActiveServices();
@@ -57,10 +67,23 @@ public class DashboardController {
         List<SecurityFinding> actionableFindings = findings.stream()
                 .filter(f -> f.status() != FindingStatus.RESOLVED)
                 .toList();
+        long openFindingsCount = actionableFindings.stream()
+                .filter(f -> f.status() == FindingStatus.OPEN)
+                .count();
+        long acknowledgedFindingsCount = actionableFindings.stream()
+                .filter(f -> f.status() == FindingStatus.ACKNOWLEDGED)
+                .count();
 
         long installedToolsCount = tools.stream().filter(ToolStatus::installed).count();
+        Optional<RouterAuditState> routerState = repository.findLatestRouterAuditState();
+        String routerIp = routerState.map(RouterAuditState::routerIp).orElse("192.168.1.1");
+        boolean keyringAvailable = keyringStore.isAvailable();
+        boolean keyringHasPassword = keyringAvailable && keyringStore.hasRouterPassword(routerIp);
 
         model.addAttribute("activeTab", normalizedTab);
+        model.addAttribute("showAcknowledged", showAck);
+        model.addAttribute("openFindingsCount", openFindingsCount);
+        model.addAttribute("acknowledgedFindingsCount", acknowledgedFindingsCount);
         model.addAttribute("installedToolsCount", installedToolsCount);
         model.addAttribute("posture", posture);
         model.addAttribute("devices", devices);
@@ -70,8 +93,12 @@ public class DashboardController {
         model.addAttribute("egressDomains", repository.findTopEgressDomains(40));
         model.addAttribute("egressSources", repository.findAllEgressSources());
         model.addAttribute("egressSourceTypes", EgressSourceType.values());
+        model.addAttribute("routerState", routerState.orElse(null));
+        model.addAttribute("routerIp", routerIp);
+        model.addAttribute("keyringAvailable", keyringAvailable);
+        model.addAttribute("keyringHasPassword", keyringHasPassword);
         model.addAttribute("tools", tools);
-        model.addAttribute("recentScans", repository.findRecentScanRuns(8));
+        model.addAttribute("recentScans", repository.findRecentScanRuns(10));
         return "dashboard";
     }
 
@@ -108,6 +135,34 @@ public class DashboardController {
         ScanRunRecord run = scanService.runSafeNetworkAudit();
         redirect.addFlashAttribute("bannerMessage", run.summary());
         return "redirect:/dashboard";
+    }
+
+    @PostMapping("/router/sync")
+    public String syncLinksysRouter(
+            @RequestParam(defaultValue = "192.168.1.1") String routerIp,
+            @RequestParam(required = false) String password,
+            @RequestParam(defaultValue = "false") boolean saveToKeyring,
+            @RequestParam(defaultValue = "router") String returnTab,
+            RedirectAttributes redirect
+    ) {
+        try {
+            ScanRunRecord run = linksysService.syncFromRouter(routerIp, password, saveToKeyring);
+            redirect.addFlashAttribute("bannerMessage", run.summary());
+        } catch (Exception e) {
+            redirect.addFlashAttribute("bannerMessage", e.getMessage());
+        }
+        return "redirect:/dashboard?tab=" + normalizeTab(returnTab);
+    }
+
+    @PostMapping("/router/keyring/delete")
+    public String clearRouterKeyringPassword(
+            @RequestParam(defaultValue = "192.168.1.1") String routerIp,
+            RedirectAttributes redirect
+    ) {
+        keyringStore.deleteRouterPassword(routerIp);
+        redirect.addFlashAttribute("bannerMessage",
+                "Removed stored Linksys router password for " + routerIp + " from Linux Keyring.");
+        return "redirect:/dashboard?tab=router";
     }
 
     @PostMapping("/devices/{id}/governance")
@@ -206,15 +261,17 @@ public class DashboardController {
     public String changeFindingStatus(
             @PathVariable long id,
             @RequestParam FindingStatus status,
+            @RequestParam(required = false) String comment,
+            @RequestParam(defaultValue = "false") boolean showAck,
             @RequestParam(required = false) String returnTo,
             RedirectAttributes redirect
     ) {
-        repository.updateFindingStatus(id, status, Instant.now());
+        repository.updateFindingStatus(id, status, comment, Instant.now());
         redirect.addFlashAttribute("bannerMessage", "Updated finding #" + id + " to " + status + ".");
         if (returnTo != null && returnTo.startsWith("/")) {
             return "redirect:" + returnTo;
         }
-        return "redirect:/dashboard?tab=findings";
+        return "redirect:/dashboard?tab=findings" + (showAck ? "&showAck=true" : "");
     }
 
     private static String normalizeTab(String raw) {
@@ -222,7 +279,7 @@ public class DashboardController {
             return "findings";
         }
         return switch (raw.trim().toLowerCase(Locale.ROOT)) {
-            case "devices", "egress", "logs", "tools" -> raw.trim().toLowerCase(Locale.ROOT);
+            case "devices", "router", "egress", "logs", "tools" -> raw.trim().toLowerCase(Locale.ROOT);
             default -> "findings";
         };
     }

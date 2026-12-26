@@ -126,7 +126,9 @@ public class NetworkScanService {
         List<DeviceServiceRecord> activeServices = repository.findAllActiveServices();
         List<DeviceEgressDomainRecord> egressDomains = repository.findAllEgressDomains();
         List<NucleiFindingRecord> nucleiFindings = repository.findAllNucleiFindings();
-        List<FindingInput> evaluated = rulesEngine.evaluateAll(devices, activeServices, egressDomains, nucleiFindings);
+        Optional<RouterAuditState> routerState = repository.findLatestRouterAuditState();
+        List<FindingInput> evaluated = rulesEngine.evaluateAll(
+                devices, activeServices, egressDomains, nucleiFindings, routerState.orElse(null));
         Set<String> keys = evaluated.stream().map(FindingInput::findingKey).collect(Collectors.toSet());
         repository.syncFindings(keys, evaluated, now);
         return repository.findFindingsByStatus(FindingStatus.OPEN).size();
@@ -168,7 +170,7 @@ public class NetworkScanService {
         Optional<String> arpScanBin = toolDetector.arpScanBinary();
         if (arpScanBin.isPresent()) {
             CommandRunner.CommandResult arpScanRes = commandRunner.run(
-                    List.of(arpScanBin.get(), "--localnet", "-q"), commandTimeout);
+                    List.of(arpScanBin.get(), "--localnet"), commandTimeout);
             if (arpScanRes.isSuccess()) {
                 for (ArpEntry entry : CliOutputParsers.parseArpScan(arpScanRes.stdout())) {
                     arpByIp.put(entry.ipAddress(), entry);
@@ -195,11 +197,13 @@ public class NetworkScanService {
             }
         }
 
-        // 4. Merge ARP + mDNS by IP and upsert into SQLite
+        // 4. Merge ARP + mDNS + Reverse-DNS PTR by IP and upsert into SQLite
         Set<String> allRemoteIps = new LinkedHashSet<>();
         allRemoteIps.addAll(arpByIp.keySet());
         allRemoteIps.addAll(mdnsByIp.keySet());
         allRemoteIps.remove(localIp);
+
+        Map<String, String> ptrHostnames = resolveReverseDnsHostnames(allRemoteIps);
 
         for (String ip : allRemoteIps) {
             ArpEntry arp = arpByIp.get(ip);
@@ -213,7 +217,7 @@ public class NetworkScanService {
                     .map(MdnsAdvertisement::hostname)
                     .filter(Objects::nonNull)
                     .findFirst()
-                    .orElse(null);
+                    .orElseGet(() -> ptrHostnames.get(ip));
             String friendlyMdns = mdnsList.stream()
                     .map(MdnsAdvertisement::friendlyName)
                     .filter(Objects::nonNull)
@@ -320,6 +324,29 @@ public class NetworkScanService {
             }
         }
         return found;
+    }
+
+    private Map<String, String> resolveReverseDnsHostnames(Collection<String> ips) {
+        if (ips == null || ips.isEmpty()) {
+            return Map.of();
+        }
+        Optional<String> getentBin = toolDetector.findBinary(List.of("/usr/bin/getent", "/bin/getent"));
+        if (getentBin.isEmpty()) {
+            return Map.of();
+        }
+        List<String> cmd = new ArrayList<>();
+        cmd.add(getentBin.get());
+        cmd.add("hosts");
+        for (String ip : ips) {
+            if (ScanSafetyPolicy.isValidIpv4(ip)) {
+                cmd.add(ip);
+            }
+        }
+        if (cmd.size() <= 2) {
+            return Map.of();
+        }
+        CommandRunner.CommandResult res = commandRunner.run(cmd, Duration.ofSeconds(4));
+        return CliOutputParsers.parseGetentHosts(res.stdout());
     }
 
     private String resolveLocalHostname() {

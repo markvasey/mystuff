@@ -20,6 +20,10 @@ if [ ! -f "$JAR" ]; then
   ./mvnw package -DskipTests
 fi
 
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/$(id -u)/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+fi
+
 nohup "$JAVA_HOME/bin/java" --enable-native-access=ALL-UNNAMED -jar "$JAR" > logs/network-explorer.log 2>&1 &
 echo $! > network-explorer.pid
 echo "Started NetworkExplorer (PID $(cat network-explorer.pid)) -> http://127.0.0.1:${PORT:-8082}/dashboard"

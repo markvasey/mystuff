@@ -7,8 +7,11 @@ public record DeviceRecord(
         String currentIp,
         String hostname,
         String mdnsName,
+        String routerName,
         String displayName,
         String vendor,
+        String connectionInfo,
+        String deviceTypeHint,
         TrustState trustState,
         ScanProfile scanProfile,
         boolean fragile,
@@ -21,9 +24,38 @@ public record DeviceRecord(
         String lastSeenAt,
         String notes
 ) {
+    public DeviceRecord(
+            long id,
+            String deviceKey,
+            String macAddress,
+            String currentIp,
+            String hostname,
+            String mdnsName,
+            String displayName,
+            String vendor,
+            TrustState trustState,
+            ScanProfile scanProfile,
+            boolean fragile,
+            boolean nucleiOptIn,
+            boolean randomizedMac,
+            boolean localHost,
+            boolean online,
+            String baselineApprovedAt,
+            String firstSeenAt,
+            String lastSeenAt,
+            String notes
+    ) {
+        this(id, deviceKey, macAddress, currentIp, hostname, mdnsName, null, displayName, vendor,
+                null, null, trustState, scanProfile, fragile, nucleiOptIn, randomizedMac,
+                localHost, online, baselineApprovedAt, firstSeenAt, lastSeenAt, notes);
+    }
+
     public String effectiveName() {
         if (displayName != null && !displayName.isBlank()) {
             return displayName;
+        }
+        if (routerName != null && !routerName.isBlank()) {
+            return routerName;
         }
         if (mdnsName != null && !mdnsName.isBlank()) {
             return mdnsName;

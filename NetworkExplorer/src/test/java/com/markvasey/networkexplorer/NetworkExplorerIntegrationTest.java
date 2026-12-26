@@ -3,6 +3,8 @@ package com.markvasey.networkexplorer;
 import com.markvasey.networkexplorer.model.*;
 import com.markvasey.networkexplorer.repository.NetworkRepository;
 import com.markvasey.networkexplorer.service.CommandRunner;
+import com.markvasey.networkexplorer.service.KeyringCredentialStore;
+import com.markvasey.networkexplorer.service.LinksysJnapService;
 import com.markvasey.networkexplorer.service.ToolDetectorService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -60,12 +62,19 @@ class NetworkExplorerIntegrationTest {
     @MockitoBean
     private CommandRunner commandRunner;
 
+    @MockitoBean
+    private KeyringCredentialStore keyringStore;
+
+    @MockitoBean
+    private LinksysJnapService.JnapTransport jnapTransport;
+
     private final List<List<String>> executedCommands = new ArrayList<>();
     private String routerNmapXml;
     private String nucleiJsonlOutput;
 
     @BeforeEach
     void setUp() {
+        jdbc.sql("DELETE FROM router_audit_state").update();
         jdbc.sql("DELETE FROM nuclei_findings").update();
         jdbc.sql("DELETE FROM device_egress_domains").update();
         jdbc.sql("DELETE FROM egress_sources").update();
@@ -82,6 +91,10 @@ class NetworkExplorerIntegrationTest {
         when(toolDetector.arpScanBinary()).thenReturn(Optional.empty());
         when(toolDetector.nmapBinary()).thenReturn(Optional.of("/usr/bin/nmap"));
         when(toolDetector.nucleiBinary()).thenReturn(Optional.of("/usr/local/bin/nuclei"));
+        when(toolDetector.findBinary(any())).thenReturn(Optional.empty());
+        when(keyringStore.isAvailable()).thenReturn(true);
+        when(keyringStore.hasRouterPassword(any())).thenReturn(false);
+        when(keyringStore.retrieveRouterPassword(any())).thenReturn(Optional.empty());
         when(toolDetector.inspectAllTools()).thenReturn(List.of(
                 new ToolStatus("ip", true, "/usr/sbin/ip", "ARP cache", ""),
                 new ToolStatus("nmap", true, "/usr/bin/nmap", "Safe port audit", ""),
@@ -473,5 +486,204 @@ class NetworkExplorerIntegrationTest {
                 .andReturn().getResponse().getContentAsString();
         assertThat(toolsHtml).containsPattern("id=\"tab-panel-tools\"\\s+class=\"tab-panel\\s+active\"");
         assertThat(toolsHtml).doesNotContainPattern("id=\"tab-panel-logs\"\\s+class=\"tab-panel\\s+active\"");
+
+        // Verify numeric ID column (#<id>) renders as Column 1 in both Findings and Device Inventory tables
+        mockMvc.perform(post("/api/scans/safe-audit")).andExpect(status().isOk());
+        DeviceRecord router = repository.findAllDevices().stream()
+                .filter(d -> "192.168.1.1".equals(d.currentIp()))
+                .findFirst().orElseThrow();
+        SecurityFinding finding = repository.findAllFindings().stream()
+                .filter(f -> router.id() == (f.deviceId() != null ? f.deviceId() : -1L))
+                .findFirst().orElseThrow();
+
+        mockMvc.perform(get("/DaShBoArD"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("<th>ID</th>")))
+                .andExpect(content().string(containsString("<td><code>#" + router.id() + "</code></td>")))
+                .andExpect(content().string(containsString("<td><code>#" + finding.id() + "</code></td>")));
+
+        mockMvc.perform(get("/DeViCeS/" + router.id()))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("<code>#" + router.id() + "</code>")))
+                .andExpect(content().string(containsString("<td><code>#" + finding.id() + "</code></td>")));
+    }
+
+    @Test
+    void syncsLinksysRouterDevicesViaLinuxKeyringAndVerifiesCaseInsensitiveRouterEndpoints() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> keyringSecret = new java.util.concurrent.atomic.AtomicReference<>();
+        when(keyringStore.hasRouterPassword("192.168.1.1")).thenAnswer(inv -> keyringSecret.get() != null);
+        when(keyringStore.retrieveRouterPassword("192.168.1.1")).thenAnswer(inv -> Optional.ofNullable(keyringSecret.get()));
+        org.mockito.Mockito.doAnswer(inv -> {
+            keyringSecret.set(inv.getArgument(1));
+            return null;
+        }).when(keyringStore).storeRouterPassword(org.mockito.ArgumentMatchers.eq("192.168.1.1"), any());
+        org.mockito.Mockito.doAnswer(inv -> {
+            keyringSecret.set(null);
+            return null;
+        }).when(keyringStore).deleteRouterPassword("192.168.1.1");
+
+        when(jnapTransport.postAction(org.mockito.ArgumentMatchers.eq("192.168.1.1"), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    String action = inv.getArgument(1);
+                    String auth = inv.getArgument(2);
+                    if (LinksysJnapService.ACTION_GET_DEVICE_INFO.equals(action)) {
+                        return """
+                                {"result":"OK","output":{"manufacturer":"Linksys","modelNumber":"MX56CF","description":"Linksys Velop 6SP","firmwareVersion":"1.0.2.216802"}}
+                                """;
+                    }
+                    String expectedAuth = "Basic " + java.util.Base64.getEncoder()
+                            .encodeToString("admin:good-router-pwd".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    if (!expectedAuth.equals(auth)) {
+                        return "{\"result\":\"_ErrorUnauthorized\"}";
+                    }
+                    if (LinksysJnapService.ACTION_GET_DEVICES_3.equals(action)) {
+                        return """
+                                {
+                                  "result": "OK",
+                                  "output": {
+                                    "devices": [
+                                      {
+                                        "deviceID": "master-1",
+                                        "nodeType": "Master",
+                                        "friendlyName": "Main Velop",
+                                        "model": {"manufacturer": "Linksys", "deviceType": "Infrastructure"},
+                                        "knownInterfaces": [{"macAddress": "80:69:1a:10:20:30", "interfaceType": "Wired"}],
+                                        "connections": [{"macAddress": "80:69:1a:10:20:30", "ipAddress": "192.168.1.1"}]
+                                      },
+                                      {
+                                        "deviceID": "dev-34",
+                                        "friendlyName": "Network Device",
+                                        "properties": [{"name": "userDeviceName", "value": "Kitchen Smart Speaker"}],
+                                        "model": {"manufacturer": "Sonos", "deviceType": "Media"},
+                                        "knownInterfaces": [{"macAddress": "54:2a:1b:aa:bb:cc", "interfaceType": "Wireless", "band": "5GHz"}],
+                                        "connections": [{"macAddress": "54:2a:1b:aa:bb:cc", "ipAddress": "192.168.1.140", "parentDeviceID": "master-1"}]
+                                      }
+                                    ]
+                                  }
+                                }
+                                """;
+                    }
+                    if (LinksysJnapService.ACTION_GET_UPNP.equals(action)) {
+                        return "{\"result\":\"OK\",\"output\":{\"isUPnPEnabled\":true,\"canUsersConfigure\":true}}";
+                    }
+                    return "{\"result\":\"OK\",\"output\":{\"rules\":[]}}";
+                });
+
+        // 1. Check status (exact & mixed-case URLs)
+        mockMvc.perform(get("/api/router/status"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.keyringAvailable").value(true))
+                .andExpect(jsonPath("$.passwordStoredInKeyring").value(false));
+        mockMvc.perform(get("/API/RoUtEr/StAtUs"))
+                .andExpect(status().isOk());
+
+        // 2. Wrong password returns 401 Unauthorized
+        mockMvc.perform(post("/api/router/sync")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"routerIp\":\"192.168.1.1\",\"password\":\"wrong\",\"saveToKeyring\":false}"))
+                .andExpect(status().isUnauthorized());
+
+        // 3. Valid sync saving password to Linux Keyring (mixed-case URL)
+        mockMvc.perform(post("/Api/Router/Sync")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"routerIp\":\"192.168.1.1\",\"password\":\"good-router-pwd\",\"saveToKeyring\":true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
+
+        assertThat(keyringSecret.get()).isEqualTo("good-router-pwd");
+
+        // Verify synced device received its Linksys human-readable name & connection details
+        DeviceRecord speaker = repository.findAllDevices().stream()
+                .filter(d -> "192.168.1.140".equals(d.currentIp()))
+                .findFirst().orElseThrow();
+        assertThat(speaker.effectiveName()).isEqualTo("Kitchen Smart Speaker");
+        assertThat(speaker.routerName()).isEqualTo("Kitchen Smart Speaker");
+        assertThat(speaker.connectionInfo()).isEqualTo("Wireless 5GHz (via Main Velop)");
+
+        // Verify UPnP enabled finding was raised on router
+        mockMvc.perform(get("/api/findings"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[*].ruleId", hasItem("ROUTER_UPNP_ENABLED")));
+
+        // 4. Subsequent sync WITHOUT password uses stored Linux Keyring secret (exact & HTML mixed-case)
+        mockMvc.perform(post("/api/router/sync")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"routerIp\":\"192.168.1.1\",\"saveToKeyring\":false}"))
+                .andExpect(status().isOk());
+        mockMvc.perform(post("/RoUtEr/SyNc").param("routerIp", "192.168.1.1"))
+                .andExpect(status().is3xxRedirection());
+        mockMvc.perform(get("/DaShBoArD").param("tab", "ROUTER"))
+                .andExpect(status().isOk())
+                .andExpect(model().attribute("activeTab", "router"));
+
+        // 5. Delete password from Linux Keyring (exact & mixed-case REST + HTML)
+        mockMvc.perform(delete("/API/ROUTER/KEYRING").param("routerIp", "192.168.1.1"))
+                .andExpect(status().isNoContent());
+        assertThat(keyringSecret.get()).isNull();
+
+        mockMvc.perform(post("/RoUtEr/KeYrInG/DeLeTe").param("routerIp", "192.168.1.1"))
+                .andExpect(status().is3xxRedirection());
+    }
+
+    @Test
+    void supportsAcknowledgementCommentsAndHidesAcknowledgedFindingsByDefault() throws Exception {
+        mockMvc.perform(post("/api/scans/safe-audit")).andExpect(status().isOk());
+
+        List<SecurityFinding> initialOpen = repository.findFindingsByStatus(FindingStatus.OPEN);
+        assertThat(initialOpen).hasSizeGreaterThanOrEqualTo(2);
+        SecurityFinding target = initialOpen.getFirst();
+
+        // 1. Acknowledge with comment via mixed-case REST endpoint
+        mockMvc.perform(post("/API/FINDINGS/" + target.id() + "/STATUS")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "status": "ACKNOWLEDGED",
+                                  "comment": "Reviewed: behind NAT with zero WAN port forwards"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACKNOWLEDGED"))
+                .andExpect(jsonPath("$.ackComment").value("Reviewed: behind NAT with zero WAN port forwards"))
+                .andExpect(jsonPath("$.acknowledgedAt").isNotEmpty());
+
+        // 2. Verify comment persists across subsequent scan runs
+        mockMvc.perform(post("/api/scans/passive")).andExpect(status().isOk());
+        SecurityFinding persisted = repository.findAllFindings().stream()
+                .filter(f -> f.id() == target.id())
+                .findFirst().orElseThrow();
+        assertThat(persisted.status()).isEqualTo(FindingStatus.ACKNOWLEDGED);
+        assertThat(persisted.ackComment()).isEqualTo("Reviewed: behind NAT with zero WAN port forwards");
+
+        // 3. Dashboard defaults to showAcknowledged = false (acknowledged row rendered with display:none)
+        String defaultHtml = mockMvc.perform(get("/dashboard"))
+                .andExpect(status().isOk())
+                .andExpect(model().attribute("showAcknowledged", false))
+                .andExpect(model().attribute("acknowledgedFindingsCount", 1L))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(defaultHtml).contains("id=\"toggle-show-acknowledged\"");
+        assertThat(defaultHtml).contains("<tr style=\"display:none;\" class=\"finding-acknowledged\">");
+
+        // 4. Enabling showAck=true on mixed-case URL checks the checkbox and un-hides acknowledged rows + comment
+        String shownHtml = mockMvc.perform(get("/DaShBoArD").param("showAck", "true"))
+                .andExpect(status().isOk())
+                .andExpect(model().attribute("showAcknowledged", true))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(shownHtml).contains("Reviewed: behind NAT with zero WAN port forwards");
+        assertThat(shownHtml).doesNotContain("style=\"display:none;\"");
+
+        // 5. HTML form POST also supports comments and reopening
+        SecurityFinding second = repository.findFindingsByStatus(FindingStatus.OPEN).getFirst();
+        mockMvc.perform(post("/FiNdInGs/" + second.id() + "/StAtUs")
+                        .param("status", "ACKNOWLEDGED")
+                        .param("comment", "Expected household device")
+                        .param("showAck", "true"))
+                .andExpect(status().is3xxRedirection())
+                .andExpect(redirectedUrl("/dashboard?tab=findings&showAck=true"));
+
+        SecurityFinding secondSaved = repository.findAllFindings().stream()
+                .filter(f -> f.id() == second.id())
+                .findFirst().orElseThrow();
+        assertThat(secondSaved.ackComment()).isEqualTo("Expected household device");
     }
 }

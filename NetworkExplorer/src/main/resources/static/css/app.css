@@ -240,3 +240,49 @@ ul.checklist li { margin-bottom: 0.35rem; }
 .tab-panel.active {
     display: block;
 }
+
+/* Acknowledgement Notes & Visibility Toggle */
+.findings-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    margin-bottom: 0.75rem;
+}
+
+.ack-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.85rem;
+    color: var(--text);
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    padding: 0.35rem 0.75rem;
+    border-radius: 0.45rem;
+    cursor: pointer;
+    margin-bottom: 0;
+}
+
+.ack-note {
+    margin-top: 0.35rem;
+    padding: 0.35rem 0.6rem;
+    background: rgba(34, 197, 94, 0.1);
+    border-left: 3px solid var(--green);
+    border-radius: 0.25rem;
+    font-size: 0.82rem;
+    color: #dcfce7;
+}
+
+.ack-input {
+    width: 100%;
+    min-width: 170px;
+    padding: 0.3rem 0.5rem !important;
+    font-size: 0.79rem !important;
+    margin-bottom: 0.35rem;
+}
+
+tr.finding-acknowledged td {
+    opacity: 0.82;
+}

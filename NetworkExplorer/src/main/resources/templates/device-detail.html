@@ -13,8 +13,13 @@
             <p style="margin-bottom:0.35rem;"><a th:href="@{/dashboard}">&larr; Back to LAN Dashboard</a></p>
             <h1 th:text="${device.effectiveName()}">Device Name</h1>
             <p>
+                ID: <code th:text="'#' + ${device.id}">#1</code> &bull;
                 Key: <code th:text="${device.deviceKey}"></code> &bull;
-                IP: <code th:text="${device.currentIp != null ? device.currentIp : '—'}"></code> &bull;
+                IP: <code th:text="${device.currentIp != null ? device.currentIp : '—'}"></code>
+                <span th:if="${device.routerName != null}"> &bull; Linksys Name: <strong th:text="${device.routerName}"></strong></span>
+                <span th:if="${device.connectionInfo != null}"> &bull; Connection: <code th:text="${device.connectionInfo}"></code></span>
+                <span th:if="${device.deviceTypeHint != null}"> &bull; Type: <span th:text="${device.deviceTypeHint}"></span></span>
+                <br>
                 First seen: <span th:text="${device.firstSeenAt}"></span> &bull;
                 Last seen: <span th:text="${device.lastSeenAt}"></span>
             </p>
@@ -106,6 +111,7 @@
         <table th:if="${!#lists.isEmpty(findings)}">
             <thead>
             <tr>
+                <th>ID</th>
                 <th>Severity</th>
                 <th>Category</th>
                 <th>Status</th>
@@ -115,22 +121,35 @@
             </thead>
             <tbody>
             <tr th:each="f : ${findings}">
+                <td><code th:text="'#' + ${f.id}">#1</code></td>
                 <td><span class="badge" th:classappend="'sev-' + ${f.severity}" th:text="${f.severity}"></span></td>
                 <td><code th:text="${f.category}"></code></td>
-                <td><span class="badge badge-muted" th:text="${f.status}"></span></td>
+                <td><span class="badge"
+                          th:classappend="${f.status.name() == 'ACKNOWLEDGED'} ? 'badge-ok' : 'badge-muted'"
+                          th:text="${f.status}"></span></td>
                 <td>
                     <strong th:text="${f.title}"></strong>
                     <div style="color:var(--muted);font-size:0.84rem;" th:text="${f.description}"></div>
                     <div style="color:#bae6fd;font-size:0.84rem;margin-top:0.2rem;">
                         <strong>Fix:</strong> <span th:text="${f.remediation}"></span>
                     </div>
+                    <div th:if="${f.ackComment != null}" class="ack-note">
+                        <strong>Audit Note:</strong> <span th:text="${f.ackComment}"></span>
+                    </div>
                 </td>
-                <td>
+                <td style="min-width:190px;">
                     <form th:if="${f.status.name() == 'OPEN'}"
                           th:action="@{/findings/{fid}/status(fid=${f.id})}" method="post">
                         <input type="hidden" name="status" value="ACKNOWLEDGED">
                         <input type="hidden" name="returnTo" th:value="'/devices/' + ${device.id}">
+                        <input type="text" name="comment" class="ack-input" placeholder="Audit note / reason...">
                         <button type="submit" class="btn btn-sm">Acknowledge</button>
+                    </form>
+                    <form th:if="${f.status.name() == 'ACKNOWLEDGED'}"
+                          th:action="@{/findings/{fid}/status(fid=${f.id})}" method="post">
+                        <input type="hidden" name="status" value="OPEN">
+                        <input type="hidden" name="returnTo" th:value="'/devices/' + ${device.id}">
+                        <button type="submit" class="btn btn-sm">Reopen</button>
                     </form>
                 </td>
             </tr>
